@@ -14,7 +14,7 @@ async function processOneFile(
   title: string,
   userId: string,
 ): Promise<string | null> {
-  if (!checkMimeType(file.type) && !ACCEPTED_TYPES.includes(file.type)) return null;
+  if (!checkMimeType(file.type, file.name) && !ACCEPTED_TYPES.includes(file.type)) return null;
 
   // Limite "fichier reçu" (50 Mo), pas la limite "fichier stocké" (10 Mo) : un
   // Motion Photo/Live Photo (JPEG+vidéo embarquée) dépasse largement 10 Mo en

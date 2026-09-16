@@ -6,6 +6,11 @@ import { useRouter } from "next/navigation";
 import { Upload, Check, Pencil, Landmark, X } from "lucide-react";
 import { compressImageForUpload } from "@/lib/image/clientResize";
 import { VideoTrimModal } from "@/components/upload/VideoTrimModal";
+import {
+  IMAGE_ACCEPT_ATTR,
+  MAX_UPLOAD_SIZE_MB,
+  sortImageFiles,
+} from "@/lib/upload/imageTypes";
 import { cn } from "@/lib/utils";
 import { Spinner } from "@/components/ui/Spinner";
 import { Button } from "@/components/ui/Button";
@@ -31,10 +36,6 @@ interface Category {
   subcategories: { id: string; name: string; slug: string }[];
 }
 
-const ACCEPTED = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"];
-// 50 Mo, pas 10 : voir GlobalUploadProvider.tsx (bug 2026-10-16, photos
-// "en mouvement" rejetées silencieusement avant compression).
-const MAX_SIZE_MB = 50;
 // Vidéos courtes → GIF (retour utilisateur 2026-10-16) : détectées à part,
 // elles passent par VideoTrimModal (trim + conversion) avant de rejoindre
 // la file d'import comme un GIF classique — pas de limite de taille ici,
@@ -91,15 +92,29 @@ export function DropZone() {
   }, [doneFiles.length, categories.length]);
 
   const addFiles = useCallback((rawFiles: File[]) => {
-    const valid = rawFiles.filter(
-      (f) => ACCEPTED.includes(f.type) && f.size <= MAX_SIZE_MB * 1024 * 1024
+    // Les fichiers écartés entrent dans la liste en statut "error" avec leur
+    // motif : auparavant ils étaient filtrés en silence, si bien qu'un WebP
+    // refusé (type MIME vide sous Windows) semblait ignoré sans explication.
+    // Les vidéos partent vers VideoTrimModal (plus bas) : on ne les compte pas
+    // comme des images refusées.
+    const { accepted, rejected } = sortImageFiles(
+      rawFiles.filter((f) => !VIDEO_ACCEPTED.includes(f.type))
     );
-    const newFiles: UploadFile[] = valid.map((f) => ({
-      id: crypto.randomUUID(),
-      file: f,
-      preview: URL.createObjectURL(f),
-      status: "pending",
-    }));
+    const newFiles: UploadFile[] = [
+      ...accepted.map((f) => ({
+        id: crypto.randomUUID(),
+        file: f,
+        preview: URL.createObjectURL(f),
+        status: "pending" as const,
+      })),
+      ...rejected.map(({ file, reason }) => ({
+        id: crypto.randomUUID(),
+        file,
+        preview: "",
+        status: "error" as const,
+        error: reason,
+      })),
+    ];
     setFiles((prev) => [...prev, ...newFiles]);
 
     const videos = rawFiles.filter((f) => VIDEO_ACCEPTED.includes(f.type));
@@ -278,7 +293,7 @@ export function DropZone() {
           ref={inputRef}
           type="file"
           multiple
-          accept={[...ACCEPTED, ...VIDEO_ACCEPTED].join(",")}
+          accept={[IMAGE_ACCEPT_ATTR, ...VIDEO_ACCEPTED].join(",")}
           className="hidden"
           onChange={onInputChange}
         />
@@ -307,7 +322,7 @@ export function DropZone() {
                   : "Glisse tes images ici ou clique pour sélectionner"}
               </p>
               <p className="text-[var(--text-tertiary)] text-xs">
-                JPG, PNG, WebP, GIF, AVIF — max {MAX_SIZE_MB} MB par fichier
+                JPG, PNG, WebP, GIF, AVIF — max {MAX_UPLOAD_SIZE_MB} MB par fichier
               </p>
               <p className="text-[var(--text-tertiary)] text-xs mt-0.5">
                 Vidéo courte (MP4, MOV) → convertie en GIF après recadrage
@@ -328,8 +343,12 @@ export function DropZone() {
                 animate={{ opacity: 1, scale: 1 }}
                 className="relative aspect-square rounded-md overflow-hidden bg-[var(--bg-elevated)] group"
               >
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={item.preview} alt="" className="w-full h-full object-cover" />
+                {/* Pas d'aperçu pour un fichier refusé (aucun object URL) :
+                    un <img src=""> relancerait une requête sur la page. */}
+                {item.preview && (
+                  /* eslint-disable-next-line @next/next/no-img-element */
+                  <img src={item.preview} alt="" className="w-full h-full object-cover" />
+                )}
 
                 {/* Upload en cours */}
                 {item.status === "uploading" && (
