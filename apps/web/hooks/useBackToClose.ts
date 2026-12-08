@@ -16,6 +16,8 @@ import { useEffect, useRef } from "react";
 interface Entry {
   close: () => void;
   popped: boolean;
+  /** false dès que la modale s'est réellement fermée (cleanup de l'effet). */
+  alive: boolean;
 }
 
 const stack: Entry[] = [];
@@ -31,6 +33,15 @@ function onPopState() {
   if (!top) return;
   top.popped = true;
   top.close();
+  // La modale peut REFUSER de se fermer (ex. « Abandonner ce croquis ? » →
+  // Annuler). Dans ce cas l'entrée d'historique est déjà consommée : on la
+  // repose, sinon le retour suivant quitterait la page sans confirmation.
+  setTimeout(() => {
+    if (!top.alive) return;
+    top.popped = false;
+    stack.push(top);
+    window.history.pushState({ __modalBack: true }, "");
+  }, 60);
 }
 
 export function useBackToClose(open: boolean, onClose: () => void) {
@@ -43,12 +54,13 @@ export function useBackToClose(open: boolean, onClose: () => void) {
       window.addEventListener("popstate", onPopState);
       installed = true;
     }
-    const entry: Entry = { close: () => onCloseRef.current(), popped: false };
+    const entry: Entry = { close: () => onCloseRef.current(), popped: false, alive: true };
     stack.push(entry);
     // Pas d'URL → Next.js n'y voit pas une navigation (cf. docs « Native History API »).
     window.history.pushState({ __modalBack: true }, "");
 
     return () => {
+      entry.alive = false;
       const i = stack.indexOf(entry);
       if (i !== -1) stack.splice(i, 1);
       if (entry.popped) return;
