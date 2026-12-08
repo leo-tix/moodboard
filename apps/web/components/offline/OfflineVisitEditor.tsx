@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Camera, Mic, Type, Image as ImageIcon, Check, Loader2 } from "lucide-react";
+import { ArrowLeft, Camera, Mic, Type, Image as ImageIcon, Check, Loader2, TriangleAlert, X } from "lucide-react";
+import { useBackToClose } from "@/hooks/useBackToClose";
 import { VoiceMemoRecorder } from "@/components/visits/VoiceMemoRecorder";
 import { SketchPad } from "@/components/visits/bento/SketchPad";
 import { compressImageForUpload } from "@/lib/image/clientResize";
@@ -54,14 +55,35 @@ export function OfflineVisitEditor({
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  // Échec d'une écriture locale (stockage plein surtout) : AFFICHÉ. Avant,
+  // une photo refusée par IndexedDB disparaissait sans un mot — l'utilisateur
+  // la croyait prise (audit 2026-12-08).
+  const [erreur, setErreur] = useState<string | null>(null);
   const galerieRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
 
   const synced = visit.syncState === "synced";
 
+  // Bouton retour du téléphone : ferme la saisie de note au lieu de quitter
+  // la page (et de perdre le texte tapé). Le sélecteur de modules, les
+  // réglages de tuile et le croquis gèrent leur propre retour.
+  useBackToClose(noteOpen, () => setNoteOpen(false));
+
+  /** Exécute une écriture locale ; en cas d'échec, affiche le motif. */
+  const tenter = async (fn: () => Promise<void>) => {
+    try {
+      await fn();
+    } catch (err) {
+      setErreur(err instanceof Error ? err.message : "Enregistrement impossible sur l'appareil.");
+    }
+  };
+
+  const refuses = visit.blocks.filter((b) => b.syncError);
+
   const addPhotos = async (files: FileList | null) => {
     if (!files?.length) return;
     setBusy(`Enregistrement de ${files.length} photo${files.length > 1 ? "s" : ""}…`);
+    setErreur(null);
     try {
       // Compression AVANT stockage : on garde ~1 Mo par photo au lieu de 10-20,
       // ce qui compte doublement hors ligne (quota IndexedDB) et à la synchro.
@@ -74,6 +96,10 @@ export function OfflineVisitEditor({
         });
         if (maj) onChange(maj);
       }
+    } catch (err) {
+      // Stockage plein en cours de lot : les photos déjà gardées le restent,
+      // les suivantes ne sont pas prises — on le dit.
+      setErreur(err instanceof Error ? err.message : "Photo non enregistrée sur l'appareil.");
     } finally {
       setBusy(null);
       if (galerieRef.current) galerieRef.current.value = "";
@@ -83,58 +109,71 @@ export function OfflineVisitEditor({
 
   const addMemo = async (blob: Blob, durationSec: number) => {
     setRecorderOpen(false);
-    const maj = await appendLocalBlock(visit.localId, {
-      type: "memo",
-      blob,
-      filename: `memo-${Date.now()}.webm`,
-      durationSec,
+    await tenter(async () => {
+      const maj = await appendLocalBlock(visit.localId, {
+        type: "memo",
+        blob,
+        filename: `memo-${Date.now()}.webm`,
+        durationSec,
+      });
+      if (maj) onChange(maj);
     });
-    if (maj) onChange(maj);
   };
 
   const addNote = async () => {
     const v = note.trim();
     if (!v) { setNoteOpen(false); return; }
-    const maj = await appendLocalBlock(visit.localId, { type: "note", content: v });
-    if (maj) onChange(maj);
-    setNote("");
-    setNoteOpen(false);
+    try {
+      const maj = await appendLocalBlock(visit.localId, { type: "note", content: v });
+      if (maj) onChange(maj);
+      setNote("");
+      setNoteOpen(false);
+    } catch (err) {
+      // La saisie reste ouverte, texte intact : rien n'est perdu.
+      setErreur(err instanceof Error ? err.message : "Note non enregistrée sur l'appareil.");
+    }
   };
 
   // ── Modules ──────────────────────────────────────────────────────────────
   const ajouterModule = async (type: string) => {
     setPickerOpen(false);
-    const maj = await appendLocalBlock(visit.localId, {
-      type: type as LocalBlock["type"],
-      payload: { ...DEFAUT[type] },
+    await tenter(async () => {
+      const maj = await appendLocalBlock(visit.localId, {
+        type: type as LocalBlock["type"],
+        payload: { ...DEFAUT[type] },
+      });
+      if (maj) {
+        onChange(maj);
+        // Ouvre aussitôt le formulaire : un module vide n'a aucun intérêt.
+        setEditing(maj.blocks[maj.blocks.length - 1].localId);
+      }
     });
-    if (maj) {
-      onChange(maj);
-      // Ouvre aussitôt le formulaire : un module vide n'a aucun intérêt.
-      setEditing(maj.blocks[maj.blocks.length - 1].localId);
-    }
   };
 
-  const majModule = async (blockId: string, payload: Record<string, unknown>) => {
+  // Un bloc DÉJÀ synchronisé peut être modifié ou supprimé hors ligne : il est
+  // marqué et la modification part à la prochaine synchro (lib/offline).
+  const majModule = (blockId: string, payload: Record<string, unknown>) => tenter(async () => {
     const maj = await patchLocalBlock(visit.localId, blockId, payload);
     if (maj) onChange(maj);
-  };
+  });
 
   // Fichier d'un module (photo de billet, image source d'une palette). Il est
   // rangé À PART du payload : celui-ci part en JSON à la synchro, où un Blob
   // deviendrait `{}`. Il est envoyé sur la sous-route du module, après que
   // celui-ci existe côté serveur.
-  const joindreFichier = async (blockId: string, file: File) => {
+  const joindreFichier = (blockId: string, file: File) => tenter(async () => {
     const blob = await compressImageForUpload(file);
     const maj = await attachLocalFile(
       visit.localId, blockId, "photo", blob, blob.name || `module-${Date.now()}.jpg`,
     );
     if (maj) onChange(maj);
-  };
+  });
 
   const supprimerModule = async (blockId: string) => {
-    const maj = await removeLocalBlock(visit.localId, blockId);
-    if (maj) onChange(maj);
+    await tenter(async () => {
+      const maj = await removeLocalBlock(visit.localId, blockId);
+      if (maj) onChange(maj);
+    });
     setEditing(null);
   };
 
@@ -149,7 +188,7 @@ export function OfflineVisitEditor({
   useEffect(() => { tuilesRef.current = tuiles; }, [tuiles]);
 
   /** Écrit la disposition telle qu'elle est à l'écran. */
-  const enregistrerDisposition = async (suivantes: BentoTile[]) => {
+  const enregistrerDisposition = (suivantes: BentoTile[]) => tenter(async () => {
     const maj = await setLocalLayout(
       visit.localId,
       // `content` est DÉRIVÉ des blocs et ne doit pas être persisté ; tout le
@@ -163,7 +202,7 @@ export function OfflineVisitEditor({
       }),
     );
     if (maj) onChange(maj);
-  };
+  });
 
   /** Bascule un drapeau porté par la TUILE (et non par le bloc). */
   const basculerDrapeau = (id: string, cle: "showTitle" | "fitContain", valeur: boolean) => {
@@ -206,10 +245,10 @@ export function OfflineVisitEditor({
     );
   };
 
-  const majNote = async (blockId: string, contenu: string) => {
+  const majNote = (blockId: string, contenu: string) => tenter(async () => {
     const maj = await setLocalNote(visit.localId, blockId, contenu);
     if (maj) onChange(maj);
-  };
+  });
 
   const basculerChecklist = (checklistId: string, itemId: string) => {
     const bloc = visit.blocks.find((b) => b.localId === checklistId);
@@ -295,6 +334,30 @@ export function OfflineVisitEditor({
           <input ref={galerieRef} type="file" accept="image/*" multiple hidden
             onChange={(e) => addPhotos(e.target.files)} />
       </>
+
+      {erreur && (
+        <div role="alert" className="flex items-start gap-2 text-xs text-red-400 rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2">
+          <TriangleAlert size={13} strokeWidth={2} className="mt-px shrink-0" />
+          <span className="flex-1">{erreur}</span>
+          <button onClick={() => setErreur(null)} aria-label="Fermer le message" className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)]">
+            <X size={13} strokeWidth={2} />
+          </button>
+        </div>
+      )}
+
+      {/* Blocs REFUSÉS par le serveur à la dernière synchro : ils n'empêchent
+          plus le reste de partir, mais restent ici avec leur motif. Les
+          modifier, ou relancer l'envoi à la main, leur redonne une chance. */}
+      {refuses.length > 0 && (
+        <div className="flex items-start gap-2 text-xs text-red-400 rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2">
+          <TriangleAlert size={13} strokeWidth={2} className="mt-px shrink-0" />
+          <span>
+            {refuses.length} élément{refuses.length > 1 ? "s" : ""} refusé{refuses.length > 1 ? "s" : ""} à l&apos;envoi
+            {" — "}{refuses[0].syncError}
+            {refuses.length > 1 ? " (…)" : ""}. Le reste du carnet est parti ; ces éléments restent sur le téléphone.
+          </span>
+        </div>
+      )}
 
       {busy && (
         <p className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
@@ -419,10 +482,12 @@ export function OfflineVisitEditor({
           onClose={() => setSketchOpen(false)}
           onSave={async (blob) => {
             setSketchOpen(false);
-            const maj = await appendLocalBlock(visit.localId, {
-              type: "sketch", blob, filename: `croquis-${Date.now()}.png`,
+            await tenter(async () => {
+              const maj = await appendLocalBlock(visit.localId, {
+                type: "sketch", blob, filename: `croquis-${Date.now()}.png`,
+              });
+              if (maj) onChange(maj);
             });
-            if (maj) onChange(maj);
           }}
         />
 

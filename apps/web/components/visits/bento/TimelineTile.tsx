@@ -14,7 +14,7 @@ export function TimelineTile({ content }: { content: TimelineContent }) {
     <div className="w-full px-4 py-3">
       <div className="flex items-center gap-2 mb-3">
         <Milestone size={15} strokeWidth={2} className="text-[var(--accent)] flex-shrink-0" />
-        <p className="text-sm font-medium text-[var(--text-primary)] truncate">
+        <p className="text-sm font-medium text-[var(--text-primary)] truncate min-w-0" title={content.title || undefined}>
           {content.title || "Chronologie"}
         </p>
       </div>
@@ -29,7 +29,7 @@ export function TimelineTile({ content }: { content: TimelineContent }) {
             <li key={ev.id} className="relative pl-6 pb-3 last:pb-0">
               <span className="absolute left-0 top-1 w-[11px] h-[11px] rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-elevated)]" aria-hidden />
               {ev.dateText && (
-                <p className="text-[11px] uppercase tracking-wide text-[var(--text-tertiary)] leading-tight">{ev.dateText}</p>
+                <p className="text-[11px] uppercase tracking-wide text-[var(--text-tertiary)] leading-tight break-words">{ev.dateText}</p>
               )}
               <p className="text-sm text-[var(--text-primary)] leading-snug break-words">{ev.label || "…"}</p>
               {ev.description && (

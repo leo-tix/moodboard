@@ -15,6 +15,7 @@
 // palette, frise…) restent en ligne — ils s'ajoutent au carnet après coup.
 
 import { openDb, STORE_VISITS } from "./db";
+import { estQuotaDepasse, MESSAGE_STOCKAGE_PLEIN } from "./http";
 import type { JournalTileType } from "@/lib/visits/bentoSpans";
 
 // Tous les types éditables hors ligne. Les types intrinsèquement distants
@@ -65,7 +66,33 @@ export interface LocalBlock {
    *  palette, séparateur) : contenu libre, miroir des colonnes de la table
    *  correspondante. Envoyé tel quel à la sous-route API à la synchro. */
   payload?: Record<string, unknown>;
+  /** Photo : identifiant de l'image déjà envoyée mais pas encore RATTACHÉE à
+   *  la visite. Persisté entre les deux requêtes pour qu'une reprise ne
+   *  ré-envoie pas l'image (doublon en bibliothèque) mais rejoue seulement le
+   *  rattachement (audit 2026-12-08). */
+  uploadedId?: string;
+  /** Modifié sur l'appareil APRÈS avoir été confirmé par le serveur : la
+   *  synchro doit envoyer la modification (PATCH). Sans ce drapeau, un bloc
+   *  porteur d'un `serverId` était sauté et la modification perdue en silence
+   *  (audit 2026-12-08). */
+  dirty?: boolean;
+  /** Révision locale, incrémentée à chaque modification par l'utilisateur.
+   *  La synchro la compare avant/après une requête : si elle a bougé pendant
+   *  l'envoi, ce qui est parti n'est plus à jour et le bloc est marqué `dirty`. */
+  rev?: number;
+  /** Refus DÉFINITIF du serveur pour CE bloc (quota, format…). Le bloc est
+   *  écarté de la synchro automatique — il ne bloque plus le reste de la
+   *  visite — et reste sur l'appareil, son motif affiché. Effacé dès que
+   *  l'utilisateur le modifie ou relance l'envoi à la main. */
+  syncError?: string;
   createdAt: number;
+}
+
+/** Bloc déjà confirmé par le serveur puis supprimé sur l'appareil : la
+ *  suppression doit être rejouée côté serveur à la prochaine synchro. */
+export interface PendingDelete {
+  type: LocalBlockType;
+  serverId: string;
 }
 
 export type SyncState = "local" | "syncing" | "synced" | "error";
@@ -89,6 +116,12 @@ export interface LocalVisit {
   updatedAt: number;
   syncState: SyncState;
   lastError?: string;
+  /** Suppressions de blocs déjà synchronisés, à rejouer côté serveur. */
+  pendingDeletes?: PendingDelete[];
+  /** Révision de la visite (cf. `LocalBlock.rev`) — permet à la synchro de
+   *  savoir si l'utilisateur a modifié quelque chose pendant qu'elle tournait,
+   *  auquel cas la visite ne doit PAS être déclarée « synchronisée ». */
+  rev?: number;
 }
 
 export const LOCAL_VISITS_EVENT = "moodboard-local-visits";
@@ -140,11 +173,74 @@ export async function putLocalVisit(visit: LocalVisit): Promise<void> {
       tx.objectStore(STORE_VISITS).put(visit);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
   } finally {
     db.close();
   }
   notify();
+}
+
+/**
+ * LECTURE-MODIFICATION-ÉCRITURE d'une visite dans UNE SEULE transaction.
+ *
+ * C'est la seule façon sûre d'écrire : auparavant chaque fonction lisait la
+ * visite, la modifiait en mémoire puis la réécrivait ENTIÈRE dans une seconde
+ * transaction. Deux écrivains concurrents (la synchro qui tourne et l'écran qui
+ * ajoute une photo) s'écrasaient alors mutuellement — la synchro réécrivait
+ * son instantané après chaque bloc et effaçait tout ce qui avait été capturé
+ * entre temps, blob compris (audit 2026-12-08). Dans une transaction
+ * `readwrite`, IndexedDB sérialise : personne ne peut écrire entre notre
+ * lecture et notre écriture.
+ *
+ * `mutate` modifie la visite en place ; renvoyer `false` annule l'écriture.
+ * `parUtilisateur` (défaut) : modification faite par l'utilisateur — la
+ * visite redevient « à synchroniser » et sa révision augmente. La synchro
+ * passe `false` : ses écritures (identifiants serveur, libération des blobs)
+ * ne sont pas des modifications du contenu.
+ */
+export async function updateLocalVisit(
+  localId: string,
+  mutate: (v: LocalVisit) => void | boolean,
+  { parUtilisateur = true }: { parUtilisateur?: boolean } = {},
+): Promise<LocalVisit | null> {
+  const db = await openDb();
+  let resultat: LocalVisit | null = null;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_VISITS, "readwrite");
+      const store = tx.objectStore(STORE_VISITS);
+      const req = store.get(localId);
+      req.onsuccess = () => {
+        const visit = (req.result as LocalVisit | undefined) ?? null;
+        if (!visit) return;
+        if (mutate(visit) === false) return;
+        if (parUtilisateur) {
+          visit.updatedAt = Date.now();
+          visit.rev = (visit.rev ?? 0) + 1;
+          if (visit.syncState !== "syncing") visit.syncState = "local";
+        }
+        store.put(visit);
+        resultat = visit;
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+  if (resultat) notify();
+  return resultat;
+}
+
+/** Marque un bloc comme modifié par l'utilisateur. */
+function toucherBloc(b: LocalBlock) {
+  b.rev = (b.rev ?? 0) + 1;
+  // Modifier un bloc refusé, c'est le corriger : on lui redonne sa chance.
+  b.syncError = undefined;
+  // Déjà sur le serveur : la modification devra y être envoyée.
+  if (b.serverId) b.dirty = true;
 }
 
 export async function deleteLocalVisit(localId: string): Promise<void> {
@@ -189,23 +285,30 @@ export async function createLocalVisit(input: {
   return visit;
 }
 
-/** Ajoute un bloc à une visite locale. Renvoie la visite mise à jour. */
+/**
+ * Ajoute un bloc à une visite locale. Renvoie la visite mise à jour.
+ *
+ * Lève une erreur au message lisible (`MESSAGE_STOCKAGE_PLEIN`) si le stockage
+ * de l'appareil est plein : l'appelant doit l'AFFICHER — sans quoi la photo
+ * semblait prise alors qu'elle n'existait nulle part (audit 2026-12-08).
+ */
 export async function appendLocalBlock(
   localId: string,
   block: Omit<LocalBlock, "localId" | "createdAt">,
 ): Promise<LocalVisit | null> {
-  const visit = await getLocalVisit(localId);
-  if (!visit) return null;
-  visit.blocks.push({ ...block, localId: newLocalId("blk"), createdAt: Date.now() });
-  visit.updatedAt = Date.now();
-  // Toute visite qui reçoit un bloc redevient « à synchroniser » — y compris
-  // une visite DÉJÀ synchronisée : on continue de capturer dedans après son
-  // départ, ce qui est le cas d'usage réel en visite. Son `serverId` est
-  // conservé, donc la synchro n'en recréera pas une seconde : elle se contente
-  // d'envoyer les nouveaux blocs et de les AJOUTER à la disposition existante.
-  if (visit.syncState !== "syncing") visit.syncState = "local";
-  await putLocalVisit(visit);
-  return visit;
+  try {
+    // Toute visite qui reçoit un bloc redevient « à synchroniser » — y compris
+    // une visite DÉJÀ synchronisée : on continue de capturer dedans après son
+    // départ, ce qui est le cas d'usage réel en visite. Son `serverId` est
+    // conservé, donc la synchro n'en recréera pas une seconde : elle se contente
+    // d'envoyer les nouveaux blocs et de les AJOUTER à la disposition existante.
+    return await updateLocalVisit(localId, (visit) => {
+      visit.blocks.push({ ...block, localId: newLocalId("blk"), createdAt: Date.now() });
+    });
+  } catch (err) {
+    if (estQuotaDepasse(err)) throw new Error(MESSAGE_STOCKAGE_PLEIN);
+    throw err;
+  }
 }
 
 /** Remplace la disposition locale (ordre + formats). */
@@ -213,13 +316,9 @@ export async function setLocalLayout(
   localId: string,
   layout: NonNullable<LocalVisit["layout"]>,
 ): Promise<LocalVisit | null> {
-  const visit = await getLocalVisit(localId);
-  if (!visit) return null;
-  visit.layout = layout;
-  visit.updatedAt = Date.now();
-  if (visit.syncState !== "syncing") visit.syncState = "local";
-  await putLocalVisit(visit);
-  return visit;
+  return updateLocalVisit(localId, (visit) => {
+    visit.layout = layout;
+  });
 }
 
 /** Met à jour le contenu d'un bloc local (édition d'un module). */
@@ -228,15 +327,12 @@ export async function patchLocalBlock(
   blockLocalId: string,
   payload: Record<string, unknown>,
 ): Promise<LocalVisit | null> {
-  const visit = await getLocalVisit(localId);
-  if (!visit) return null;
-  const b = visit.blocks.find((x) => x.localId === blockLocalId);
-  if (!b) return null;
-  b.payload = { ...(b.payload ?? {}), ...payload };
-  visit.updatedAt = Date.now();
-  if (visit.syncState !== "syncing") visit.syncState = "local";
-  await putLocalVisit(visit);
-  return visit;
+  return updateLocalVisit(localId, (visit) => {
+    const b = visit.blocks.find((x) => x.localId === blockLocalId);
+    if (!b) return false;
+    b.payload = { ...(b.payload ?? {}), ...payload };
+    toucherBloc(b);
+  });
 }
 
 /** Met à jour le TEXTE d'une note. Distinct de `patchLocalBlock`, qui ne
@@ -247,15 +343,13 @@ export async function setLocalNote(
   blockLocalId: string,
   content: string,
 ): Promise<LocalVisit | null> {
-  const visit = await getLocalVisit(localId);
-  if (!visit) return null;
-  const b = visit.blocks.find((x) => x.localId === blockLocalId);
-  if (!b) return null;
-  b.content = content;
-  visit.updatedAt = Date.now();
-  if (visit.syncState !== "syncing") visit.syncState = "local";
-  await putLocalVisit(visit);
-  return visit;
+  return updateLocalVisit(localId, (visit) => {
+    const b = visit.blocks.find((x) => x.localId === blockLocalId);
+    if (!b) return false;
+    if (b.content === content) return false;
+    b.content = content;
+    toucherBloc(b);
+  });
 }
 
 /** Rattache un fichier à un bloc-module (photo de billet, source de palette). */
@@ -266,27 +360,36 @@ export async function attachLocalFile(
   blob: Blob,
   filename: string,
 ): Promise<LocalVisit | null> {
-  const visit = await getLocalVisit(localId);
-  if (!visit) return null;
-  const b = visit.blocks.find((x) => x.localId === blockLocalId);
-  if (!b) return null;
-  b.files = { ...(b.files ?? {}), [cle]: { blob, filename } };
-  visit.updatedAt = Date.now();
-  if (visit.syncState !== "syncing") visit.syncState = "local";
-  await putLocalVisit(visit);
-  return visit;
+  try {
+    return await updateLocalVisit(localId, (visit) => {
+      const b = visit.blocks.find((x) => x.localId === blockLocalId);
+      if (!b) return false;
+      b.files = { ...(b.files ?? {}), [cle]: { blob, filename } };
+      // Pas de `dirty` ici : un fichier en attente est déjà repris par la
+      // synchro (`block.files`), même sur un bloc confirmé.
+      b.rev = (b.rev ?? 0) + 1;
+      b.syncError = undefined;
+    });
+  } catch (err) {
+    if (estQuotaDepasse(err)) throw new Error(MESSAGE_STOCKAGE_PLEIN);
+    throw err;
+  }
 }
 
-/** Supprime un bloc local (et sa tuile dans la disposition). */
+/** Supprime un bloc local (et sa tuile dans la disposition). Un bloc déjà
+ *  confirmé par le serveur y est supprimé à la prochaine synchro. */
 export async function removeLocalBlock(localId: string, blockLocalId: string): Promise<LocalVisit | null> {
-  const visit = await getLocalVisit(localId);
-  if (!visit) return null;
-  visit.blocks = visit.blocks.filter((b) => b.localId !== blockLocalId);
-  visit.layout = (visit.layout ?? []).filter((t) => t.id !== blockLocalId);
-  visit.updatedAt = Date.now();
-  if (visit.syncState !== "syncing") visit.syncState = "local";
-  await putLocalVisit(visit);
-  return visit;
+  return updateLocalVisit(localId, (visit) => {
+    const b = visit.blocks.find((x) => x.localId === blockLocalId);
+    // (Une photo seulement ENVOYÉE — `uploadedId` sans `serverId` — n'a
+    // jamais été rattachée : rien à retirer du carnet, elle reste dans la
+    // bibliothèque.)
+    if (b?.serverId) {
+      visit.pendingDeletes = [...(visit.pendingDeletes ?? []), { type: b.type, serverId: b.serverId }];
+    }
+    visit.blocks = visit.blocks.filter((x) => x.localId !== blockLocalId);
+    visit.layout = (visit.layout ?? []).filter((t) => t.id !== blockLocalId);
+  });
 }
 
 /** Poids approximatif des blobs d'une visite — pour l'affichage du stockage. */

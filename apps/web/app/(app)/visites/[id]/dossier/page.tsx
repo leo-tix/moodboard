@@ -3,6 +3,7 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { db } from "@/lib/db";
 import { getCurrentUser } from "@/lib/auth/current";
+import { resolveAccess, canEdit } from "@/lib/access/resolve";
 import { FolderLab, type FolderImage } from "@/components/visits/FolderLab";
 import { ChevronLeft } from "lucide-react";
 
@@ -17,8 +18,13 @@ export default async function DossierPage({ params }: Props) {
   const user = await getCurrentUser();
   if (!user) redirect("/login");
 
-  const visit = await db.visit.findFirst({
-    where: { id, userId: user.id },
+  // Propriétaire OU éditeur, comme la page de la visite qui y mène désormais
+  // (lien « Dossier » de VisitTopBar, audit 2026-12-08). Un simple lecteur n'a
+  // pas ce lien → 404, comme avant pour tout non-propriétaire.
+  if (!canEdit(await resolveAccess("VISIT", id, user.id))) notFound();
+
+  const visit = await db.visit.findUnique({
+    where: { id },
     select: {
       id: true,
       place: true,
@@ -45,7 +51,10 @@ export default async function DossierPage({ params }: Props) {
     <div className="relative">
       <Link
         href={`/visites/${visit.id}`}
-        className="fixed top-4 left-4 z-[200] inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs bg-[#1a1a1a] text-white/80 hover:text-white border border-white/10 transition-colors"
+        // top décalé de la safe-area : en PWA iOS (barre d'état translucide), le
+        // bouton passait sous l'heure (audit 2026-12-08).
+        style={{ top: "calc(1rem + env(safe-area-inset-top))" }}
+        className="fixed left-4 z-[200] inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs bg-[#1a1a1a] text-white/80 hover:text-white border border-white/10 transition-colors"
       >
         <ChevronLeft size={13} strokeWidth={2} /> Retour au carnet
       </Link>

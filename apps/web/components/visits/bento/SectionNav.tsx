@@ -30,10 +30,11 @@ export function SectionNav({ tiles }: { tiles: BentoTile[] }) {
               <button
                 type="button"
                 onClick={() => go(t.id)}
-                className="group flex items-start gap-3 w-full text-left py-1.5"
+                // min-h 44px : cible tactile confortable (audit 2026-12-08).
+                className="group flex items-start gap-3 w-full text-left py-1.5 pointer-coarse:py-2.5 pointer-coarse:min-h-11 rounded-md touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               >
-                <span className="relative z-10 mt-[3px] w-[11px] h-[11px] shrink-0 rounded-full border-2 border-[var(--border-default)] bg-[var(--bg-base)] group-hover:border-[var(--text-primary)] group-hover:bg-[var(--text-primary)] transition-colors" />
-                <span className="text-[13px] leading-snug text-[var(--text-secondary)] group-hover:text-[var(--text-primary)] transition-colors">
+                <span aria-hidden className="relative z-10 mt-[3px] w-[11px] h-[11px] shrink-0 rounded-full border-2 border-[var(--border-default)] bg-[var(--bg-base)] group-hover:border-[var(--text-primary)] group-hover:bg-[var(--text-primary)] transition-colors" />
+                <span className="text-[13px] leading-snug text-[var(--text-secondary)] group-hover:text-[var(--text-primary)] group-focus-visible:text-[var(--text-primary)] transition-colors break-words min-w-0">
                   {label}
                 </span>
               </button>

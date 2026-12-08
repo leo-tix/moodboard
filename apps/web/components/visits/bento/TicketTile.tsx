@@ -18,7 +18,7 @@ export function TicketTile({ content, w, h }: { content: TicketContent; w: numbe
   const stub = (content.price || content.category) && (
     <div className={cn("flex flex-col items-center justify-center gap-0.5 flex-shrink-0", horizontal ? "px-3" : "px-2 py-1")}>
       {content.price && <p className="font-serif text-[var(--text-primary)] text-base leading-none">{content.price}</p>}
-      {content.category && <p className="text-[9px] uppercase tracking-widest text-[var(--text-tertiary)] text-center">{content.category}</p>}
+      {content.category && <p className="text-[9px] uppercase tracking-widest text-[var(--text-tertiary)] text-center break-words max-w-[6.5rem]">{content.category}</p>}
     </div>
   );
 
@@ -28,11 +28,11 @@ export function TicketTile({ content, w, h }: { content: TicketContent; w: numbe
         <Ticket size={compact ? 12 : 13} strokeWidth={2} className="text-[var(--accent)] flex-shrink-0" />
         <span className="text-[9px] uppercase tracking-widest text-[var(--text-tertiary)]">Billet</span>
       </div>
-      <p className={cn("font-serif text-[var(--text-primary)] leading-tight break-words", compact ? "text-sm line-clamp-2" : "text-lg line-clamp-2")}>
+      <p className={cn("font-serif text-[var(--text-primary)] leading-tight break-words", compact ? "text-sm line-clamp-2" : "text-lg line-clamp-2")} title={content.eventName || undefined}>
         {content.eventName || "Entrée"}
       </p>
       {!compact && (content.place || content.dateText) && (
-        <p className="text-[11px] text-[var(--text-secondary)] truncate">
+        <p className="text-[11px] text-[var(--text-secondary)] truncate" title={[content.place, content.dateText].filter(Boolean).join(" · ")}>
           {[content.place, content.dateText].filter(Boolean).join(" · ")}
         </p>
       )}
@@ -46,7 +46,7 @@ export function TicketTile({ content, w, h }: { content: TicketContent; w: numbe
       {hasPhoto && (
         <>
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={getThumbnailUrl(content.thumbnailKey!)} alt="" className="absolute inset-0 w-full h-full object-cover opacity-25" />
+          <img src={getThumbnailUrl(content.thumbnailKey!)} alt="" loading="lazy" className="absolute inset-0 w-full h-full object-cover opacity-25" />
           <div className="absolute inset-0 bg-[var(--bg-elevated)]/60" />
         </>
       )}

@@ -176,10 +176,12 @@ export function AudioPlayer({
 
   const fmt = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
   const progress = duration > 0 ? currentTime / duration : 0;
-  const playSize = effectiveCompact ? "w-6 h-6" : "w-8 h-8";
+  const playSize = effectiveCompact ? "w-6 h-6" : "w-8 h-8 pointer-coarse:w-10 pointer-coarse:h-10";
 
+  // touch-manipulation : pas de zoom double-tap Safari quand on tape vite
+  // Lecture / ±15 s (audit tactile 2026-12-08).
   return (
-    <div className={cn("flex items-center flex-1 min-w-0", effectiveCompact ? "gap-1" : "gap-2")}>
+    <div className={cn("flex items-center flex-1 min-w-0 touch-manipulation", effectiveCompact ? "gap-1" : "gap-2")}>
       <audio ref={audioRef} src={src} preload="metadata" className="hidden" />
 
       <button
@@ -188,6 +190,7 @@ export function AudioPlayer({
         onClick={togglePlay}
         className={cn(playSize, "flex-shrink-0 rounded-full bg-[var(--text-primary)] text-[var(--bg-base)] flex items-center justify-center hover:opacity-90 transition-opacity")}
         title={playing ? "Pause" : "Lecture"}
+        aria-label={playing ? "Pause" : "Lecture"}
       >
         {playing ? (
           <Pause size={effectiveCompact ? 11 : 14} strokeWidth={0} fill="currentColor" />
@@ -206,8 +209,11 @@ export function AudioPlayer({
           type="button"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => skip(-15)}
-          className="w-6 h-6 flex-shrink-0 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
+          // 24px à la souris, 40px au doigt : à 24px on ratait la cible en
+          // marchant dans une salle de musée (audit tactile 2026-12-08).
+          className="w-6 h-6 pointer-coarse:w-10 pointer-coarse:h-10 flex-shrink-0 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
           title="Reculer de 15s"
+          aria-label="Reculer de 15 secondes"
         >
           <RotateCcw size={15} strokeWidth={1.8} />
         </button>
@@ -232,8 +238,9 @@ export function AudioPlayer({
           type="button"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => skip(15)}
-          className="w-6 h-6 flex-shrink-0 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
+          className="w-6 h-6 pointer-coarse:w-10 pointer-coarse:h-10 flex-shrink-0 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
           title="Avancer de 15s"
+          aria-label="Avancer de 15 secondes"
         >
           <RotateCw size={15} strokeWidth={1.8} />
         </button>

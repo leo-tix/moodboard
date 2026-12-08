@@ -14,6 +14,8 @@ import { type CartelFields } from "@/lib/visits/cartelOcr";
 import { CartelScanModal } from "@/components/visits/bento/CartelScanModal";
 import { useServerReachable } from "@/lib/offline/useServerReachable";
 import { PaletteZoneModal } from "@/components/visits/bento/PaletteZoneModal";
+import { useBackToClose } from "@/hooks/useBackToClose";
+import { useKeyboardSafeViewport } from "@/components/visits/useKeyboardSafeViewport";
 import type { BentoTile, ChecklistItem, TimelineEvent } from "@/lib/visits/bentoTypes";
 
 // Champs éditables d'un cartel (miroir des colonnes texte de VisitCartel).
@@ -92,14 +94,59 @@ export function TileSettingsModal({
   onSaveSeparator,
 }: TileSettingsModalProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => { onCloseRef.current = onClose; });
+  const open = !!tile;
+  const tileId = tile?.id ?? null;
+
+  // Fermeture « propre » : on BLUR d'abord le champ actif pour déclencher son
+  // enregistrement au blur (titre, cartel, séparateur…). Échap ou le bouton
+  // retour fermaient la modale sans blur → la dernière saisie était perdue
+  // (audit 2026-12-08). blur() déclenche onBlur de façon synchrone.
+  const requestClose = () => {
+    const active = document.activeElement as HTMLElement | null;
+    if (active && panelRef.current?.contains(active)) active.blur();
+    onCloseRef.current();
+  };
+  const requestCloseRef = useRef(requestClose);
+  useEffect(() => { requestCloseRef.current = requestClose; });
+
+  // Bouton retour du téléphone = fermer la modale (et non quitter la page).
+  useBackToClose(open, () => requestCloseRef.current());
+
+  // Pop-up ancré AU-DESSUS du clavier virtuel sur écran tactile.
+  const vp = useKeyboardSafeViewport();
 
   useEffect(() => {
-    if (!tile) return;
+    if (!open) return;
     setConfirmDelete(false);
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      // Échap déjà consommé (éditeur de texte qui quitte l'édition, menu « / »,
+      // sous-modale de scan/palette) → ne ferme PAS les réglages en plus.
+      if (e.defaultPrevented) return;
+      // Une sous-modale (dialog aria-modal posée APRÈS la nôtre dans le DOM)
+      // est ouverte : c'est à elle de réagir.
+      const dialogs = document.querySelectorAll('[aria-modal="true"]');
+      const top = dialogs[dialogs.length - 1];
+      if (top && top !== panelRef.current) return;
+      requestCloseRef.current();
+    };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [tile, onClose]);
+  }, [open, tileId]);
+
+  // Focus initial dans la modale (lecteurs d'écran, clavier) — sauf si un
+  // champ s'est déjà donné le focus (autoFocus du séparateur, éditeur texte).
+  useEffect(() => {
+    if (!open) return;
+    const raf = requestAnimationFrame(() => {
+      const panel = panelRef.current;
+      if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open, tileId]);
 
   if (typeof document === "undefined") return null;
 
@@ -115,19 +162,34 @@ export function TileSettingsModal({
             exit={{ opacity: 0 }}
             transition={{ duration: 0.15 }}
             className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[80]"
-            onClick={onClose}
+            onClick={requestClose}
           />
           <motion.div
+            ref={panelRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="tile-settings-title"
+            tabIndex={-1}
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
             transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-            className="fixed z-[81] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[calc(100vw-2rem)] max-w-md bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-2xl shadow-2xl flex flex-col overflow-hidden"
-            style={{ maxHeight: "min(85vh, 640px)" }}
+            // Tactile : ancré en HAUT de la zone visible (au-dessus du clavier
+            // virtuel) au lieu d'être centré — sinon les champs du bas passaient
+            // sous le clavier (audit 2026-12-08). Souris : centrage inchangé.
+            className={cn(
+              "fixed z-[81] left-1/2 -translate-x-1/2 w-[calc(100vw-2rem)] max-w-md bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-2xl shadow-2xl flex flex-col overflow-hidden outline-none",
+              !vp && "top-1/2 -translate-y-1/2"
+            )}
+            style={
+              vp
+                ? { top: vp.top + 12, maxHeight: Math.min(640, vp.height - 24) }
+                : { maxHeight: "min(85dvh, 640px)" }
+            }
           >
             <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)] flex-shrink-0">
-              <p className="text-sm font-medium text-[var(--text-primary)]">{DRAWER_TITLES[tile.type]}</p>
-              <button onClick={onClose} className="w-8 h-8 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors" aria-label="Fermer">
+              <p id="tile-settings-title" className="text-sm font-medium text-[var(--text-primary)]">{DRAWER_TITLES[tile.type]}</p>
+              <button onClick={requestClose} className="w-8 h-8 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors" aria-label="Fermer">
                 <X size={16} strokeWidth={2} />
               </button>
             </div>
@@ -357,6 +419,9 @@ function SeparatorForm({ label, onSave }: { label: string; onSave: (label: strin
         <input
           value={v}
           autoFocus
+          // Le serveur borne le titre à 120 caractères (il tronque désormais
+          // au lieu de rejeter tout le layout — audit 2026-12-08).
+          maxLength={120}
           onChange={(e) => setV(e.target.value)}
           onBlur={() => onSave(v)}
           onKeyDown={(e) => { if (e.key === "Enter") { onSave(v); (e.target as HTMLInputElement).blur(); } }}

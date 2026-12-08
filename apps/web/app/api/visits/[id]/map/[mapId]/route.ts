@@ -14,7 +14,7 @@ export async function PATCH(req: NextRequest, { params }: Params) {
   const { id, mapId } = await params;
   const body = await req.json().catch(() => ({}));
   const parsed = z
-    .object({ locationName: z.string().min(1).max(200), latitude: z.number(), longitude: z.number() })
+    .object({ locationName: z.string().min(1).max(200), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180) }) // bornes : audit 2026-12-08
     .safeParse(body);
   if (!parsed.success) {
     return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });

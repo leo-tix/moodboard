@@ -7,6 +7,7 @@ import { tileKey, type TileWidth } from "@/lib/visits/bentoSpans";
 import { BentoTile } from "@/components/visits/bento/BentoTile";
 import { TileContent, type ImageNavItem } from "@/components/visits/bento/TileContent";
 import { AddTileButton } from "@/components/visits/bento/AddTileButton";
+import { TileErrorBoundary } from "@/components/visits/bento/TileErrorBoundary";
 import type { SortableGrid } from "@/hooks/useSortableGrid";
 import type { BentoTile as BentoTileData } from "@/lib/visits/bentoTypes";
 
@@ -88,9 +89,11 @@ export function BentoGrid({
           !hasSeparator && "[grid-auto-flow:dense]"
         )}
       >
+        {/* Chaque tuile a sa propre barrière d'erreur : une tuile qui plante
+            n'emporte plus tout le carnet (audit 2026-12-08). */}
         {tiles.map((tile) => (
+          <TileErrorBoundary key={tileKey(tile)} w={tile.w} h={tile.h} fullWidth={tile.content.type === "separator"}>
           <BentoTile
-            key={tileKey(tile)}
             tile={tile}
             editable={editable}
             sortable={sortable}
@@ -110,6 +113,7 @@ export function BentoGrid({
             onToggleChecklistItem={onToggleChecklistItem}
             onAutoRows={onAutoRows}
           />
+          </TileErrorBoundary>
         ))}
       </div>
 

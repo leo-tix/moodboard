@@ -8,6 +8,23 @@ import { cn } from "@/lib/utils";
 import { useServerReachable } from "@/lib/offline/useServerReachable";
 import { parseYouTubeId } from "@/lib/visits/linkPreview";
 import { PlaceAutocomplete, type PlaceGeo } from "@/components/visits/PlaceAutocomplete";
+import { useBackToClose } from "@/hooks/useBackToClose";
+import { useKeyboardSafeViewport } from "@/components/visits/useKeyboardSafeViewport";
+
+// Message lisible d'une création refusée (la promesse rejette avec un Error
+// dont le message est destiné à l'utilisateur — cf. VisitJournal).
+const errorMessage = (e: unknown) =>
+  e instanceof Error && e.message ? e.message : "L'ajout a échoué. Vérifiez votre connexion, puis réessayez.";
+
+// Message d'erreur inline des sous-écrans (lien, carte, fiche wiki).
+function InlineError({ message }: { message: string | null }) {
+  if (!message) return null;
+  return (
+    <p role="alert" className="text-[11px] leading-snug text-red-400">
+      {message}
+    </p>
+  );
+}
 
 // Pop-up UNIQUE de choix de type de tuile — grille bento (2026-07-15).
 // Centrée + voile flouté, IDENTIQUE mobile et desktop (demande explicite
@@ -19,8 +36,13 @@ interface BlockTypeModalProps {
   /** Un seul module texte (titre/paragraphe/citation = formatage interne). */
   onSelectText: () => void;
   onSelectAudio: () => void;
-  onSelectEmbed: (kind: "LINK" | "YOUTUBE", url: string) => void;
-  onSelectMap: (locationName: string, latitude: number, longitude: number) => void;
+  // Lien / YouTube / carte / fiche wiki : la promesse se RÉSOUT une fois la
+  // tuile créée (le parent ferme alors la pop-up) et REJETTE en cas d'échec —
+  // la pop-up reste ouverte avec la saisie intacte et un message inline.
+  // Auparavant elle se fermait avant la requête : en cas d'échec l'URL tapée
+  // était perdue, sans aucun message (audit 2026-12-08).
+  onSelectEmbed: (kind: "LINK" | "YOUTUBE", url: string) => void | Promise<void>;
+  onSelectMap: (locationName: string, latitude: number, longitude: number) => void | Promise<void>;
   onSelectHighlight: () => void;
   onSelectChecklist: () => void;
   onSelectTimeline: () => void;
@@ -28,7 +50,7 @@ interface BlockTypeModalProps {
   onSelectTicket: () => void;
   onSelectPalette: () => void;
   /** Fiche wiki : `title` (page exacte choisie) OU `name` (recherche libre). */
-  onSelectArtist: (payload: { title?: string; name?: string }) => void;
+  onSelectArtist: (payload: { title?: string; name?: string }) => void | Promise<void>;
   onSelectSketch: () => void;
   onSelectSeparator: () => void;
 }
@@ -45,10 +67,14 @@ export function BlockTypeModal({ onClose, onSelectText, onSelectAudio, onSelectE
   const joignable = useServerReachable();
   const horsLigne = joignable === false;
   const [mode, setMode] = useState<"menu" | "LINK" | "YOUTUBE" | "MAP" | "ARTIST">("menu");
+  // Bouton retour du téléphone = fermer la pop-up (et non quitter la page).
+  useBackToClose(true, onClose);
+  // Tactile : pop-up ancrée au-dessus du clavier virtuel (champ URL, lieu…).
+  const vp = useKeyboardSafeViewport();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.defaultPrevented) return;
       // À l'intérieur d'un sous-écran (lien/image), Escape revient au menu —
       // sinon ferme carrément la pop-up.
       if (mode !== "menu") setMode("menu");
@@ -76,11 +102,17 @@ export function BlockTypeModal({ onClose, onSelectText, onSelectAudio, onSelectE
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.96, y: 8 }}
         transition={{ duration: 0.16 }}
-        className="fixed z-[71] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[calc(100vw-2rem)] max-w-xs bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-xl shadow-2xl overflow-hidden"
-        style={{ maxHeight: "min(28rem, 80vh)" }}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="block-type-title"
+        className={cn(
+          "fixed z-[71] left-1/2 -translate-x-1/2 w-[calc(100vw-2rem)] max-w-xs bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-xl shadow-2xl overflow-hidden",
+          !vp && "top-1/2 -translate-y-1/2"
+        )}
+        style={vp ? { top: vp.top + 12, maxHeight: Math.min(448, vp.height - 24) } : { maxHeight: "min(28rem, 80dvh)" }}
       >
         <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)] flex-shrink-0">
-          <p className="text-sm font-medium text-[var(--text-primary)]">{title}</p>
+          <p id="block-type-title" className="text-sm font-medium text-[var(--text-primary)]">{title}</p>
           <button
             onClick={onClose}
             className="w-7 h-7 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
@@ -91,7 +123,7 @@ export function BlockTypeModal({ onClose, onSelectText, onSelectAudio, onSelectE
         </div>
 
         {mode === "menu" && (
-          <div className="p-2 overflow-y-auto" style={{ maxHeight: "min(24rem, 68vh)" }}>
+          <div className="p-2 overflow-y-auto" style={{ maxHeight: vp ? Math.min(384, vp.height - 88) : "min(24rem, 68dvh)" }}>
             {/* Sections thématiques : le catalogue s'étoffe (modules « musée »),
                 on regroupe pour garder le choix lisible. */}
             {horsLigne && (
@@ -150,16 +182,23 @@ function MapForm({
   onSubmit,
 }: {
   onCancel: () => void;
-  onSubmit: (locationName: string, latitude: number, longitude: number) => void;
+  onSubmit: (locationName: string, latitude: number, longitude: number) => void | Promise<void>;
 }) {
   const [value, setValue] = useState("");
   const [geo, setGeo] = useState<PlaceGeo | null>(null);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const submit = () => {
+  const submit = async () => {
     if (!geo || busy) return;
     setBusy(true);
-    onSubmit(value.trim() || geo.address, geo.latitude, geo.longitude);
+    setError(null);
+    try {
+      await onSubmit(value.trim() || geo.address, geo.latitude, geo.longitude);
+    } catch (e) {
+      setError(errorMessage(e));
+      setBusy(false);
+    }
   };
 
   return (
@@ -171,6 +210,7 @@ function MapForm({
         placeholder="Rechercher un lieu…"
         className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--text-tertiary)] placeholder:text-[var(--text-tertiary)]"
       />
+      <InlineError message={error} />
       <div className="flex items-center justify-end gap-2">
         <button onClick={onCancel} className="px-3 py-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors">
           ← Retour
@@ -180,7 +220,7 @@ function MapForm({
           disabled={!geo || busy}
           className="px-3.5 py-1.5 text-xs rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)] disabled:opacity-40 transition-opacity"
         >
-          {busy ? "Ajout…" : "Ajouter"}
+          {busy ? "Envoi…" : "Ajouter"}
         </button>
       </div>
     </div>
@@ -192,11 +232,12 @@ function MapForm({
 // tape, choisit la bonne page dans la liste (évite les homonymes / mauvaise
 // résolution). Suggestions via l'API opensearch (CORS origin=*), côté client.
 interface WikiSuggestion { title: string; desc: string }
-function WikiSearchForm({ onCancel, onSubmit }: { onCancel: () => void; onSubmit: (p: { title?: string; name?: string }) => void }) {
+function WikiSearchForm({ onCancel, onSubmit }: { onCancel: () => void; onSubmit: (p: { title?: string; name?: string }) => void | Promise<void> }) {
   const [q, setQ] = useState("");
   const [suggestions, setSuggestions] = useState<WikiSuggestion[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const reqId = useRef(0);
   useEffect(() => { inputRef.current?.focus(); }, []);
@@ -226,8 +267,18 @@ function WikiSearchForm({ onCancel, onSubmit }: { onCancel: () => void; onSubmit
     return () => clearTimeout(t);
   }, [q]);
 
-  const pick = (title: string) => { if (busy) return; setBusy(true); onSubmit({ title }); };
-  const submitFree = () => { const n = q.trim(); if (!n || busy) return; setBusy(true); onSubmit({ name: n }); };
+  const send = async (payload: { title?: string; name?: string }) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await onSubmit(payload);
+    } catch (e) {
+      setError(errorMessage(e));
+      setBusy(false);
+    }
+  };
+  const pick = (title: string) => { if (busy) return; void send({ title }); };
+  const submitFree = () => { const n = q.trim(); if (!n || busy) return; void send({ name: n }); };
 
   return (
     <div className="p-4 space-y-2">
@@ -261,10 +312,11 @@ function WikiSearchForm({ onCancel, onSubmit }: { onCancel: () => void; onSubmit
         </ul>
       )}
 
+      <InlineError message={error} />
       <p className="text-[10px] text-[var(--text-tertiary)]">Choisis la bonne page — nom, dates, notice et portrait sont repris de Wikipédia.</p>
       <div className="flex items-center justify-between gap-2">
         <button onClick={onCancel} className="px-3 py-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors">← Retour</button>
-        {busy && <span className="text-xs text-[var(--text-tertiary)] flex items-center gap-1"><Loader2 size={12} className="animate-spin" /> Ajout…</span>}
+        {busy && <span className="text-xs text-[var(--text-tertiary)] flex items-center gap-1"><Loader2 size={12} className="animate-spin" /> Envoi…</span>}
       </div>
     </div>
   );
@@ -317,10 +369,11 @@ function EmbedUrlForm({
 }: {
   kind: "LINK" | "YOUTUBE";
   onCancel: () => void;
-  onSubmit: (url: string) => void;
+  onSubmit: (url: string) => void | Promise<void>;
 }) {
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -336,10 +389,16 @@ function EmbedUrlForm({
     return kind === "YOUTUBE" ? parseYouTubeId(url.trim()) !== null : /^https?:\/\//i.test(url.trim());
   })();
 
-  const submit = () => {
+  const submit = async () => {
     if (!valid || busy) return;
     setBusy(true);
-    onSubmit(url.trim());
+    setError(null);
+    try {
+      await onSubmit(url.trim());
+    } catch (e) {
+      setError(errorMessage(e));
+      setBusy(false);
+    }
   };
 
   return (
@@ -354,6 +413,7 @@ function EmbedUrlForm({
         placeholder={kind === "YOUTUBE" ? "https://youtube.com/watch?v=…" : "https://…"}
         className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--text-tertiary)] placeholder:text-[var(--text-tertiary)]"
       />
+      <InlineError message={error} />
       <div className="flex items-center justify-end gap-2">
         <button onClick={onCancel} className="px-3 py-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors">
           ← Retour
@@ -363,7 +423,7 @@ function EmbedUrlForm({
           disabled={!valid || busy}
           className="px-3.5 py-1.5 text-xs rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)] disabled:opacity-40 transition-opacity"
         >
-          {busy ? "Ajout…" : "Ajouter"}
+          {busy ? "Envoi…" : "Ajouter"}
         </button>
       </div>
     </div>

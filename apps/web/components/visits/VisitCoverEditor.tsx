@@ -1,12 +1,13 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
 import { ImageIcon, X, Check, ImagePlus, Camera, LayoutGrid, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { getThumbnailUrl } from "@/lib/storage/urls";
+import { useBackToClose } from "@/hooks/useBackToClose";
 
 interface PickImage {
   id: string;
@@ -36,6 +37,20 @@ export function VisitCoverEditor({
   const [error, setError] = useState<string | null>(null);
   const galleryRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
+  const titleId = useId();
+  const busyRef = useRef(busy);
+  useEffect(() => { busyRef.current = busy; }, [busy]);
+  const close = () => { if (!busyRef.current) setOpen(false); };
+
+  // Retour système = fermer la pop-up (pas quitter la visite) ; Échap aussi
+  // (audit 2026-12-08).
+  useBackToClose(open, close);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !e.defaultPrevented) close(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open]);
 
   const setCoverKey = async (coverKey: string | null) => {
     setBusy(true);
@@ -103,19 +118,26 @@ export function VisitCoverEditor({
                   exit={{ opacity: 0 }}
                   transition={{ duration: 0.15 }}
                   className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[80]"
-                  onClick={() => !busy && setOpen(false)}
+                  onClick={close}
                 />
                 <motion.div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-labelledby={titleId}
                   initial={{ opacity: 0, scale: 0.96, y: 8 }}
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.96, y: 8 }}
                   transition={{ duration: 0.16 }}
                   className="fixed z-[81] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[calc(100vw-2rem)] max-w-md bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-2xl shadow-2xl overflow-hidden flex flex-col"
-                  style={{ maxHeight: "min(32rem, 85vh)" }}
+                  // dvh (et non vh) : sur mobile, 85vh se calcule sur la hauteur
+                  // MAXIMALE du viewport (barre d'adresse rétractée) — centrée
+                  // en top-1/2, la pop-up débordait alors en bas, sous la barre
+                  // du navigateur (audit 2026-12-08). dvh suit la zone visible.
+                  style={{ maxHeight: "min(32rem, 85dvh)" }}
                 >
                   <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)] flex-shrink-0">
-                    <p className="text-sm font-medium text-[var(--text-primary)]">Couverture de la visite</p>
-                    <button onClick={() => !busy && setOpen(false)} className="w-7 h-7 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors" aria-label="Fermer">
+                    <p id={titleId} className="text-sm font-medium text-[var(--text-primary)]">Couverture de la visite</p>
+                    <button type="button" onClick={close} className="w-7 h-7 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors" aria-label="Fermer">
                       <X size={16} strokeWidth={2} />
                     </button>
                   </div>

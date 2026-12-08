@@ -86,6 +86,8 @@ export function FormatQuickBar({ type, w, h, onChange, autoHeight }: FormatPicke
             type="button"
             onClick={(e) => { e.stopPropagation(); onChange(o.w, o.h); }}
             aria-pressed={active}
+            // Icône seule : nom accessible explicite (audit 2026-12-08).
+            aria-label={`Format ${o.label}`}
             title={o.label}
             className={cn(
               "w-7 h-7 rounded-md flex items-center justify-center transition-colors",

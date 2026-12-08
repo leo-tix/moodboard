@@ -21,6 +21,9 @@ export const createInspirationSchema = z.object({
 });
 
 export const updateInspirationSchema = createInspirationSchema.partial().extend({
+  // `year: null` efface l'année (champ vidé dans le carnet de visite) — sans
+  // ça l'année effacée revenait au rechargement (audit visites 2026-12-08).
+  year: z.number().int().min(1000).max(new Date().getFullYear() + 1).nullable().optional(),
   isArchived: z.boolean().optional(),
   isAccepted: z.boolean().optional(),
   // Sous-ensemble de `tags` accepté depuis une suggestion IA (AiSuggestPanel)

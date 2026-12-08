@@ -14,22 +14,35 @@
 // interrompue (appli tuée, réseau coupé) reprend là où elle s'était arrêtée, et
 // un bloc déjà porteur d'un `serverId` n'est jamais renvoyé — donc pas de
 // doublon. La visite n'est marquée `synced` QUE si l'étape 3 a abouti.
+//
+// ÉCRITURES CIBLÉES (audit 2026-12-08) : la synchro ne réécrit JAMAIS la
+// visite entière. Elle gardait autrefois un instantané et le reposait après
+// chaque bloc — tout ce que l'utilisateur capturait PENDANT l'envoi (photo,
+// note, disposition) était effacé, blob compris. Chaque écriture passe
+// désormais par `updateLocalVisit` (lecture-modification-écriture dans une
+// seule transaction) et ne touche qu'aux champs de la synchro : `serverId`,
+// `uploadedId`, libération des blobs, `syncError`.
 
 import { DEFAULT_SPAN } from "@/lib/visits/bentoSpans";
 import {
   getLocalVisit,
   listLocalVisits,
-  putLocalVisit,
+  updateLocalVisit,
   TYPE_TUILE,
   type LocalBlock,
   type LocalVisit,
+  type PendingDelete,
 } from "./localVisits";
 import { serverReachable } from "./useServerReachable";
+import { estRefusDefinitif, fetchAvecDelai, HttpError, OCCUPE, sousVerrou } from "./http";
 
 export interface SyncResult {
   ok: boolean;
   serverId?: string;
   error?: string;
+  /** Une autre synchro de CETTE visite tournait déjà (autre onglet, autre
+   *  déclencheur) : rien n'a été tenté, ce n'est pas un échec. */
+  occupe?: boolean;
 }
 
 async function jsonOrThrow(res: Response, quoi: string): Promise<Record<string, unknown>> {
@@ -43,7 +56,7 @@ async function jsonOrThrow(res: Response, quoi: string): Promise<Record<string, 
     throw new Error("Session expirée — rouvre l'application en ligne pour te reconnecter, puis réessaie.");
   }
   if (res.status === 401) {
-    throw new Error("Session expirée — reconnecte-toi, puis réessaie l'envoi.");
+    throw new HttpError("Session expirée — reconnecte-toi, puis réessaie l'envoi.", 401);
   }
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: unknown };
@@ -59,10 +72,24 @@ async function jsonOrThrow(res: Response, quoi: string): Promise<Record<string, 
       const champs = Object.entries(f.fieldErrors ?? {}).map(([c, m]) => `${c} : ${m.join(", ")}`);
       motif = [...(f.formErrors ?? []), ...champs].join(" · ") || JSON.stringify(brut).slice(0, 120);
     }
-    throw new Error(`${quoi} — ${res.status}${motif ? ` : ${motif}` : ""}`);
+    // HttpError (avec le code) : c'est lui qui permet de distinguer un refus
+    // définitif d'un bloc (on l'écarte, on continue) d'un incident passager
+    // (on arrête, on reprendra) — audit 2026-12-08.
+    throw new HttpError(`${quoi} — ${res.status}${motif ? ` : ${motif}` : ""}`, res.status);
   }
   return (await res.json().catch(() => ({}))) as Record<string, unknown>;
 }
+
+/** Bloc impossible à envoyer pour une raison locale (fichier disparu de
+ *  l'appareil) : traité comme un refus définitif, il ne doit pas bloquer les
+ *  autres. */
+class BlocIrrecuperable extends Error {}
+
+/** Écriture de la synchro : ciblée, sans toucher à la révision utilisateur. */
+const ecrire = (localId: string, mutate: (v: LocalVisit) => void | boolean) =>
+  updateLocalVisit(localId, mutate, { parUtilisateur: false });
+
+const trouver = (v: LocalVisit, blockId: string) => v.blocks.find((b) => b.localId === blockId);
 
 /**
  * La visite visée par `serverId` existe-t-elle ENCORE et m'appartient-elle ?
@@ -77,7 +104,7 @@ async function jsonOrThrow(res: Response, quoi: string): Promise<Record<string, 
  */
 async function visiteEncoreLa(serverId: string): Promise<boolean | null> {
   try {
-    const res = await fetch(`/api/visits/${serverId}/layout`);
+    const res = await fetchAvecDelai(`/api/visits/${serverId}/layout`, {}, 15_000);
     if (res.status === 404) return false;
     if (res.ok) return true;
     return null;                       // 401, 500… : indécidable
@@ -91,17 +118,27 @@ async function visiteEncoreLa(serverId: string): Promise<boolean | null> {
  * que la synchro la RECRÉE au lieu de s'acharner. Aucun risque de doublon —
  * la visite d'origine n'existe plus.
  *
- * Un bloc dont le fichier a déjà été libéré ne peut plus être renvoyé ; on
- * garde son identifiant mort pour qu'il soit sauté, et on le compte. Ses
- * images restent dans la bibliothèque : la suppression d'une visite ne détruit
- * pas les inspirations rattachées.
+ * Une photo déjà envoyée existe toujours dans la bibliothèque (supprimer une
+ * visite ne détruit pas ses inspirations) : on la RATTACHE simplement à la
+ * nouvelle visite. Un mémo ou un croquis dont le fichier a déjà été libéré ne
+ * peut plus être renvoyé ; on garde son identifiant mort pour qu'il soit
+ * sauté, et on le compte.
  */
 function oublierLeServeur(visit: LocalVisit): number {
   visit.serverId = undefined;
+  // Les suppressions visaient l'ancienne visite : sans objet désormais.
+  visit.pendingDeletes = undefined;
   let irrecuperables = 0;
   for (const b of visit.blocks) {
-    const renvoyable =
-      b.type === "note" || b.type === "separator" || !!b.payload || !!b.blob;
+    b.dirty = undefined;
+    b.syncError = undefined;
+    if (b.type === "photo" && b.serverId) {
+      b.uploadedId = b.serverId;
+      b.serverId = undefined;
+      continue;
+    }
+    const aFichier = b.type === "photo" || b.type === "memo" || b.type === "sketch";
+    const renvoyable = aFichier ? !!b.blob || !!b.uploadedId : true;
     if (renvoyable) b.serverId = undefined;
     else if (b.serverId) irrecuperables++;
   }
@@ -109,10 +146,12 @@ function oublierLeServeur(visit: LocalVisit): number {
 }
 
 /** Étape 1 — la visite. Idempotente : ne recrée rien si `serverId` existe. */
-async function ensureVisit(visit: LocalVisit): Promise<string> {
+async function ensureVisit(localId: string): Promise<string> {
+  const visit = await getLocalVisit(localId);
+  if (!visit) throw new Error("Visite introuvable sur l'appareil.");
   if (visit.serverId) return visit.serverId;
 
-  const res = await fetch("/api/visits", {
+  const res = await fetchAvecDelai("/api/visits", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -130,23 +169,28 @@ async function ensureVisit(visit: LocalVisit): Promise<string> {
 
   // Persisté AVANT toute autre requête : si l'application meurt juste après,
   // la reprise réutilisera cette visite au lieu d'en créer une seconde.
-  visit.serverId = serverId;
-  await putLocalVisit(visit);
+  await ecrire(localId, (v) => { v.serverId = serverId; });
   return serverId;
 }
 
-/** Étape 2 — un bloc. Renvoie son identifiant serveur. */
-// Modules de DONNÉES : une sous-route par type, même contrat (POST → { id }).
-// Au niveau du module car `pushBlockFiles` s'en sert aussi pour composer
-// l'adresse de la sous-route fichier `/<module>/<id>/photo`.
+// Modules de DONNÉES : une sous-route par type, même contrat (POST → { id },
+// PATCH / DELETE sur `/<module>/<id>`). Au niveau du module car
+// `pushBlockFiles` s'en sert aussi pour composer l'adresse de la sous-route
+// fichier `/<module>/<id>/photo`.
 const SOUS_ROUTE: Partial<Record<string, string>> = {
   highlight: "highlight", checklist: "checklist", timeline: "timeline",
   cartel: "cartel", ticket: "ticket", palette: "palette",
 };
 
-async function pushBlock(visitServerId: string, block: LocalBlock, visitTitle: string): Promise<string> {
+function fichierOuErreur(block: LocalBlock): Blob {
+  if (!block.blob) throw new BlocIrrecuperable("Fichier introuvable sur l'appareil — impossible de l'envoyer.");
+  return block.blob;
+}
+
+/** Étape 2 — création d'un bloc (hors photo). Renvoie son identifiant serveur. */
+async function creerBloc(visitServerId: string, block: LocalBlock): Promise<string> {
   if (block.type === "note") {
-    const res = await fetch(`/api/visits/${visitServerId}/notes`, {
+    const res = await fetchAvecDelai(`/api/visits/${visitServerId}/notes`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ content: block.content ?? "" }),
@@ -157,11 +201,11 @@ async function pushBlock(visitServerId: string, block: LocalBlock, visitTitle: s
 
   if (block.type === "memo") {
     const fd = new FormData();
-    fd.append("file", block.blob!, block.filename ?? "memo.webm");
+    fd.append("file", fichierOuErreur(block), block.filename ?? "memo.webm");
     fd.append("durationSec", String(block.durationSec ?? 1));
     if (block.transcript) fd.append("transcript", block.transcript);
     if (block.wordTimings?.length) fd.append("wordTimings", JSON.stringify(block.wordTimings));
-    const res = await fetch(`/api/visits/${visitServerId}/audio`, { method: "POST", body: fd });
+    const res = await fetchAvecDelai(`/api/visits/${visitServerId}/audio`, { method: "POST", body: fd });
     const audio = await jsonOrThrow(res, "Envoi d'un mémo vocal");
     return String(audio.id ?? "");
   }
@@ -176,7 +220,7 @@ async function pushBlock(visitServerId: string, block: LocalBlock, visitTitle: s
     const corps = Object.fromEntries(
       Object.entries(block.payload ?? {}).filter(([, v]) => v !== null && v !== undefined),
     );
-    const res = await fetch(`/api/visits/${visitServerId}/${route}`, {
+    const res = await fetchAvecDelai(`/api/visits/${visitServerId}/${route}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(corps),
@@ -189,19 +233,21 @@ async function pushBlock(visitServerId: string, block: LocalBlock, visitTitle: s
   // les photos et les mémos : FormData + champ `file`).
   if (block.type === "sketch") {
     const fd = new FormData();
-    fd.append("file", block.blob!, block.filename ?? "croquis.png");
-    const res = await fetch(`/api/visits/${visitServerId}/sketch`, { method: "POST", body: fd });
+    fd.append("file", fichierOuErreur(block), block.filename ?? "croquis.png");
+    const res = await fetchAvecDelai(`/api/visits/${visitServerId}/sketch`, { method: "POST", body: fd });
     const cree = await jsonOrThrow(res, "Envoi d'un croquis");
     return String(cree.id ?? "");
   }
 
   // Séparateur : pas de table dédiée, son libellé vit DANS la disposition.
   // Il n'a donc rien à créer côté serveur ; son identifiant local fait foi.
-  if (block.type === "separator") return block.localId;
+  return block.localId;
+}
 
-  // photo : upload de l'image, puis rattachement à la visite
+/** Photo, temps 1 : envoi de l'image. Renvoie l'identifiant d'inspiration. */
+async function envoyerPhoto(block: LocalBlock, visitTitle: string): Promise<string> {
   const fd = new FormData();
-  fd.append("file", block.blob!, block.filename ?? "photo.jpg");
+  fd.append("file", fichierOuErreur(block), block.filename ?? "photo.jpg");
   // Titre saisi dans les réglages de la tuile hors ligne, sinon le nom de la
   // visite (comportement par défaut en ligne). Sans cette priorité, une
   // légende écrite pendant la visite serait perdue à l'envoi.
@@ -209,32 +255,90 @@ async function pushBlock(visitServerId: string, block: LocalBlock, visitTitle: s
     ? block.payload.title.trim()
     : visitTitle;
   if (titrePhoto) fd.append("title", titrePhoto);
-  const up = await fetch("/api/upload/image", { method: "POST", body: fd });
+  const up = await fetchAvecDelai("/api/upload/image", { method: "POST", body: fd });
   const img = await jsonOrThrow(up, "Envoi d'une photo");
   const inspirationId = String(img.inspirationId ?? "");
   if (!inspirationId) throw new Error("Le serveur n'a pas renvoyé d'identifiant d'image.");
+  return inspirationId;
+}
 
-  const attach = await fetch(`/api/visits/${visitServerId}`, {
+/** Photo, temps 2 : rattachement à la visite. Rejouable seul. */
+async function rattacherPhoto(visitServerId: string, inspirationId: string): Promise<void> {
+  const attach = await fetchAvecDelai(`/api/visits/${visitServerId}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ addInspirationIds: [inspirationId] }),
   });
   await jsonOrThrow(attach, "Rattachement d'une photo");
-  return inspirationId;
 }
 
-/** Étape 3 — la disposition, construite à partir des identifiants SERVEUR.
- *
- *  FUSION, pas remplacement. Quand on ajoute des blocs à une visite déjà
- *  synchronisée, l'utilisateur a pu réorganiser ses tuiles en ligne entre
- *  temps : reconstruire la disposition depuis l'ordre local écraserait son
- *  arrangement. On lit donc l'existant et on n'y AJOUTE que les tuiles absentes.
+/**
+ * Bloc DÉJÀ synchronisé puis modifié hors ligne : envoi de la modification.
+ * Auparavant la synchro sautait tout bloc porteur d'un `serverId` — la
+ * modification restait sur l'appareil et n'arrivait jamais (audit 2026-12-08).
+ * Les séparateurs sont traités avec la disposition (leur libellé y vit) ; les
+ * mémos et croquis ne sont pas modifiables hors ligne.
  */
+async function modifierBloc(block: LocalBlock, visitServerId: string): Promise<void> {
+  const id = block.serverId!;
+  if (block.type === "note") {
+    const res = await fetchAvecDelai(`/api/visits/${visitServerId}/notes/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: block.content ?? "" }),
+    });
+    await jsonOrThrow(res, "Modification d'une note");
+    return;
+  }
+  const route = SOUS_ROUTE[block.type];
+  if (route) {
+    // Les schémas de MODIFICATION acceptent null sur les champs facultatifs :
+    // c'est même ce qui permet de VIDER un champ. On envoie donc tel quel.
+    const res = await fetchAvecDelai(`/api/visits/${visitServerId}/${route}/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(block.payload ?? {}),
+    });
+    await jsonOrThrow(res, `Modification d'un module ${block.type}`);
+    return;
+  }
+  if (block.type === "photo") {
+    // Légende de la photo (titre / auteur / année) — portée par l'inspiration.
+    // Le schéma refuse null et un titre vide : on n'envoie que le valide.
+    const p = block.payload ?? {};
+    const corps: Record<string, unknown> = {};
+    if (typeof p.title === "string" && p.title.trim()) corps.title = p.title.trim();
+    if (p.author !== undefined) corps.author = typeof p.author === "string" ? p.author : "";
+    if (typeof p.year === "number" && Number.isInteger(p.year)) corps.year = p.year;
+    if (Object.keys(corps).length === 0) return;
+    const res = await fetchAvecDelai(`/api/inspirations/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(corps),
+    });
+    await jsonOrThrow(res, "Modification d'une photo");
+  }
+}
+
+/** Suppression, côté serveur, d'un bloc supprimé hors ligne. 404 = déjà fait. */
+async function supprimerCoteServeur(visitServerId: string, d: PendingDelete): Promise<void> {
+  const route =
+    d.type === "note" ? "notes"
+    : d.type === "memo" ? "audio"
+    : d.type === "sketch" ? "sketch"
+    // Photo : DÉTACHÉE du carnet, pas détruite — elle reste en bibliothèque,
+    // exactement comme une suppression en ligne.
+    : d.type === "photo" ? "inspirations"
+    : SOUS_ROUTE[d.type];
+  if (!route) return; // séparateur : traité avec la disposition
+  const res = await fetchAvecDelai(`/api/visits/${visitServerId}/${route}/${d.serverId}`, { method: "DELETE" });
+  if (res.status === 404) return;
+  await jsonOrThrow(res, "Suppression d'un élément");
+}
+
 /**
  * Fichiers d'un module (photo de billet, source de palette) — envoyés sur la
  * sous-route `/<module>/<id>/photo`, donc seulement une fois le module créé.
- * Idempotent : `block.files` est vidé après confirmation, et un bloc sans
- * fichier en attente ne repasse pas ici.
  */
 async function pushBlockFiles(visitServerId: string, block: LocalBlock): Promise<void> {
   const route = SOUS_ROUTE[block.type];
@@ -244,143 +348,353 @@ async function pushBlockFiles(visitServerId: string, block: LocalBlock): Promise
   for (const [, f] of fichiers) {
     const fd = new FormData();
     fd.append("file", f.blob, f.filename);
-    const res = await fetch(
+    const res = await fetchAvecDelai(
       `/api/visits/${visitServerId}/${route}/${block.serverId}/photo`,
       { method: "POST", body: fd },
     );
     await jsonOrThrow(res, "Envoi de la photo d'un module");
   }
-  // Libéré comme les blobs de capture : le fichier vit sur R2, le garder en
-  // double ne protège plus rien.
-  block.files = undefined;
 }
 
-async function pushLayout(
-  visitServerId: string,
-  blocks: LocalBlock[],
-  layoutLocal?: LocalVisit["layout"],
-): Promise<void> {
+/** Reste-t-il quelque chose à envoyer pour ce bloc ? */
+function aEnvoyer(b: LocalBlock): boolean {
+  if (!b.serverId) return true;
+  if (b.files && Object.keys(b.files).length > 0) return true;
+  // Séparateur modifié : traité par la disposition, pas bloc par bloc.
+  return !!b.dirty && b.type !== "separator";
+}
+
+/**
+ * Étape 2 pour UN bloc, relu frais depuis la base. Chaque résultat est
+ * persisté AUSSITÔT obtenu, par une écriture ciblée :
+ *  · l'identifiant serveur dès la création — AVANT les fichiers du module.
+ *    Persisté après, un échec sur le fichier faisait relire au `catch` une
+ *    copie sans identifiant, et la reprise recréait le module : doublon ;
+ *  · pour une photo, l'identifiant d'image dès l'envoi — AVANT le
+ *    rattachement. Une reprise ne rejoue alors que le rattachement, au lieu
+ *    de ré-envoyer l'image (audit 2026-12-08).
+ */
+async function traiterBloc(localId: string, visitServerId: string, blockId: string, titre: string): Promise<void> {
+  const v = await getLocalVisit(localId);
+  const b = v ? trouver(v, blockId) : undefined;
+  if (!b) return;
+  // Révision au départ : si l'utilisateur modifie le bloc pendant l'envoi, ce
+  // qui est parti est périmé — on le marque alors `dirty` pour la suite.
+  const rev = b.rev ?? 0;
+
+  if (!b.serverId) {
+    let serverId: string;
+    if (b.type === "photo") {
+      let inspirationId = b.uploadedId;
+      if (!inspirationId) {
+        inspirationId = await envoyerPhoto(b, titre);
+        const id = inspirationId;
+        await ecrire(localId, (x) => {
+          const blk = trouver(x, blockId);
+          if (!blk) return false;
+          blk.uploadedId = id;
+          // L'image est sur R2 : le blob local ne protège plus rien.
+          blk.blob = undefined;
+        });
+      }
+      await rattacherPhoto(visitServerId, inspirationId);
+      serverId = inspirationId;
+    } else {
+      serverId = await creerBloc(visitServerId, b);
+    }
+    if (!serverId) throw new Error("Le serveur n'a pas renvoyé d'identifiant.");
+
+    await ecrire(localId, (x) => {
+      const blk = trouver(x, blockId);
+      if (!blk) {
+        // Supprimé sur l'appareil PENDANT l'envoi : il existe maintenant côté
+        // serveur, il faut donc l'y supprimer aussi.
+        x.pendingDeletes = [...(x.pendingDeletes ?? []), { type: b.type, serverId }];
+        return;
+      }
+      blk.serverId = serverId;
+      blk.uploadedId = undefined;
+      blk.syncError = undefined;
+      // LIBÉRATION IMMÉDIATE DU BLOB — dès que le serveur a confirmé le bloc,
+      // le fichier existe sur R2 : le garder en double sur l'appareil ne
+      // protège plus rien et sature le téléphone (une visite = 50-100 Mo de
+      // photos).
+      blk.blob = undefined;
+      if ((blk.rev ?? 0) !== rev) blk.dirty = true;
+    });
+    b.serverId = serverId;
+  } else if (b.dirty && b.type !== "separator") {
+    await modifierBloc(b, visitServerId);
+    await ecrire(localId, (x) => {
+      const blk = trouver(x, blockId);
+      if (!blk) return false;
+      blk.syncError = undefined;
+      if ((blk.rev ?? 0) === rev) blk.dirty = undefined;
+    });
+  }
+
+  // Fichiers d'un module : APRÈS la création, et l'identifiant est déjà
+  // persisté — un échec ici ne recréera donc pas le module à la reprise.
+  if (b.files && Object.keys(b.files).length > 0 && SOUS_ROUTE[b.type]) {
+    await pushBlockFiles(visitServerId, b);
+    await ecrire(localId, (x) => {
+      const blk = trouver(x, blockId);
+      if (!blk) return false;
+      // Un fichier joint pendant l'envoi n'est pas encore parti : on le garde.
+      if ((blk.rev ?? 0) === rev) blk.files = undefined;
+    });
+  }
+}
+
+/** Rejoue les suppressions de blocs déjà synchronisés. Renvoie le nombre de
+ *  suppressions refusées (abandonnées : les rejouer ne changerait rien). */
+async function rejouerSuppressions(localId: string, visitServerId: string): Promise<number> {
+  const v = await getLocalVisit(localId);
+  let refusees = 0;
+  for (const d of v?.pendingDeletes ?? []) {
+    if (d.type === "separator") continue; // retiré avec la disposition
+    try {
+      await supprimerCoteServeur(visitServerId, d);
+    } catch (err) {
+      if (!estRefusDefinitif(err)) throw err;
+      refusees++;
+    }
+    await ecrire(localId, (x) => {
+      x.pendingDeletes = (x.pendingDeletes ?? []).filter((p) => !(p.serverId === d.serverId && p.type === d.type));
+    });
+  }
+  return refusees;
+}
+
+type TuileServeur = { type: string; id: string; label?: unknown; [k: string]: unknown };
+
+/** Étape 3 — la disposition, construite à partir des identifiants SERVEUR.
+ *
+ *  FUSION, pas remplacement. Quand on ajoute des blocs à une visite déjà
+ *  synchronisée, l'utilisateur a pu réorganiser ses tuiles en ligne entre
+ *  temps : reconstruire la disposition depuis l'ordre local écraserait son
+ *  arrangement. On lit donc l'existant et on n'y AJOUTE que les tuiles absentes
+ *  — plus, pour les séparateurs (dont le libellé vit dans la disposition), les
+ *  libellés modifiés et les séparateurs supprimés hors ligne.
+ */
+async function pushLayout(visitServerId: string, visit: LocalVisit): Promise<void> {
   const tuileDe = (t: string) => TYPE_TUILE[t as keyof typeof TYPE_TUILE] ?? t;
+  // Blocs refusés : pas d'identifiant serveur valable, pas de tuile.
+  const blocks = visit.blocks.filter((b) => b.serverId && !b.syncError);
+  const parLocal = new Map(blocks.map((b) => [b.localId, b]));
+
+  // Libellé d'un séparateur : il vit dans `payload.label` côté appareil, dans
+  // la tuile côté serveur. Sans le recopier ici, un séparateur créé hors ligne
+  // arrivait sans texte.
+  const libelle = (b: LocalBlock | undefined): { label?: string } =>
+    b?.type === "separator" && typeof b.payload?.label === "string" ? { label: b.payload.label } : {};
+  const parDefaut = (b: LocalBlock) => {
+    const type = tuileDe(b.type);
+    const span = DEFAULT_SPAN[type as keyof typeof DEFAULT_SPAN] ?? { w: 2, h: 1 };
+    return { type, id: b.serverId!, w: span.w, h: span.h, ...libelle(b) };
+  };
 
   // REMAPPAGE : la disposition éditée hors ligne référence les identifiants
   // LOCAUX. On les traduit en identifiants serveur ici, à la toute fin, quand
   // chaque bloc en possède un. Une tuile dont le bloc n'a pas été confirmé est
   // ÉCARTÉE plutôt que référencée à vide — c'est ce qui ferait disparaître des
   // tuiles de la grille (docs/carnet-hors-ligne.md §4).
-  const versServeur = new Map(blocks.filter((b) => b.serverId).map((b) => [b.localId, b.serverId!]));
-
-  const locales = (layoutLocal && layoutLocal.length > 0)
+  const layoutLocal = visit.layout ?? [];
+  const placesLocalement = new Set(layoutLocal.map((t) => String(t.id)));
+  const locales: TuileServeur[] = [
     // Disposition explicitement éditée hors ligne : on la respecte.
-    ? layoutLocal
-        .map((t) => {
-          const id = versServeur.get(String(t.id)) ?? null;
-          return id ? { ...t, id, type: tuileDe(String(t.type)) } : null;
-        })
-        .filter((t): t is NonNullable<typeof t> => t !== null)
-    // Sinon : ordre de capture, formats par défaut.
-    : blocks
-        .filter((b) => b.serverId)
-        .map((b) => {
-          const type = tuileDe(b.type);
-          const span = DEFAULT_SPAN[type as keyof typeof DEFAULT_SPAN] ?? { w: 2, h: 1 };
-          return { type, id: b.serverId!, w: span.w, h: span.h };
-        });
-  if (locales.length === 0) return;
+    ...layoutLocal.flatMap((t) => {
+      const b = parLocal.get(String(t.id));
+      return b ? [{ ...t, id: b.serverId!, type: tuileDe(String(t.type)), ...libelle(b) }] : [];
+    }),
+    // Puis les blocs sans tuile (ordre de capture, formats par défaut) — un
+    // bloc capturé après la dernière édition de la disposition n'en aurait
+    // sinon jamais.
+    ...blocks.filter((b) => !placesLocalement.has(b.localId)).map(parDefaut),
+  ];
 
-  // Disposition déjà en place côté serveur (vide pour une visite neuve).
-  let existante: { type: string; id: string }[] = [];
-  try {
-    const res = await fetch(`/api/visits/${visitServerId}/layout`);
-    if (res.ok) {
-      const data = (await res.json()) as { layout?: { type: string; id: string }[] };
-      if (Array.isArray(data.layout)) existante = data.layout;
-    }
-  } catch {
-    // Lecture impossible : on préfère ne rien écraser plutôt que deviner.
-    // Les tuiles nouvelles seront reprises à la prochaine synchro.
-    return;
-  }
+  const sepSupprimes = new Set(
+    (visit.pendingDeletes ?? []).filter((d) => d.type === "separator").map((d) => d.serverId),
+  );
+  const sepModifies = new Map(
+    blocks.filter((b) => b.type === "separator" && b.dirty).map((b) => [b.serverId!, libelle(b).label]),
+  );
+  if (locales.length === 0 && sepSupprimes.size === 0 && sepModifies.size === 0) return;
+
+  // Disposition déjà en place côté serveur (vide pour une visite neuve). Une
+  // lecture impossible ou en erreur ARRÊTE la synchro : continuer avec une
+  // liste vide écraserait l'arrangement existant, et se taire déclarerait la
+  // visite « synchronisée » sans que les nouvelles tuiles soient placées
+  // (audit 2026-12-08).
+  const lu = await jsonOrThrow(
+    await fetchAvecDelai(`/api/visits/${visitServerId}/layout`),
+    "Lecture de la mise en page",
+  );
+  const existante: TuileServeur[] = Array.isArray(lu.layout) ? (lu.layout as TuileServeur[]) : [];
+
+  let change = false;
+  const fusion = existante
+    .filter((t) => {
+      const garde = !(t.type === "separator" && sepSupprimes.has(t.id));
+      if (!garde) change = true;
+      return garde;
+    })
+    .map((t) => {
+      const label = t.type === "separator" ? sepModifies.get(t.id) : undefined;
+      if (label === undefined || label === t.label) return t;
+      change = true;
+      return { ...t, label };
+    });
 
   const deja = new Set(existante.map((t) => `${t.type}:${t.id}`));
   const ajouts = locales.filter((t) => !deja.has(`${t.type}:${t.id}`));
-  if (ajouts.length === 0) return; // rien de neuf à placer
+  if (ajouts.length === 0 && !change) return; // rien de neuf à placer
 
-  const res = await fetch(`/api/visits/${visitServerId}/layout`, {
+  const res = await fetchAvecDelai(`/api/visits/${visitServerId}/layout`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ layout: [...existante, ...ajouts] }),
+    body: JSON.stringify({ layout: [...fusion, ...ajouts] }),
   });
   await jsonOrThrow(res, "Mise en page du carnet");
 }
 
 /**
  * Synchronise UNE visite locale. Sûre à rappeler : reprend où elle en était.
+ *
+ * `relancerRefus` (défaut : oui) — renvoie aussi les blocs précédemment
+ * refusés. C'est le cas d'une relance MANUELLE ; la synchro automatique passe
+ * `false` pour ne pas renvoyer en boucle un bloc voué à l'échec (quota…).
  */
-export async function syncLocalVisit(localId: string): Promise<SyncResult> {
-  const visit = await getLocalVisit(localId);
-  if (!visit) return { ok: false, error: "Visite introuvable sur l'appareil." };
-  if (visit.syncState === "synced" && visit.serverId) return { ok: true, serverId: visit.serverId };
+export async function syncLocalVisit(
+  localId: string,
+  { relancerRefus = true }: { relancerRefus?: boolean } = {},
+): Promise<SyncResult> {
+  // Verrou PAR VISITE, inter-onglets : la relance manuelle de /hors-ligne et
+  // la synchro automatique pouvaient tourner en même temps sur la même
+  // visite et créer chaque bloc deux fois (audit 2026-12-08).
+  const r = await sousVerrou(`moodboard-sync-visit-${localId}`, () => syncSousVerrou(localId, relancerRefus));
+  return r === OCCUPE ? { ok: false, occupe: true, error: "Envoi déjà en cours." } : r;
+}
 
-  visit.syncState = "syncing";
-  visit.lastError = undefined;
-  await putLocalVisit(visit);
+async function syncSousVerrou(localId: string, relancerRefus: boolean): Promise<SyncResult> {
+  const depart = await getLocalVisit(localId);
+  if (!depart) return { ok: false, error: "Visite introuvable sur l'appareil." };
+  if (depart.syncState === "synced" && depart.serverId) return { ok: true, serverId: depart.serverId };
+  const revDepart = depart.rev ?? 0;
+  const titre = depart.exhibition?.trim() || depart.place;
+
+  await ecrire(localId, (v) => { v.syncState = "syncing"; v.lastError = undefined; });
 
   try {
     // Visite déjà synchronisée : vérifier qu'elle EXISTE toujours avant de lui
     // envoyer quoi que ce soit. Sinon on retape indéfiniment sur un identifiant
     // mort et rien ne repart jamais.
     let perdus = 0;
-    if (visit.serverId && (await visiteEncoreLa(visit.serverId)) === false) {
-      perdus = oublierLeServeur(visit);
-      await putLocalVisit(visit);
+    if (depart.serverId && (await visiteEncoreLa(depart.serverId)) === false) {
+      await ecrire(localId, (v) => { perdus = oublierLeServeur(v); });
     }
 
-    const serverId = await ensureVisit(visit);
-    const titre = visit.exhibition?.trim() || visit.place;
+    const serverId = await ensureVisit(localId);
+    const suppressionsRefusees = await rejouerSuppressions(localId, serverId);
 
-    for (const block of visit.blocks) {
-      // Un bloc déjà envoyé est sauté — SAUF s'il lui reste un fichier à
-      // joindre. Un module se crée en deux temps (la ligne, puis sa photo sur
-      // une sous-route) : si l'envoi s'interrompt entre les deux, un simple
-      // `continue` perdrait la photo définitivement, alors que le module, lui,
-      // est bien passé. On reprend donc au fichier.
-      if (block.serverId && !block.files) continue;
-
-      if (!block.serverId) {
-        block.serverId = await pushBlock(serverId, block, titre);
+    // Un bloc REFUSÉ (quota, format…) ne bloque plus toute la visite : il est
+    // marqué en échec, motif à l'appui, et l'on passe aux suivants. Seul un
+    // incident passager (réseau, session, 5xx) arrête la synchro — reprendre
+    // plus tard a alors du sens (audit 2026-12-08).
+    //
+    // Plusieurs passes : un bloc ajouté PENDANT l'envoi est pris dans la
+    // suivante, au lieu d'attendre la prochaine synchro.
+    const refusesIci = new Set<string>();
+    for (let passe = 0; passe < 3; passe++) {
+      const v = await getLocalVisit(localId);
+      if (!v) break;
+      const aTraiter = v.blocks.filter(
+        (b) => aEnvoyer(b) && !refusesIci.has(b.localId) && (relancerRefus || !b.syncError),
+      );
+      if (aTraiter.length === 0) break;
+      for (const b of aTraiter) {
+        try {
+          await traiterBloc(localId, serverId, b.localId, titre);
+        } catch (err) {
+          const definitif = estRefusDefinitif(err) || err instanceof BlocIrrecuperable;
+          if (!definitif) throw err;
+          // 404 : soit le bloc, soit la VISITE a disparu. Dans le second cas
+          // tous les blocs seraient marqués refusés à tort — on arrête, la
+          // prochaine synchro recréera la visite (cf. `visiteEncoreLa`).
+          if (err instanceof HttpError && err.status === 404 && (await visiteEncoreLa(serverId)) !== true) {
+            throw err;
+          }
+          refusesIci.add(b.localId);
+          const motif = (err as Error).message.slice(0, 200);
+          await ecrire(localId, (x) => {
+            const blk = trouver(x, b.localId);
+            if (!blk) return false;
+            blk.syncError = motif;
+          });
+        }
       }
-      await pushBlockFiles(serverId, block);
-      // LIBÉRATION IMMÉDIATE DU BLOB — dès que le serveur a confirmé le bloc,
-      // le fichier existe sur R2 : le garder en double sur l'appareil ne
-      // protège plus rien et sature le téléphone (une visite = 50-100 Mo de
-      // photos). On ne le supprime QU'APRÈS confirmation, et une reprise n'en
-      // a pas besoin puisqu'un bloc porteur d'un serverId n'est jamais renvoyé.
-      block.blob = undefined;
-      // Persistance APRÈS CHAQUE bloc : c'est ce qui rend la reprise possible
-      // et empêche les doublons si l'envoi s'interrompt au milieu.
-      visit.updatedAt = Date.now();
-      await putLocalVisit(visit);
     }
 
-    await pushLayout(serverId, visit.blocks, visit.layout);
+    // Étape 3 — avec les blocs CONFIRMÉS uniquement.
+    const avantMiseEnPage = await getLocalVisit(localId);
+    if (avantMiseEnPage) {
+      await pushLayout(serverId, avantMiseEnPage);
+      // Séparateurs : leurs modifications et suppressions sont parties avec
+      // la disposition.
+      const sepEnvoyes = new Set(
+        (avantMiseEnPage.pendingDeletes ?? []).filter((d) => d.type === "separator").map((d) => d.serverId),
+      );
+      await ecrire(localId, (x) => {
+        for (const blk of x.blocks) {
+          const avant = trouver(avantMiseEnPage, blk.localId);
+          if (blk.type === "separator" && blk.dirty && avant && (blk.rev ?? 0) === (avant.rev ?? 0)) {
+            blk.dirty = undefined;
+          }
+        }
+        x.pendingDeletes = (x.pendingDeletes ?? []).filter(
+          (d) => !(d.type === "separator" && sepEnvoyes.has(d.serverId)),
+        );
+      });
+    }
 
-    visit.syncState = "synced";
-    visit.updatedAt = Date.now();
-    // Pas un échec — la visite est bien partie — mais l'utilisateur doit
-    // savoir que N éléments d'une visite supprimée n'ont pas pu suivre.
-    visit.lastError = perdus > 0
-      ? `Visite recréée (l'ancienne avait été supprimée). ${perdus} élément${perdus > 1 ? "s" : ""} déjà envoyé${perdus > 1 ? "s" : ""} n'${perdus > 1 ? "ont" : "a"} pas pu être repris — retrouve-les dans la bibliothèque.`
-      : undefined;
-    await putLocalVisit(visit);
-    return { ok: true, serverId };
+    let resultat: SyncResult = { ok: true, serverId };
+    await ecrire(localId, (v) => {
+      v.updatedAt = Date.now();
+      const refuses = v.blocks.filter((b) => b.syncError);
+      const avertissements: string[] = [];
+      // Pas un échec — la visite est bien partie — mais l'utilisateur doit
+      // savoir que N éléments d'une visite supprimée n'ont pas pu suivre.
+      if (perdus > 0) {
+        avertissements.push(`Visite recréée (l'ancienne avait été supprimée). ${perdus} élément${perdus > 1 ? "s" : ""} déjà envoyé${perdus > 1 ? "s" : ""} n'${perdus > 1 ? "ont" : "a"} pas pu être repris — retrouve-les dans la bibliothèque.`);
+      }
+      if (suppressionsRefusees > 0) {
+        avertissements.push(`${suppressionsRefusees} suppression${suppressionsRefusees > 1 ? "s" : ""} refusée${suppressionsRefusees > 1 ? "s" : ""} par le serveur — vérifie le carnet en ligne.`);
+      }
+      if (refuses.length > 0) {
+        // Le reste est parti ; les blocs refusés restent sur l'appareil, avec
+        // leur motif, jusqu'à correction ou relance manuelle.
+        v.syncState = "error";
+        v.lastError = [
+          `${refuses.length} élément${refuses.length > 1 ? "s" : ""} refusé${refuses.length > 1 ? "s" : ""} — ${refuses[0].syncError}`,
+          ...avertissements,
+        ].join(" ").slice(0, 400);
+        resultat = { ok: false, serverId, error: v.lastError };
+        return;
+      }
+      // Modifiée PENDANT la synchro (photo prise, note éditée…) : pas
+      // « synchronisée » — la passe suivante enverra ce qui manque.
+      v.syncState = (v.rev ?? 0) !== revDepart ? "local" : "synced";
+      v.lastError = avertissements.length > 0 ? avertissements.join(" ") : undefined;
+    });
+    return resultat;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     // On NE SUPPRIME RIEN : la visite reste intacte sur l'appareil, prête pour
     // une nouvelle tentative. Les blocs déjà envoyés ne repartiront pas.
-    const frais = (await getLocalVisit(localId)) ?? visit;
-    frais.syncState = "error";
-    frais.lastError = message.slice(0, 200);
-    await putLocalVisit(frais);
+    await ecrire(localId, (v) => {
+      v.syncState = "error";
+      v.lastError = message.slice(0, 200);
+    }).catch(() => {});
     return { ok: false, error: message };
   }
 }
@@ -399,11 +713,23 @@ export async function syncAllLocalVisits(): Promise<{ synced: number; failed: nu
   let synced = 0;
   let failed = 0;
   try {
-    for (const v of await listLocalVisits()) {
-      if (v.syncState === "synced") continue;
-      const r = await syncLocalVisit(v.localId);
-      if (r.ok) synced++;
-      else failed++;
+    // Deux tours au plus : une visite modifiée PENDANT son envoi repasse à
+    // « local » et doit repartir aussitôt, pas au prochain déclencheur.
+    const traitees = new Set<string>();
+    for (let tour = 0; tour < 2; tour++) {
+      const aFaire = (await listLocalVisits()).filter((v) =>
+        tour === 0 ? v.syncState !== "synced" : v.syncState === "local" && traitees.has(v.localId),
+      );
+      if (aFaire.length === 0) break;
+      for (const v of aFaire) {
+        traitees.add(v.localId);
+        // Synchro AUTOMATIQUE : les blocs déjà refusés ne sont pas renvoyés en
+        // boucle — seule une relance manuelle (ou leur modification) le fait.
+        const r = await syncLocalVisit(v.localId, { relancerRefus: false });
+        if (r.occupe) continue;
+        if (r.ok) synced++;
+        else failed++;
+      }
     }
   } finally {
     enCours = false;

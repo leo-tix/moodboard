@@ -28,10 +28,11 @@ export function VisitReadOnlyView({ visit, showAuthor = true }: { visit: VisitDa
   );
   const carouselImages = orderedInspirations
     .slice(0, 12)
-    .map((i) => ({ id: i.id, storageKey: i.images[0]?.storageKey, width: i.images[0]?.width ?? null, height: i.images[0]?.height ?? null }))
-    .filter((i): i is { id: string; storageKey: string; width: number | null; height: number | null } => Boolean(i.storageKey));
+    // thumbnailKey : vignette pour le halo flouté de la cover (audit 2026-12-08).
+    .map((i) => ({ id: i.id, storageKey: i.images[0]?.storageKey, thumbnailKey: i.images[0]?.thumbnailKey ?? null, width: i.images[0]?.width ?? null, height: i.images[0]?.height ?? null }))
+    .filter((i): i is { id: string; storageKey: string; thumbnailKey: string | null; width: number | null; height: number | null } => Boolean(i.storageKey));
   const coverImages = visit.coverKey
-    ? [{ id: "custom-cover", storageKey: visit.coverKey, width: null as number | null, height: null as number | null }]
+    ? [{ id: "custom-cover", storageKey: visit.coverKey, thumbnailKey: null, width: null as number | null, height: null as number | null }]
     : carouselImages;
   const mapThumbnailKey = orderedInspirations[0]?.images[0]?.thumbnailKey ?? null;
 

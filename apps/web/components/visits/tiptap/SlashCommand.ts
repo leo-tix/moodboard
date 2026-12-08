@@ -17,9 +17,15 @@ export interface SlashItem {
   run: (editor: Editor, range: Range) => void;
 }
 
+// Mêmes libellés et mêmes niveaux que la barre de formatage (NoteEditor /
+// MobileFormatBar) : « Sous-titre » produisait un H3 ici mais un H2 via le
+// bouton de la barre — deux rendus différents pour un même nom (audit
+// 2026-12-08). Titre = H1, Sous-titre = H2, Paragraphe, Citation, listes.
 const ITEMS: SlashItem[] = [
-  { title: "Sous-titre", hint: "Titre secondaire", icon: "H3", run: (e, r) => e.chain().focus().deleteRange(r).setHeading({ level: 3 }).run() },
-  { title: "Texte", hint: "Paragraphe simple", icon: "¶", run: (e, r) => e.chain().focus().deleteRange(r).setParagraph().run() },
+  { title: "Titre", hint: "Grand titre", icon: "H1", run: (e, r) => e.chain().focus().deleteRange(r).setHeading({ level: 1 }).run() },
+  { title: "Sous-titre", hint: "Titre secondaire", icon: "H2", run: (e, r) => e.chain().focus().deleteRange(r).setHeading({ level: 2 }).run() },
+  { title: "Paragraphe", hint: "Texte simple", icon: "¶", run: (e, r) => e.chain().focus().deleteRange(r).setParagraph().run() },
+  { title: "Citation", hint: "Bloc de citation", icon: "❝", run: (e, r) => e.chain().focus().deleteRange(r).setBlockquote().run() },
   { title: "Liste à puces", hint: "Liste non ordonnée", icon: "•", run: (e, r) => e.chain().focus().deleteRange(r).toggleBulletList().run() },
   { title: "Liste numérotée", hint: "Liste ordonnée", icon: "1.", run: (e, r) => e.chain().focus().deleteRange(r).toggleOrderedList().run() },
 ];

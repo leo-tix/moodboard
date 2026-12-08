@@ -14,7 +14,29 @@ const canEditVisit = (id: string, userId: string) => canEditResource("VISIT", id
 // R2 (image choisie parmi celles de la visite), ou la retire (coverKey: null →
 // retour au carrousel). On ne stocke que la clé ; l'image reste par ailleurs
 // possédée par son inspiration (pas de purge R2 ici — la clé peut être partagée).
-const patchSchema = z.object({ coverKey: z.string().min(1).max(300).nullable() });
+//
+// Audit 2026-12-08 : coverKey acceptait n'importe quelle chaîne, y compris une
+// URL http(s) absolue — que getImageUrl rend TELLE QUELLE (lib/storage/urls.ts).
+// Un éditeur pouvait donc poser en couverture de la page publique /carnet une
+// image arbitraire (pixel de traçage, usurpation). On n'accepte plus qu'une clé
+// R2 d'image (`images/…`, format produit par tous les pipelines d'upload), ET
+// appartenant à la visite : photo d'une inspiration rattachée, d'un cartel,
+// billet ou croquis — ou la couverture déjà en place (clé importée via POST).
+const R2_IMAGE_KEY = /^images\/(?!.*\.\.)[A-Za-z0-9._\/-]+$/;
+const patchSchema = z.object({
+  coverKey: z.string().min(1).max(300).regex(R2_IMAGE_KEY, "Clé d'image invalide").nullable(),
+});
+
+async function keyBelongsToVisit(visitId: string, key: string): Promise<boolean> {
+  const [visit, image, cartel, ticket, sketch] = await Promise.all([
+    db.visit.findUnique({ where: { id: visitId }, select: { coverKey: true } }),
+    db.image.findFirst({ where: { storageKey: key, inspiration: { visitId } }, select: { id: true } }),
+    db.visitCartel.findFirst({ where: { visitId, storageKey: key }, select: { id: true } }),
+    db.visitTicket.findFirst({ where: { visitId, storageKey: key }, select: { id: true } }),
+    db.visitSketch.findFirst({ where: { visitId, storageKey: key }, select: { id: true } }),
+  ]);
+  return visit?.coverKey === key || Boolean(image || cartel || ticket || sketch);
+}
 
 export async function PATCH(req: NextRequest, { params }: Params) {
   const session = await auth();
@@ -25,6 +47,9 @@ export async function PATCH(req: NextRequest, { params }: Params) {
   const body = await req.json().catch(() => ({}));
   const parsed = patchSchema.safeParse(body);
   if (!parsed.success) return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+  if (parsed.data.coverKey !== null && !(await keyBelongsToVisit(id, parsed.data.coverKey))) {
+    return NextResponse.json({ error: "Cette image n'appartient pas à la visite" }, { status: 400 });
+  }
 
   await db.visit.update({ where: { id }, data: { coverKey: parsed.data.coverKey } });
   return NextResponse.json({ coverKey: parsed.data.coverKey });
