@@ -32,7 +32,9 @@ const csp = [
   "img-src 'self' data: blob: https:",
   "media-src 'self' data: blob: https:",
   "font-src 'self' data:",
-  "connect-src 'self' blob: data: https:",
+  // En dev : autorise un gif-worker local en http (localhost:8099) pour
+  // tester l'import par lien de bout en bout sans passer par le VPS.
+  `connect-src 'self' blob: data: https:${isDev ? " http://localhost:*" : ""}`,
   // Lecteur YouTube intégré aux carnets de visite.
   "frame-src https://www.youtube.com https://www.youtube-nocookie.com",
   "frame-ancestors 'self'",

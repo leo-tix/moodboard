@@ -3,7 +3,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { RangeScrubber } from "./RangeScrubber";
-import { RemoteError, fetchVideoWithRetry, httpFallbackMessage, readJsonSafe } from "./VideoTrimModal";
+import { RemoteError, fetchVideoWithRetry, fileTitle, httpFallbackMessage, readJsonSafe } from "./VideoTrimModal";
 
 // Sous-flux YouTube dédié (#7) : contrairement à TikTok/Instagram (vidéos
 // déjà courtes, cf. VideoLinkImportClient), une vidéo YouTube peut être
@@ -304,7 +304,9 @@ export function YouTubeSectionPicker({
         ctrl.signal,
       );
 
-      const file = new File([blob], "youtube-section.mp4", { type: blob.type || "video/mp4" });
+      // Titre de la vidéo (métadonnées du ticket) comme nom → titre du GIF.
+      const name = fileTitle((ticket as { title?: string | null }).title) || "YouTube";
+      const file = new File([blob], `${name}.mp4`, { type: blob.type || "video/mp4" });
       const offset = Math.max(0, wantedStart - ticket.start);
       onDownloaded({
         file,

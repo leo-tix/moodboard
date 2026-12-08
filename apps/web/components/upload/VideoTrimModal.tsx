@@ -44,6 +44,11 @@ export const WORKER_FETCH_TIMEOUT_MS = 420_000;
  *  un délai total de 4 min annulait des imports qui auraient réussi). */
 export const WORKER_BODY_IDLE_TIMEOUT_MS = 60_000;
 
+/** Nettoie un titre pour en faire un nom de fichier sûr. */
+export function fileTitle(t: string | null | undefined): string {
+  return (t ?? "").replace(/[\\/:*?"<>|\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+}
+
 export class RemoteError extends Error {
   constructor(
     message: string,

@@ -8,6 +8,7 @@ import {
   VideoTrimModal,
   RemoteError,
   fetchVideoWithRetry,
+  fileTitle,
   httpFallbackMessage,
   readJsonSafe,
 } from "@/components/upload/VideoTrimModal";
@@ -93,6 +94,22 @@ export function normalizeVideoUrl(raw: string): string | null {
     return null;
   }
 }
+
+/** Titre lisible tiré du lien quand la plateforme n'en fournit pas
+ *  (TikTok/Instagram : pas de pré-lecture des métadonnées). */
+function titleFromVideoUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const host = u.hostname.replace(/^(www|m|vm|vt)\./, "");
+    const user = u.pathname.match(/\/@([\w.-]+)/)?.[1];
+    if (host.endsWith("tiktok.com")) return user ? `TikTok @${user}` : "TikTok";
+    if (host.endsWith("instagram.com")) return "Instagram reel";
+    return host;
+  } catch {
+    return "Vidéo";
+  }
+}
+
 
 export function VideoLinkImportClient({ initialUrl }: { initialUrl?: string } = {}) {
   // Le champ affiche d'emblée le lien nettoyé (la cible de partage mobile
@@ -199,7 +216,10 @@ export function VideoLinkImportClient({ initialUrl }: { initialUrl?: string } = 
       );
 
       const ext = extFromContentType(contentType);
-      const file = new File([blob], `video.${ext}`, { type: blob.type || "video/mp4" });
+      // Le nom du fichier devient le titre par défaut du GIF dans la
+      // bibliothèque (cf. /api/upload/image) : « video » auparavant.
+      const name = fileTitle((ticket as { title?: string | null }).title) || titleFromVideoUrl(target);
+      const file = new File([blob], `${name}.${ext}`, { type: blob.type || "video/mp4" });
       setPending({ file, sourceLabel: ticket.sourceLabel, sourceUrl: ticket.sourceUrl });
       setUrl("");
     } catch (e) {
