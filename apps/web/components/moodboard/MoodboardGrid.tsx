@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
 import { X, MoreHorizontal } from "lucide-react";
@@ -52,8 +53,15 @@ export function MoodboardGrid({ initialMoodboards, initialFolders }: Props) {
     setCreating(true);
     try {
       const res = await fetch("/api/moodboards", { method: "POST" });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
+      // Avant : un échec envoyait vers /moodboards/undefined/edit.
+      if (!res.ok || !data?.id) {
+        alert("Impossible de créer la planche. Vérifie ta connexion et réessaie.");
+        return;
+      }
       router.push(`/moodboards/${data.id}/edit`);
+    } catch {
+      alert("Impossible de créer la planche. Vérifie ta connexion et réessaie.");
     } finally {
       setCreating(false);
     }
@@ -61,7 +69,9 @@ export function MoodboardGrid({ initialMoodboards, initialFolders }: Props) {
 
   const handleDelete = async (id: string) => {
     if (!confirm("Supprimer cette planche ?")) return;
-    await fetch(`/api/moodboards/${id}`, { method: "DELETE" });
+    const res = await fetch(`/api/moodboards/${id}`, { method: "DELETE" }).catch(() => null);
+    // On ne retire la carte que si le serveur a bien supprimé la planche.
+    if (!res?.ok) { alert("La suppression a échoué. Réessaie."); return; }
     setMoodboards((prev) => prev.filter((m) => m.id !== id));
   };
 
@@ -356,6 +366,8 @@ function MoodboardCard({
   const router = useRouter();
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const menuBtnRef = useRef<HTMLButtonElement>(null);
+  const menuPopRef = useRef<HTMLDivElement>(null);
   const updatedAt = new Date(moodboard.updatedAt).toLocaleDateString("fr-FR", {
     day: "numeric", month: "short", year: "numeric",
   });
@@ -363,15 +375,48 @@ function MoodboardCard({
   useEffect(() => {
     if (!menuOpen) return;
     const handler = (e: MouseEvent | TouchEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
+      const t = e.target as Node;
+      // Le menu est rendu en portail : il n'est plus DANS menuRef, on teste les deux.
+      if (menuRef.current?.contains(t) || menuPopRef.current?.contains(t)) return;
+      setMenuOpen(false);
     };
+    // Menu en position fixe : un défilement ou un redimensionnement le
+    // décollerait de son bouton — on le referme plutôt que de le suivre.
+    const close = () => setMenuOpen(false);
     document.addEventListener("mousedown", handler);
     document.addEventListener("touchstart", handler);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
     return () => {
       document.removeEventListener("mousedown", handler);
       document.removeEventListener("touchstart", handler);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
     };
   }, [menuOpen]);
+
+  // Placement du menu ⋯ : rendu en portail (la carte est overflow-hidden et le
+  // coupait), positionné en `fixed` depuis le rect du bouton, au-dessus s'il y
+  // a la place, sinon en dessous, et recadré dans l'écran (marge 8px).
+  useLayoutEffect(() => {
+    if (!menuOpen) return;
+    const btn = menuBtnRef.current;
+    const pop = menuPopRef.current;
+    if (!btn || !pop) return;
+    const M = 8;
+    const b = btn.getBoundingClientRect();
+    const w = pop.offsetWidth;
+    const h = pop.offsetHeight;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.min(Math.max(M, b.right - w), vw - w - M);
+    let top = b.top - h - 4;
+    if (top < M) top = b.bottom + 4;
+    top = Math.min(Math.max(M, top), vh - h - M);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    pop.style.visibility = "visible";
+  }, [menuOpen, folders.length]);
 
   return (
     <motion.div
@@ -404,25 +449,37 @@ function MoodboardCard({
               accessible même si on préfère ne pas glisser. */}
           <div className="relative" ref={menuRef}>
             <button
+              ref={menuBtnRef}
               onClick={(e) => { e.stopPropagation(); setMenuOpen((v) => !v); }}
-              className="opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100 w-6 h-6 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-all"
+              aria-label="Options"
+              aria-expanded={menuOpen}
+              className="opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100 w-6 h-6 pointer-coarse:w-11 pointer-coarse:h-11 pointer-coarse:-mr-2 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-all"
               title="Options"
             >
               <MoreHorizontal size={16} strokeWidth={2} />
             </button>
-            {menuOpen && (
+            {menuOpen && typeof document !== "undefined" && createPortal(
               <div
-                className="absolute right-0 bottom-full mb-1 z-50 w-44 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-default)] shadow-xl overflow-hidden"
+                ref={menuPopRef}
+                // Caché jusqu'au placement (useLayoutEffect, avant peinture).
+                style={{ position: "fixed", left: 0, top: 0, visibility: "hidden" }}
+                className="z-[100] w-44 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-default)] shadow-xl overflow-hidden"
+                // Les événements React remontent l'arbre des composants même à
+                // travers un portail : sans ces arrêts, un clic dans le menu
+                // ouvrirait la planche ou démarrerait un glisser de la carte.
                 onClick={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
               >
                 <p className="px-3 pt-2 pb-1 text-[9px] text-[var(--text-tertiary)] uppercase tracking-widest">
                   Déplacer dans
                 </p>
-                <div className="max-h-40 overflow-y-auto">
+                <div className="max-h-40 pointer-coarse:max-h-56 overflow-y-auto">
                   <button
                     onClick={() => { onMoveToFolder(moodboard.id, null); setMenuOpen(false); }}
                     className={cn(
-                      "w-full text-left px-3 py-1.5 text-[11px] transition-colors",
+                      "w-full text-left px-3 py-1.5 pointer-coarse:py-2.5 text-[11px] pointer-coarse:text-xs transition-colors",
                       !moodboard.folderId
                         ? "text-[var(--text-primary)] bg-[var(--bg-surface)]"
                         : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
@@ -435,7 +492,7 @@ function MoodboardCard({
                       key={f.id}
                       onClick={() => { onMoveToFolder(moodboard.id, f.id); setMenuOpen(false); }}
                       className={cn(
-                        "w-full text-left px-3 py-1.5 text-[11px] transition-colors truncate",
+                        "w-full text-left px-3 py-1.5 pointer-coarse:py-2.5 text-[11px] pointer-coarse:text-xs transition-colors truncate",
                         moodboard.folderId === f.id
                           ? "text-[var(--text-primary)] bg-[var(--bg-surface)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
@@ -447,11 +504,12 @@ function MoodboardCard({
                 </div>
                 <button
                   onClick={() => { setMenuOpen(false); onDelete(moodboard.id); }}
-                  className="w-full text-left px-3 py-2 text-[11px] text-red-400 hover:bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] transition-colors"
+                  className="w-full text-left px-3 py-2 pointer-coarse:py-3 text-[11px] pointer-coarse:text-xs text-red-400 hover:bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] transition-colors"
                 >
                   Supprimer la planche
                 </button>
-              </div>
+              </div>,
+              document.body,
             )}
           </div>
           <button

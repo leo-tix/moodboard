@@ -4,6 +4,7 @@ import { auth } from "@/auth";
 import { db } from "@/lib/db";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { BottomNav } from "@/components/layout/BottomNav";
+import { MainArea } from "@/components/layout/MainArea";
 import { GlobalUploadProvider } from "@/components/upload/GlobalUploadProvider";
 import { PageTransition } from "@/components/layout/PageTransition";
 import { TopProgressBar } from "@/components/layout/TopProgressBar";
@@ -33,7 +34,7 @@ export default async function AppLayout({
     // contenu) sous la barre d'état ; la bande ainsi libérée reste en bg-base.
     // Nul effet en navigateur classique (l'inset y vaut 0). Retour iPad 2026-07-20.
     <div
-      className="flex h-screen bg-[var(--bg-base)] overflow-hidden"
+      className="flex h-dvh bg-[var(--bg-base)] overflow-hidden"
       style={{ paddingTop: "env(safe-area-inset-top)" }}
     >
       {/* Barre de progression de navigation (retour visuel instantané au clic) */}
@@ -48,17 +49,13 @@ export default async function AppLayout({
         }}
       />
 
-      {/* Main content — bottom padding on mobile to clear the bottom nav.
-          PAS de overflow-x-hidden ici : sur iOS Safari, contraindre l'overflow
-          du conteneur de défilement casse `position: sticky` des enfants (la
-          barre du haut de visite disparaissait au scroll — retour 2026-07-18).
-          Le débordement horizontal parasite est réglé à la SOURCE (halo de la
-          cover contraint horizontalement). */}
-      <main className="flex-1 overflow-y-auto pb-16 md:pb-0">
+      {/* Main content — réserve sous md pour la bottom nav, sauf dans
+          l'éditeur de planche où elle est masquée (voir MainArea). */}
+      <MainArea>
         <GlobalUploadProvider>
           <PageTransition>{children}</PageTransition>
         </GlobalUploadProvider>
-      </main>
+      </MainArea>
 
       {/* Bottom nav — mobile only */}
       <BottomNav />

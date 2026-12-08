@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Lock, LockOpen, Trash2, LayoutGrid, LayoutPanelTop,
   AlignStartVertical, AlignCenterVertical, AlignEndVertical,
@@ -32,6 +33,85 @@ interface Props {
   posY: number;
   /** Enlarge buttons/hit areas for touch devices */
   isTouchDevice?: boolean;
+  /**
+   * Optionnel : décalage vertical (px écran) qui fait passer la barre SOUS la
+   * sélection quand elle sortirait par le haut de la zone visible (en général
+   * hauteur de la barre + hauteur de la sélection à l'écran + marges). Absent →
+   * simple recadrage vertical contre le bord haut.
+   */
+  flipBelowOffset?: number;
+}
+
+// ── Recadrage dans la zone visible ──────────────────────────────────────────
+// L'éditeur positionne la barre en coordonnées canvas (centrée au-dessus de la
+// sélection), sans savoir si elle tient à l'écran : une sélection près d'un
+// bord la faisait sortir (whiteSpace nowrap). On mesure donc son rect réel et
+// celui du premier ancêtre qui rogne (le viewport du canvas), puis on applique
+// un décalage correctif via des variables CSS — hors du contrôle de React, pour
+// ne pas provoquer de re-rendu. Le pan/zoom de l'éditeur passant directement
+// par le DOM (sans rendu React), la mesure tourne à chaque frame tant que la
+// barre est montée ; elle n'écrit que si la correction change.
+
+const EDGE = 8;
+
+function findClipRect(el: HTMLElement): { left: number; right: number; top: number } {
+  let node = el.parentElement;
+  while (node && node !== document.body) {
+    const cs = getComputedStyle(node);
+    if (cs.overflowX !== "visible" || cs.overflowY !== "visible") {
+      const r = node.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top };
+    }
+    node = node.parentElement;
+  }
+  return { left: 0, right: window.innerWidth, top: 0 };
+}
+
+function useKeepInView(ref: React.RefObject<HTMLDivElement | null>, flipBelowOffset?: number) {
+  const flipRef = useRef(flipBelowOffset);
+  useLayoutEffect(() => { flipRef.current = flipBelowOffset; }, [flipBelowOffset]);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    let dx = 0;
+    let dy = 0;
+    let raf = 0;
+    let clip: { left: number; right: number; top: number } | null = null;
+    let frame = 0;
+
+    const tick = () => {
+      // Le conteneur bouge rarement (redimensionnement) : re-mesuré ~2×/s.
+      if (!clip || frame++ % 30 === 0) clip = findClipRect(el);
+      const r = el.getBoundingClientRect();
+      // Position « naturelle » = mesurée moins la correction déjà appliquée.
+      const left = r.left - dx;
+      const right = r.right - dx;
+      const top = r.top - dy;
+      const minL = clip.left + EDGE;
+      const maxR = clip.right - EDGE;
+
+      let ndx = 0;
+      if (r.width > maxR - minL || left < minL) ndx = minL - left;
+      else if (right > maxR) ndx = maxR - right;
+
+      let ndy = 0;
+      if (top < clip.top + EDGE) {
+        const flip = flipRef.current;
+        ndy = flip !== undefined ? flip : clip.top + EDGE - top;
+      }
+
+      if (Math.abs(ndx - dx) > 0.5 || Math.abs(ndy - dy) > 0.5) {
+        dx = ndx;
+        dy = ndy;
+        el.style.setProperty("--ctb-dx", `${Math.round(dx)}px`);
+        el.style.setProperty("--ctb-dy", `${Math.round(dy)}px`);
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    tick();
+    return () => cancelAnimationFrame(raf);
+  }, [ref]);
 }
 
 // ── Primitives ──────────────────────────────────────────────────────────────
@@ -160,9 +240,32 @@ function ColorSwatch({
 function OpacitySlider({ value, onChange }: { value: number; onChange: (v: number) => void }) {
   const [open, setOpen] = useState(false);
   const isTouch = React.useContext(TouchCtx);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+
+  // Le curseur est rendu en portail, en position fixe au-dessus du bouton : la
+  // barre peut défiler horizontalement sur petit écran (overflow-x-auto), ce
+  // qui rognerait un popover en position absolue. Recadré dans l'écran.
+  useLayoutEffect(() => {
+    if (!open) return;
+    const btn = btnRef.current;
+    const pop = popRef.current;
+    if (!btn || !pop) return;
+    const b = btn.getBoundingClientRect();
+    const w = pop.offsetWidth;
+    const h = pop.offsetHeight;
+    const left = Math.min(Math.max(EDGE, b.left + b.width / 2 - w / 2), window.innerWidth - w - EDGE);
+    let top = b.top - h - 8;
+    if (top < EDGE) top = b.bottom + 8;
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    pop.style.visibility = "visible";
+  }, [open]);
+
   return (
     <div className="relative flex-shrink-0">
       <button
+        ref={btnRef}
         title="Opacité"
         onClick={() => setOpen((v) => !v)}
         className={`rounded transition-colors text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] ${
@@ -171,10 +274,16 @@ function OpacitySlider({ value, onChange }: { value: number; onChange: (v: numbe
       >
         {Math.round(value * 100)}%
       </button>
-      {open && (
+      {open && createPortal(
         <div
-          className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-lg shadow-xl p-3 flex flex-col items-center gap-1.5"
+          ref={popRef}
+          // data-role="toolbar" : l'éditeur ne désélectionne pas sur un geste
+          // parti d'ici (le portail est hors de la barre dans le DOM).
+          data-role="toolbar"
+          style={{ position: "fixed", left: 0, top: 0, visibility: "hidden", zIndex: 300 }}
+          className="bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-lg shadow-xl p-3 flex flex-col items-center gap-1.5"
           onMouseDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
         >
           <span className="text-[10px] text-[var(--text-tertiary)]">{Math.round(value * 100)}%</span>
           <input
@@ -186,7 +295,8 @@ function OpacitySlider({ value, onChange }: { value: number; onChange: (v: numbe
             onChange={(e) => onChange(Number(e.target.value))}
             className="w-24 accent-[var(--accent,#a78bfa)]"
           />
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );
@@ -305,7 +415,12 @@ export function ContextualToolbar({
   posX,
   posY,
   isTouchDevice = false,
+  flipBelowOffset,
 }: Props) {
+  // Hooks avant tout retour anticipé (règles des hooks).
+  const rootRef = useRef<HTMLDivElement>(null);
+  useKeepInView(rootRef, flipBelowOffset);
+
   const selected = elements.filter((el) => selectedIds.includes(el.id));
   if (selected.length === 0) return null;
 
@@ -456,12 +571,19 @@ export function ContextualToolbar({
   return (
     <TouchCtx.Provider value={isTouchDevice}>
     <div
+      ref={rootRef}
       data-role="toolbar"
-      className="absolute z-[200] flex items-center gap-0.5 bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-xl shadow-xl px-2 py-1"
+      // Petits écrans (< 480px) : la barre ne tient pas sur une ligne → elle
+      // défile horizontalement (barre de défilement masquée) au lieu de déborder.
+      className="absolute z-[200] flex items-center gap-0.5 bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-xl shadow-xl px-2 py-1 max-w-[calc(100vw-16px)] max-[480px]:overflow-x-auto max-[480px]:scrollbar-none max-[480px]:overscroll-x-contain"
       style={{
         left: posX,
         top: Math.max(4, posY - toolbarH - 4),
-        transform: "translateX(-50%)",
+        // --ctb-dx / --ctb-dy : correction de recadrage (voir useKeepInView).
+        transform: "translate(calc(-50% + var(--ctb-dx, 0px)), var(--ctb-dy, 0px))",
+        // Défilement horizontal au doigt autorisé dans la barre même si le
+        // canvas bloque les gestes natifs (touch-action: none).
+        touchAction: "pan-x",
         pointerEvents: "all",
         whiteSpace: "nowrap",
       }}

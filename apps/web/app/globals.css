@@ -69,6 +69,31 @@ body {
   user-select: none;
 }
 
+/* Élément du canvas : pas de loupe/menu « Copier » iOS ni de sélection de texte
+   au long-press (qui sert au glisser / au menu contextuel de l'éditeur). */
+.canvas-item {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+/* …mais le texte en cours d'édition doit rester sélectionnable. */
+.canvas-item [contenteditable="true"],
+.canvas-item textarea,
+.canvas-item input {
+  -webkit-touch-callout: default;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* Masque la barre de défilement tout en gardant le défilement (barres d'outils
+   horizontales sur mobile). Utilisée par plusieurs composants, jamais définie. */
+@utility scrollbar-none {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
 /* ============================================================
    SCROLLBAR CUSTOM
    ============================================================ */

@@ -83,7 +83,11 @@ export const CommentsLayer = forwardRef<CommentsLayerHandle, Props>(function Com
   };
 
   return (
+    // data-role="ui" : les gestionnaires tactiles du canvas (éditeur et
+    // visionneuse) laissent passer les gestes qui partent d'un élément marqué,
+    // sinon leur preventDefault rendrait les pastilles intapables.
     <div
+      data-role="ui"
       className="absolute inset-0 overflow-hidden pointer-events-none"
       style={{ zIndex: 160 }}
       aria-hidden={disabled}
@@ -97,13 +101,14 @@ export const CommentsLayer = forwardRef<CommentsLayerHandle, Props>(function Com
             key={thread.id}
             ref={register(thread.id)}
             type="button"
+            data-role="ui"
             onClick={(e) => { e.stopPropagation(); onSelect(thread.id); }}
             onMouseDown={(e) => e.stopPropagation()}
             onPointerDown={(e) => e.stopPropagation()}
             title={`${thread.authorName} — ${thread.body.slice(0, 80)}`}
             className={[
               "absolute top-0 left-0 flex items-center justify-center",
-              "h-7 min-w-7 px-1.5 rounded-full rounded-bl-[3px] text-[11px] font-semibold",
+              "h-7 min-w-7 pointer-coarse:h-9 pointer-coarse:min-w-9 px-1.5 rounded-full rounded-bl-[3px] text-[11px] font-semibold",
               "border shadow-lg transition-colors select-none",
               disabled ? "pointer-events-none" : "pointer-events-auto cursor-pointer",
               thread.resolved

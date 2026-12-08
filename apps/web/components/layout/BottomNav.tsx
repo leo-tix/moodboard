@@ -33,6 +33,15 @@ const MORE_ITEMS: { href: string; label: string; icon: LucideIcon }[] = [
 
 const LONG_PRESS_MS = 450;
 
+/**
+ * Route d'édition d'une planche (/moodboards/<id>/edit). La BottomNav n'y est
+ * pas rendue : sur mobile elle recouvrait le canvas et les contrôles de zoom,
+ * et l'éditeur a sa propre barre de retour. Partagé avec MainArea.
+ */
+export function isBoardEditRoute(pathname: string | null): boolean {
+  return !!pathname && /^\/moodboards\/[^/]+\/edit\/?$/.test(pathname);
+}
+
 type CaptureState = "idle" | "uploading" | "done" | "error";
 
 export function BottomNav() {
@@ -113,6 +122,9 @@ export function BottomNav() {
 
   // Le bouton "Plus" est actif si on est sur une de ses destinations
   const moreActive = MORE_ITEMS.some((item) => pathname.startsWith(item.href));
+
+  // Après tous les hooks (règles des hooks) : rien à afficher sur l'éditeur.
+  if (isBoardEditRoute(pathname)) return null;
 
   return (
     <>

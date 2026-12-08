@@ -1,7 +1,7 @@
 import { createHash } from "crypto";
 import { db } from "@/lib/db";
 import { auth } from "@/auth";
-import { resolveAccess, canView } from "@/lib/access/resolve";
+import { resolveAccess, canView, canEdit } from "@/lib/access/resolve";
 import { GUEST_TOKEN_HEADER, type CommentDTO, type CommentThread } from "@/lib/moodboard/comments";
 
 // Résolution d'accès et garde-fous propres aux commentaires de planche.
@@ -83,8 +83,10 @@ export async function resolveCommentContext(
       return {
         ...base,
         // Le propriétaire et les éditeurs commentent toujours leur propre
-        // planche, même quand les retours d'invités sont fermés.
-        canWrite: true,
+        // planche, même quand les retours d'invités sont fermés. Un membre en
+        // simple LECTURE (grant lecteur, visibilité publique/connexions) suit
+        // la même règle qu'un invité : il n'écrit que si allowComments.
+        canWrite: canEdit(access) || moodboard.allowComments,
         actor:
           access === "owner"
             ? { kind: "owner", userId: session.user.id, name, image: user?.image ?? null }
@@ -110,24 +112,51 @@ export async function resolveCommentContext(
 // total par planche, pour qu'un lien partagé largement ne puisse pas être noyé.
 
 const GUEST_PER_MINUTE = 6;
+// Membres non propriétaires : même ordre de grandeur que les invités, mais
+// compté par compte (authorId) plutôt que par IP — plus fiable et sans
+// pénaliser plusieurs membres derrière la même box.
+const MEMBER_PER_MINUTE = 10;
 const MAX_COMMENTS_PER_BOARD = 1000;
+
+const BOARD_FULL = "Cette planche a atteint son nombre maximal de commentaires.";
+const TOO_FAST = "Trop de commentaires d'affilée — réessaie dans une minute.";
+
+/**
+ * Garde-fou d'écriture selon l'auteur : le propriétaire n'est jamais bridé ;
+ * un membre est limité par compte ; un invité par IP. Le plafond par planche
+ * s'applique à tous sauf au propriétaire. Retourne le message d'erreur (429)
+ * ou null si l'écriture est permise.
+ */
+export async function writeBlocked(
+  moodboardId: string,
+  actor: CommentActor,
+  ipHash: string | null,
+): Promise<string | null> {
+  if (actor.kind === "owner") return null;
+  if (actor.kind === "guest") return guestWriteBlocked(moodboardId, ipHash);
+
+  const total = await db.moodboardComment.count({ where: { moodboardId } });
+  if (total >= MAX_COMMENTS_PER_BOARD) return BOARD_FULL;
+
+  const recent = await db.moodboardComment.count({
+    where: { moodboardId, authorId: actor.userId, createdAt: { gt: new Date(Date.now() - 60_000) } },
+  });
+  if (recent >= MEMBER_PER_MINUTE) return TOO_FAST;
+  return null;
+}
 
 export async function guestWriteBlocked(
   moodboardId: string,
   ipHash: string | null,
 ): Promise<string | null> {
   const total = await db.moodboardComment.count({ where: { moodboardId } });
-  if (total >= MAX_COMMENTS_PER_BOARD) {
-    return "Cette planche a atteint son nombre maximal de commentaires.";
-  }
+  if (total >= MAX_COMMENTS_PER_BOARD) return BOARD_FULL;
   if (!ipHash) return null;
 
   const recent = await db.moodboardComment.count({
     where: { moodboardId, ipHash, createdAt: { gt: new Date(Date.now() - 60_000) } },
   });
-  if (recent >= GUEST_PER_MINUTE) {
-    return "Trop de commentaires d'affilée — réessaie dans une minute.";
-  }
+  if (recent >= GUEST_PER_MINUTE) return TOO_FAST;
   return null;
 }
 

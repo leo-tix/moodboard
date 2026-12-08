@@ -25,3 +25,16 @@ export function getThumbnailUrl(thumbnailKey: string): string {
 export function getAudioUrl(storageKey: string): string {
   return estAbsolue(storageKey) ? storageKey : `${R2_PUBLIC_URL}/${storageKey}`;
 }
+
+// Variante STRICTE de getImageUrl pour les clés venant de données éditables par
+// des tiers (canvasData d'une planche partagée/co-éditée) : n'accepte qu'une clé
+// R2 relative (cf. isSafeStorageKey) et renvoie null sinon — l'appelant affiche
+// alors un placeholder au lieu de charger une URL arbitraire (pistage, contenu
+// tiers). getImageUrl garde son passe-plat blob:/data:/http pour le hors-ligne.
+const SAFE_KEY_RE = /^[\w\-./]+$/;
+
+export function getSafeImageUrl(key: string | null | undefined): string | null {
+  if (typeof key !== "string" || key.length === 0 || key.length > 512) return null;
+  if (key.startsWith("/") || key.includes("..") || key.includes("//") || !SAFE_KEY_RE.test(key)) return null;
+  return `${R2_PUBLIC_URL}/${key}`;
+}

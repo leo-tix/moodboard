@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback, useRef, useEffect, useImperativeHandle, forwardRef } from "react";
-import { X, MessageSquare } from "lucide-react";
+import { X, MessageSquare, ImageOff } from "lucide-react";
 import { getImageUrl, getThumbnailUrl } from "@/lib/storage/urls";
 import type {
   CanvasElement,
@@ -86,7 +86,8 @@ const GUIDE_ROWS: [string, string][] = [
 function NavigationGuide({ onClose }: { onClose: () => void }) {
   return (
     <div
-      className="absolute bottom-16 left-4 z-[200] w-72 bg-[var(--bg-elevated)]/96 backdrop-blur border border-[var(--border-default)] rounded-xl shadow-2xl overflow-hidden"
+      data-role="ui"
+      className="absolute bottom-16 left-4 z-[200] w-72 max-w-[calc(100%-2rem)] bg-[var(--bg-elevated)]/96 backdrop-blur border border-[var(--border-default)] rounded-xl shadow-2xl overflow-hidden"
       onMouseDown={(e) => e.stopPropagation()}
     >
       {/* Header */}
@@ -104,7 +105,7 @@ function NavigationGuide({ onClose }: { onClose: () => void }) {
         </div>
         <button
           onClick={onClose}
-          className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors leading-none"
+          className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors leading-none pointer-coarse:w-10 pointer-coarse:h-10 pointer-coarse:-mr-3 flex items-center justify-center"
           title="Fermer"
         >
           <X size={16} strokeWidth={2} />
@@ -128,7 +129,7 @@ function NavigationGuide({ onClose }: { onClose: () => void }) {
         <span className="text-[10px] text-[var(--text-tertiary)]">Vue en lecture seule</span>
         <button
           onClick={onClose}
-          className="text-[10px] text-[var(--accent,#a78bfa)] hover:opacity-80 transition-opacity"
+          className="text-[10px] pointer-coarse:text-xs pointer-coarse:min-h-10 pointer-coarse:px-2 pointer-coarse:-mr-2 text-[var(--accent,#a78bfa)] hover:opacity-80 transition-opacity"
         >
           Compris →
         </button>
@@ -252,6 +253,10 @@ export function MoodboardViewer({ data, comments }: Props) {
   const [placingComment, setPlacingComment] = useState(false);
   const [pendingPin, setPendingPin] = useState<{ x: number; y: number } | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  // Copie de l'état d'épinglage pour les gestionnaires tactiles natifs, montés
+  // une seule fois (ils ne doivent pas capturer une valeur périmée).
+  const placingCommentRef = useRef(false);
+  useEffect(() => { placingCommentRef.current = placingComment; }, [placingComment]);
   const openThreadCount = commentsCtl.threads.filter((t) => !t.resolved).length;
   // Les pastilles restent visibles panneau fermé : elles signalent qu'il y a
   // des retours, et un clic ouvre le fil correspondant.
@@ -471,9 +476,28 @@ export function MoodboardViewer({ data, comments }: Props) {
 
     const touchPanRef   = { current: null as { startX: number; startY: number; originX: number; originY: number } | null };
     const pinchRef      = { current: null as { startDist: number; startZoom: number; startMidViewX: number; startMidViewY: number; originPanX: number; originPanY: number } | null };
+    // Geste multi-doigts en cours : dès qu'un 2e doigt s'est posé, le relâcher
+    // final ne doit pas être lu comme un tap. Remis à zéro quand plus aucun
+    // doigt ne touche l'écran.
+    const multiTouchRef = { current: false };
+    // Point de départ du tap à un doigt + a-t-il bougé au-delà du seuil ?
+    const tapRef        = { current: null as { x: number; y: number; moved: boolean } | null };
+    const TAP_SLOP = 8;
 
     const onTouchStart = (e: TouchEvent) => {
+      // Les contrôles (zoom, commentaires, guide, pastilles…) vivent dans le
+      // viewport : sans cette sortie, le preventDefault ci-dessous annulerait
+      // le clic synthétique et les rendrait intapables.
+      const target = e.target as Element | null;
+      if (
+        e.touches.length === 1 &&
+        target?.closest?.('button, a, input, textarea, select, [contenteditable="true"], [data-role="ui"]')
+      ) {
+        return;
+      }
+      if (e.touches.length >= 2) multiTouchRef.current = true;
       if (e.touches.length === 2) {
+        tapRef.current = null;
         e.preventDefault();
         touchPanRef.current = null;
         const t0 = e.touches[0], t1 = e.touches[1];
@@ -493,6 +517,7 @@ export function MoodboardViewer({ data, comments }: Props) {
         e.preventDefault();
         pinchRef.current = null;
         const touch = e.touches[0];
+        tapRef.current = multiTouchRef.current ? null : { x: touch.clientX, y: touch.clientY, moved: false };
         touchPanRef.current = {
           startX : touch.clientX,
           startY : touch.clientY,
@@ -530,6 +555,10 @@ export function MoodboardViewer({ data, comments }: Props) {
         e.preventDefault();
         const touch = e.touches[0];
         const p  = touchPanRef.current;
+        const tap = tapRef.current;
+        if (tap && !tap.moved && Math.hypot(touch.clientX - tap.x, touch.clientY - tap.y) > TAP_SLOP) {
+          tap.moved = true;
+        }
         const np = { x: p.originX + (touch.clientX - p.startX), y: p.originY + (touch.clientY - p.startY) };
         panRef.current       = np;
         panTargetRef.current  = np;
@@ -537,9 +566,28 @@ export function MoodboardViewer({ data, comments }: Props) {
       }
     };
 
-    const onTouchEnd = () => {
+    const onTouchEnd = (e: TouchEvent) => {
+      const tap = tapRef.current;
+      // Tap franc (un seul doigt, pas de déplacement, jamais de pincement) en
+      // mode épinglage : pose l'ancre du commentaire, comme le clic souris.
+      if (
+        e.type === "touchend" &&
+        e.touches.length === 0 &&
+        tap && !tap.moved && !multiTouchRef.current &&
+        placingCommentRef.current
+      ) {
+        const rect = viewport.getBoundingClientRect();
+        setPendingPin({
+          x: (tap.x - rect.left - panRef.current.x) / zoomRef.current,
+          y: (tap.y - rect.top - panRef.current.y) / zoomRef.current,
+        });
+        setPlacingComment(false);
+        setSelectedThreadId(null);
+      }
+      tapRef.current = null;
       touchPanRef.current = null;
       pinchRef.current = null;
+      if (e.touches.length === 0) multiTouchRef.current = false;
       setDisplayZoom(zoomRef.current); // settle: sync toolbar % / LOD after a pinch
     };
 
@@ -706,14 +754,15 @@ export function MoodboardViewer({ data, comments }: Props) {
   };
 
   return (
-    <div className="flex flex-col h-screen overflow-hidden bg-[var(--bg-base)]">
+    <div className="flex flex-col h-dvh overflow-hidden bg-[var(--bg-base)]">
 
       {/* ── Top bar ── */}
-      <div className="flex-shrink-0 h-11 border-b border-[var(--border-subtle)] flex items-center gap-3 px-4 select-none">
+      <div className="flex-shrink-0 h-11 pointer-coarse:h-12 border-b border-[var(--border-subtle)] flex items-center gap-2 sm:gap-3 px-3 sm:px-4 select-none">
         <p className="flex-1 min-w-0 text-sm font-medium text-[var(--text-primary)] truncate">
           {data.title}
         </p>
-        <span className="flex-shrink-0 text-[10px] text-[var(--text-tertiary)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] px-2 py-0.5 rounded">
+        {/* Badge texte au-dessus de sm ; sous sm, le titre a besoin de la place. */}
+        <span className="hidden sm:inline flex-shrink-0 text-[10px] text-[var(--text-tertiary)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] px-2 py-0.5 rounded">
           Lecture seule
         </span>
         {/* Commentaires — bouton présent dès que la planche en porte, même si
@@ -722,14 +771,15 @@ export function MoodboardViewer({ data, comments }: Props) {
           <button
             onClick={() => setShowComments((v) => !v)}
             title="Commentaires"
-            className={`flex-shrink-0 flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] transition-colors ${
+            aria-label="Commentaires"
+            className={`flex-shrink-0 flex items-center justify-center gap-1.5 px-2 py-1 pointer-coarse:min-h-10 pointer-coarse:min-w-10 rounded border text-[11px] transition-colors ${
               showComments
                 ? "bg-[var(--accent,#a78bfa)]/15 border-[var(--accent,#a78bfa)]/40 text-[var(--accent,#a78bfa)]"
                 : "border-[var(--border-subtle)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:border-[var(--border-default)]"
             }`}
           >
-            <MessageSquare size={12} strokeWidth={2} />
-            Commentaires
+            <MessageSquare size={12} strokeWidth={2} className="pointer-coarse:w-4 pointer-coarse:h-4" />
+            <span className="hidden sm:inline">Commentaires</span>
             {openThreadCount > 0 && (
               <span className="min-w-[15px] h-[15px] px-1 rounded-full bg-[var(--accent,#a78bfa)] text-[#1a1a1a] text-[9px] font-bold flex items-center justify-center tabular-nums">
                 {openThreadCount}
@@ -742,7 +792,8 @@ export function MoodboardViewer({ data, comments }: Props) {
         <button
           onClick={() => setShowGuide((v) => !v)}
           title="Raccourcis de navigation"
-          className={`flex-shrink-0 w-6 h-6 rounded-full border flex items-center justify-center text-[11px] font-semibold transition-colors ${
+          aria-label="Raccourcis de navigation"
+          className={`flex-shrink-0 w-6 h-6 pointer-coarse:w-10 pointer-coarse:h-10 pointer-coarse:text-sm rounded-full border flex items-center justify-center text-[11px] font-semibold transition-colors ${
             showGuide
               ? "bg-[var(--accent,#a78bfa)]/15 border-[var(--accent,#a78bfa)]/40 text-[var(--accent,#a78bfa)]"
               : "border-[var(--border-subtle)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:border-[var(--border-default)]"
@@ -826,7 +877,15 @@ export function MoodboardViewer({ data, comments }: Props) {
         {showGuide && <NavigationGuide onClose={() => setShowGuide(false)} />}
 
         {/* Zoom controls (bottom-right, matching editor style) */}
-        <div className="absolute bottom-4 right-4 z-[200] flex items-center gap-1 bg-[var(--bg-elevated)]/90 backdrop-blur border border-[var(--border-default)] rounded-lg px-2 py-1 shadow select-none">
+        <div
+          data-role="ui"
+          className="absolute z-[200] flex items-center gap-1 bg-[var(--bg-elevated)]/90 backdrop-blur border border-[var(--border-default)] rounded-lg px-2 py-1 shadow select-none"
+          // Marge de sécurité : barre d'accueil iOS / encoche en paysage.
+          style={{
+            bottom: "calc(env(safe-area-inset-bottom) + 1rem)",
+            right: "calc(env(safe-area-inset-right) + 1rem)",
+          }}
+        >
           <button
             onClick={() => {
               const vp = viewportRef.current;
@@ -905,6 +964,31 @@ export function MoodboardViewer({ data, comments }: Props) {
   );
 }
 
+// ── Image avec repli ─────────────────────────────────────────────────────────
+// Image supprimée du stockage, lien expiré, réseau coupé : plutôt qu'une icône
+// d'image cassée du navigateur, un bloc neutre qui garde l'emprise de l'élément.
+
+function ViewerImage({ src, alt, fit }: { src: string; alt: string; fit: "cover" | "contain" }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-tertiary)] text-[11px] text-center p-2">
+        <ImageOff size={18} strokeWidth={1.75} />
+        <span>Image introuvable</span>
+      </div>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt={alt}
+      draggable={false}
+      onError={() => setFailed(true)}
+      className={`absolute inset-0 w-full h-full ${fit === "contain" ? "object-contain" : "object-cover"}`}
+    />
+  );
+}
+
 // ── Element renderer (read-only, no editing controls) ────────────────────────
 
 function ViewerElement({
@@ -938,12 +1022,8 @@ function ViewerElement({
 
     return (
       <div className="w-full h-full overflow-hidden relative" style={{ borderRadius: br }}>
-        <img
-          src={url}
-          alt={el.title}
-          draggable={false}
-          className={`absolute inset-0 w-full h-full ${fit === "contain" ? "object-contain" : "object-cover"}`}
-        />
+        {/* key=url : un changement de LOD (vignette ↔ original) repart d'un état sain. */}
+        <ViewerImage key={url} src={url} alt={el.title} fit={fit} />
       </div>
     );
   }

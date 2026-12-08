@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
 import { deleteFromR2 } from "@/lib/storage/r2";
+import { resolveAccess, canEdit } from "@/lib/access/resolve";
 
 interface Params { params: Promise<{ id: string; audioId: string }> }
 
@@ -15,8 +16,10 @@ export async function DELETE(_req: NextRequest, { params }: Params) {
   if (!session?.user?.id) return NextResponse.json({ error: "Non autorisé" }, { status: 401 });
 
   const { id, audioId } = await params;
-  const owned = await db.moodboard.findFirst({ where: { id, userId: session.user.id }, select: { id: true } });
-  if (!owned) return NextResponse.json({ error: "Introuvable" }, { status: 404 });
+  // Propriétaire OU éditeur de la planche (co-édition).
+  if (!canEdit(await resolveAccess("MOODBOARD", id, session.user.id))) {
+    return NextResponse.json({ error: "Introuvable" }, { status: 404 });
+  }
 
   const audio = await db.moodboardAudio.findFirst({ where: { id: audioId, moodboardId: id } });
   if (!audio) return NextResponse.json({ error: "Introuvable" }, { status: 404 });
@@ -33,8 +36,10 @@ export async function PATCH(req: NextRequest, { params }: Params) {
   if (!session?.user?.id) return NextResponse.json({ error: "Non autorisé" }, { status: 401 });
 
   const { id, audioId } = await params;
-  const owned = await db.moodboard.findFirst({ where: { id, userId: session.user.id }, select: { id: true } });
-  if (!owned) return NextResponse.json({ error: "Introuvable" }, { status: 404 });
+  // Propriétaire OU éditeur de la planche (co-édition).
+  if (!canEdit(await resolveAccess("MOODBOARD", id, session.user.id))) {
+    return NextResponse.json({ error: "Introuvable" }, { status: 404 });
+  }
 
   const body = await req.json().catch(() => ({}));
   const transcript = typeof body.transcript === "string" ? body.transcript.trim() || null : undefined;

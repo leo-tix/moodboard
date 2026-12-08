@@ -70,8 +70,10 @@ export default async function MoodboardEditPage({ params }: Props) {
         title: moodboard.title,
         canvasData: mergedCanvasData,
         background: moodboard.background,
-        shareToken: moodboard.shareToken,
-        shareExpiry: moodboard.shareExpiry?.toISOString() ?? null,
+        // Jeton du lien public réservé au propriétaire (un éditeur retiré
+        // ne doit pas pouvoir garder un accès via /share/<token>).
+        shareToken: access === "owner" ? moodboard.shareToken : null,
+        shareExpiry: access === "owner" ? moodboard.shareExpiry?.toISOString() ?? null : null,
         order: moodboard.order,
         folderId: moodboard.folderId,
         createdAt: moodboard.createdAt.toISOString(),
