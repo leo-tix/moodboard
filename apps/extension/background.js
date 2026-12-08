@@ -22,13 +22,15 @@ async function getMoodboards(appUrl, token) {
     const res = await fetch(`${appUrl}/api/moodboards`, {
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!res.ok) return null;
+    // Échec réseau/serveur : la dernière liste connue (même périmée) vaut
+    // mieux qu'une liste vide « Aucune planche ».
+    if (!res.ok) return data.moodboards || null;
     const list = await res.json();
     const boards = list.map((b) => ({ id: b.id, title: b.title }));
     chrome.storage.local.set({ moodboards: boards, moodboardsAt: now });
     return boards;
   } catch {
-    return null;
+    return data.moodboards || null;
   }
 }
 

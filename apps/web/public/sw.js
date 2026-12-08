@@ -38,7 +38,9 @@ function routeSharedLink(url) {
     return `/import/youtube?url=${enc}`;
   }
   // Réels / vidéos Instagram et TikTok : yt-dlp (gif-worker) sait les lire.
-  if (host === 'instagram.com' && /^\/(reel|reels|tv|p)\//i.test(new URL(url).pathname)) {
+  // /p/ exclu : le plus souvent une PHOTO (partage Instagram le plus courant),
+  // que yt-dlp ne sait pas récupérer → page d'explication ci-dessous.
+  if (host === 'instagram.com' && /^\/(reel|reels|tv)\//i.test(new URL(url).pathname)) {
     return `/import/video-link?url=${enc}`;
   }
   if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) {

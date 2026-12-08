@@ -28,8 +28,36 @@ function isAnimatable(file: File): boolean {
   return ANIMATABLE_EXTENSIONS.some((ext) => name.endsWith(ext));
 }
 
+// WebP et AVIF sont le plus souvent des photos FIXES : les envoyer tels
+// quels (comme les GIF) faisait buter une photo de 6-40 Mo sur la limite de
+// corps de requête de Vercel (~4,5 Mo → 413) — retour de relecture. On lit
+// donc l'en-tête du fichier pour ne préserver que les VRAIES animations.
+async function isReallyAnimated(file: File): Promise<boolean> {
+  const type = file.type.split(";")[0].trim().toLowerCase();
+  const name = file.name.toLowerCase();
+  if (type === "image/gif" || (type === "" && name.endsWith(".gif"))) return true;
+  try {
+    const head = new Uint8Array(await file.slice(0, 64 * 1024).arrayBuffer());
+    // latin1 : 1 octet = 1 caractère (pas de spread sur 64 Ko d'arguments).
+    const dec = new TextDecoder("latin1");
+    const ascii = (from: number, len: number) => dec.decode(head.subarray(from, from + len));
+    // WebP : "RIFF....WEBP", puis chunk VP8X dont le bit 0x02 des drapeaux
+    // signale une animation (et un chunk ANIM suit dans ce cas).
+    if (ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP") {
+      if (ascii(12, 4) === "VP8X" && (head[20] & 0x02) !== 0) return true;
+      return ascii(0, head.length).includes("ANIM");
+    }
+    // AVIF : boîte ftyp en tête ; la marque "avis" = séquence d'images.
+    if (ascii(4, 4) === "ftyp") return ascii(8, 32).includes("avis");
+  } catch {
+    // Lecture impossible : prudence, on ne touche pas au fichier.
+    return true;
+  }
+  return false;
+}
+
 export async function compressImageForUpload(file: File): Promise<File> {
-  if (isAnimatable(file)) return file;
+  if (isAnimatable(file) && (await isReallyAnimated(file))) return file;
 
   try {
     const bitmap = await createImageBitmap(file);

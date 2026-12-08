@@ -4,7 +4,8 @@ import { db } from "@/lib/db";
 import { canEditResource } from "@/lib/access/resolve";
 import { z } from "zod";
 import { nextBlockOrder } from "@/lib/visits/blockOrder";
-import { fetchLinkPreview, fetchYouTubeMeta, parseYouTubeId, isSafePublicUrl } from "@/lib/visits/linkPreview";
+import { fetchYouTubeMeta, parseYouTubeId, isSafePublicUrl } from "@/lib/visits/linkPreview";
+import { fetchLinkPreview } from "@/lib/visits/linkPreviewFetch";
 
 interface Params { params: Promise<{ id: string }> }
 

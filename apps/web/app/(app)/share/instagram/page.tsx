@@ -3,7 +3,8 @@ import { Share2 } from 'lucide-react';
 
 // Page d'explication quand un partage ne peut pas être importé tel quel.
 // - défaut : lien Instagram qui n'est ni un réel ni une publication (profil,
-//   story…) — les réels/publications partent désormais vers l'import vidéo ;
+//   story…) — les réels partent désormais vers l'import vidéo ; les publications /p/
+//   (souvent des photos) arrivent ici ;
 // - ?reason=heic : photo HEIC (iPhone) que le serveur ne sait pas décoder.
 export default async function ShareInstagramPage({
   searchParams,

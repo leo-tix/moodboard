@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { checkUploadAllowed, checkMimeType, QUOTA } from "@/lib/storage/quota";
 import { decodeForImport, persistImportedImage } from "@/lib/image/persistImport";
-import { fetchLinkPreview } from "@/lib/visits/linkPreview";
+import { fetchLinkPreview } from "@/lib/visits/linkPreviewFetch";
 
 export const maxDuration = 60;
 
@@ -44,7 +44,9 @@ function routeSharedLink(url: string): string | null {
   }
   // Réels / vidéos Instagram (y compris ?igsh=…) et TikTok (liens courts
   // vm./vt. compris) : yt-dlp côté gif-worker sait les télécharger.
-  if (host === "instagram.com" && /^\/(reel|reels|tv|p)\//i.test(new URL(url).pathname)) {
+  // /p/ exclu : le plus souvent une PHOTO (partage Instagram le plus courant),
+  // que yt-dlp ne sait pas récupérer → page d'explication ci-dessous.
+  if (host === "instagram.com" && /^\/(reel|reels|tv)\//i.test(new URL(url).pathname)) {
     return `/import/video-link?url=${enc}`;
   }
   if (host === "tiktok.com" || host.endsWith(".tiktok.com")) {

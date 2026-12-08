@@ -889,18 +889,21 @@ const POST_LINK_SEL = 'a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"], a[
 const POST_PATH_RE = /\/(reel|reels|p|tv)\/[\w-]+|\/video\/\d+|\/watch\b|\/shorts\/[\w-]+/;
 
 function findPostUrl(video) {
-  // 1. Lien englobant ou lien le plus proche dans les ancêtres (vignettes
-  //    d'un fil, aperçus au survol sur l'accueil YouTube).
+  // 1. Page de la publication elle-même (réel ouvert, vidéo TikTok, /watch) :
+  //    prioritaire — sinon on attrapait le lien d'une recommandation voisine.
+  if (POST_PATH_RE.test(location.pathname + location.search)) return location.href;
+  // 2. Lien englobant (vignette d'un fil, aperçu au survol YouTube).
   const closest = video.closest(POST_LINK_SEL);
   if (closest) return closest.href;
+  // 3. Ancêtres proches — on s'arrête dès qu'un ancêtre contient PLUSIEURS
+  //    publications distinctes : au-delà, on sortirait du post survolé.
   let el = video.parentElement;
   for (let d = 0; d < 10 && el && el !== document.body; d++) {
-    const a = el.querySelector(POST_LINK_SEL);
-    if (a) return a.href;
+    const links = new Set(Array.from(el.querySelectorAll(POST_LINK_SEL), (a) => a.href.split('?')[0]));
+    if (links.size > 1) break;
+    if (links.size === 1) return el.querySelector(POST_LINK_SEL).href;
     el = el.parentElement;
   }
-  // 2. Page de la publication elle-même (réel ouvert, vidéo TikTok, /watch).
-  if (POST_PATH_RE.test(location.pathname + location.search)) return location.href;
   return '';
 }
 

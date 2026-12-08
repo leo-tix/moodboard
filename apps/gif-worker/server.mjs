@@ -8,7 +8,8 @@ import express from "express";
 import multer from "multer";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm, stat, readdir, writeFile, mkdir } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, createReadStream } from "node:fs";
+import { pipeline } from "node:stream";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -279,10 +280,13 @@ async function assertPublicVideoUrl(rawUrl) {
 // Stdout plafonné : -J sur une vidéo seule (--no-playlist) tient très
 // largement dans cette marge ; ça évite un stdout démesuré de saturer la
 // mémoire sur une URL inattendue.
+let ytDlpRunning = 0; // processus yt-dlp en cours (voir updateYtDlp)
 function runYtDlp(args, { timeoutMs, captureStdout = false, signal } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new YtDlpError("aborted", ""));
     const proc = spawn(YTDLP_BIN, args, { stdio: ["ignore", captureStdout ? "pipe" : "ignore", "pipe"] });
+    ytDlpRunning++;
+    proc.on("close", () => { ytDlpRunning--; });
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -336,7 +340,9 @@ const YTDLP_ERROR_RULES = [
 
 class YtDlpError extends Error {
   constructor(forcedCode, stderr, exitCode) {
-    const rule = forcedCode ? null : YTDLP_ERROR_RULES.find((r) => r.re.test(stderr || ""));
+    const rule = forcedCode
+      ? YTDLP_ERROR_RULES.find((r) => r.code === forcedCode)
+      : YTDLP_ERROR_RULES.find((r) => r.re.test(stderr || ""));
     const code = forcedCode || rule?.code || "unknown";
     const message =
       code === "timeout" ? "La plateforme a mis trop de temps à répondre. Réessaie, ou choisis un passage plus court."
@@ -435,8 +441,14 @@ async function refreshYtDlpVersion() {
     ytDlpVersion = (await runYtDlp(["--version"], { timeoutMs: 15_000, captureStdout: true })).trim();
   } catch { /* garde l'ancienne valeur */ }
 }
-function updateYtDlp() {
+function updateYtDlp({ force = false } = {}) {
   if (!YTDLP_VENV) return Promise.resolve();
+  // Ne jamais réécrire le paquet pendant qu'un import tourne (erreurs
+  // d'import Python aléatoires) : on retente 10 min plus tard.
+  if (ytDlpRunning > 0 && !force) {
+    setTimeout(updateYtDlp, 10 * 60_000).unref();
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
     const proc = spawn(path.join(YTDLP_VENV, "bin", "pip"),
       ["install", "--no-cache-dir", "-q", "-U", "yt-dlp[default,curl-cffi]"],
@@ -590,11 +602,10 @@ app.post(
 
       res.set("Content-Type", "image/gif");
       res.set("Content-Length", String(size));
-      const { createReadStream } = await import("node:fs");
-      const stream = createReadStream(output);
-      stream.pipe(res);
-      stream.on("close", cleanup);
-      stream.on("error", cleanup);
+      // pipeline (et non stream.pipe) : si le client coupe en plein envoi,
+      // la source est détruite et cleanup() s'exécute — avec pipe(), le
+      // ReadStream restait en pause, le dossier temporaire et le fd fuyaient.
+      pipeline(createReadStream(output), res, () => cleanup());
     } catch (err) {
       console.error("[convert]", err);
       res.status(500).json({ error: "conversion_failed", message: String(err.message || err) });
@@ -659,11 +670,14 @@ app.post("/meta-url", requireAuth, async (req, res) => {
       throw Object.assign(new Error(e.message), { code: "bad_url" });
     });
 
+    // Pas de 2e essai complet ici : la route web n'attend que 45 s, un 2e
+    // passage de 30 s la dépasserait et solliciterait la plateforme deux
+    // fois pour rien (les --retries internes de yt-dlp restent actifs).
     const stdout = await withRetry(() => runYtDlpMetaExclusive(() =>
       runYtDlp(
         [...ytDlpBaseArgs(url), "-J", "--skip-download", url.toString()],
         { timeoutMs: META_TIMEOUT_MS, captureStdout: true, signal },
-      ), signal), { signal });
+      ), signal), { signal, attempts: 1 });
     const info = JSON.parse(stdout);
     res.json({
       title: info.title || null,
@@ -699,12 +713,13 @@ async function streamYtDlpDownload(req, res, { label, buildArgs }) {
     if (!extra) { await cleanup(); return; } // réponse 400 déjà envoyée
 
     const outputTemplate = path.join(workDir, "video.%(ext)s");
+    let lastStdout = "";
     await withRetry(async (attempt) => {
       if (attempt > 0) {
         // Repart d'un dossier propre (fragments/partiels du 1er essai).
         for (const f of await readdir(workDir)) await rm(path.join(workDir, f), { force: true, recursive: true });
       }
-      await runYtDlpExclusive(() =>
+      const out = await runYtDlpExclusive(() =>
         runYtDlp(
           [
             ...ytDlpBaseArgs(url),
@@ -719,13 +734,18 @@ async function streamYtDlpDownload(req, res, { label, buildArgs }) {
             "-o", outputTemplate,
             url.toString(),
           ],
-          { timeoutMs: FETCH_TIMEOUT_MS, signal },
+          { timeoutMs: FETCH_TIMEOUT_MS, signal, captureStdout: true },
         ), signal);
+      lastStdout = out;
     }, { signal });
 
     const picked = await pickDownloadedFile(workDir);
     if (!picked) {
-      throw new YtDlpError("unsupported", "", 0);
+      // yt-dlp sort en code 0 SANS fichier quand --match-filter ou
+      // --max-filesize écarte la vidéo : le motif n'est que sur stdout.
+      if (/does not pass filter.*is_live/i.test(lastStdout)) throw new YtDlpError("live", "", 0);
+      if (/does not pass filter|larger than max-filesize|max-filesize/i.test(lastStdout)) throw new YtDlpError("too_large", "", 0);
+      throw new YtDlpError("unsupported", lastStdout, 0);
     }
     if (picked.size > MAX_FETCH_BYTES) {
       await cleanup();
@@ -737,11 +757,8 @@ async function streamYtDlpDownload(req, res, { label, buildArgs }) {
     const mime = { mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska" }[ext] || "video/mp4";
     res.set("Content-Type", mime);
     res.set("Content-Length", String(picked.size));
-    const { createReadStream } = await import("node:fs");
-    const stream = createReadStream(fullPath);
-    stream.pipe(res);
-    stream.on("close", cleanup);
-    stream.on("error", cleanup);
+    // Voir /convert : pipeline garantit le nettoyage même si le client coupe.
+    pipeline(createReadStream(fullPath), res, () => cleanup());
   } catch (err) {
     console.error(`[${label}]`, err?.code, err?.detail || err);
     cleanup();

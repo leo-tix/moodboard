@@ -4,7 +4,7 @@ import { getAuthUserId } from "@/lib/auth/withToken";
 import { checkUploadAllowed, QUOTA } from "@/lib/storage/quota";
 import { fetchRemoteImage, expandImageCandidates, RemoteImageError } from "@/lib/image/remoteImage";
 import { decodeForImport, persistImportedImage, ImportDecodeError } from "@/lib/image/persistImport";
-import { fetchLinkPreview } from "@/lib/visits/linkPreview";
+import { fetchLinkPreview } from "@/lib/visits/linkPreviewFetch";
 
 // Téléchargement distant + décodage sharp + éventuel détour par l'og:image
 // d'une page : le délai par défaut coupait les grosses images en plein vol.

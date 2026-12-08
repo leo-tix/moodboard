@@ -33,9 +33,16 @@ interface Ticket {
 // alors que la connexion allait très bien. Et aucun délai max : un appel
 // au worker pouvait pendre indéfiniment, bouton bloqué sur "Téléchargement…".
 
-/** Délai max d'un appel navigateur → worker (téléchargement yt-dlp côté
- *  worker borné à 180s, + marge pour le streaming de la réponse). */
-export const WORKER_FETCH_TIMEOUT_MS = 240_000;
+/** Délai max d'attente des EN-TÊTES de réponse du worker : couvre la file
+ *  d'attente yt-dlp + le téléchargement côté worker (180 s, 2e essai
+ *  compris). Le worker borne lui-même ses processus : ce délai n'est qu'un
+ *  filet si la connexion pend. */
+export const WORKER_FETCH_TIMEOUT_MS = 420_000;
+/** Pendant la réception du corps : délai max SANS aucun octet reçu. Pas de
+ *  plafond global — une grosse vidéo sur un réseau mobile lent peut mettre
+ *  plusieurs minutes à arriver tant qu'elle progresse (retour de relecture :
+ *  un délai total de 4 min annulait des imports qui auraient réussi). */
+export const WORKER_BODY_IDLE_TIMEOUT_MS = 60_000;
 
 export class RemoteError extends Error {
   constructor(
@@ -91,29 +98,61 @@ export async function workerErrorFromResponse(res: Response): Promise<RemoteErro
   return new RemoteError(message, code, res.status, body?.detail ?? null, retryable);
 }
 
-/** fetch + lecture du corps sous un délai max, annulable (démontage). */
+/** fetch + lecture du corps, annulable (démontage) : délai max sur
+ *  l'arrivée des en-têtes, puis délai d'INACTIVITÉ pendant le corps. */
 export async function fetchWorkerBlob(
   url: string,
   init: RequestInit,
   { signal, timeoutMs = WORKER_FETCH_TIMEOUT_MS }: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<{ blob: Blob; contentType: string | null }> {
   const ctrl = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
+  let timedOut: "headers" | "idle" | null = null;
+  let timer = setTimeout(() => { timedOut = "headers"; ctrl.abort(); }, timeoutMs);
+  const armIdle = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { timedOut = "idle"; ctrl.abort(); }, WORKER_BODY_IDLE_TIMEOUT_MS);
+  };
   const onAbort = () => ctrl.abort();
   if (signal?.aborted) ctrl.abort();
   else signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const res = await fetch(url, { ...init, signal: ctrl.signal });
     if (!res.ok) throw await workerErrorFromResponse(res);
-    const blob = await res.blob();
-    return { blob, contentType: res.headers.get("content-type") };
+    const contentType = res.headers.get("content-type");
+    armIdle();
+    let blob: Blob;
+    if (res.body) {
+      const reader = res.body.getReader();
+      const chunks: BlobPart[] = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        armIdle();
+      }
+      blob = new Blob(chunks, { type: contentType || "" });
+    } else {
+      blob = await res.blob();
+    }
+    return { blob, contentType };
   } catch (e) {
     if (e instanceof RemoteError) throw e;
-    if (timedOut) {
+    if (timedOut === "headers") {
       throw new RemoteError(
-        "Le téléchargement a pris trop de temps (plus de 4 min). Réessaie, ou choisis une vidéo plus courte.",
+        "Le serveur de téléchargement n'a pas répondu à temps. Réessaie dans un instant.",
         "client_timeout",
+        0,
+        null,
+        true,
+      );
+    }
+    if (timedOut === "idle") {
+      throw new RemoteError(
+        "Le téléchargement s'est bloqué (plus aucune donnée reçue). Vérifie ta connexion et réessaie.",
+        "client_stalled",
+        0,
+        null,
+        true,
       );
     }
     if (signal?.aborted) throw new RemoteError("Import annulé.", "aborted");
@@ -424,7 +463,10 @@ export function VideoTrimModal({
   const [uploadPct, setUploadPct] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [maxDurationS, setMaxDurationS] = useState(15);
-  const [maxUploadBytes, setMaxUploadBytes] = useState(150 * 1024 * 1024);
+  // null tant que /api/gif/ticket n'a pas répondu : on ne bloque pas une
+  // vidéo sur une valeur par défaut (150 Mo) alors que le worker en accepte
+  // bien plus (retour de relecture).
+  const [maxUploadBytes, setMaxUploadBytes] = useState<number | null>(null);
   // "starting" (récupération du ticket) compte comme occupé : avant, la
   // phase restait "idle" pendant ce premier await, et un double tap sur
   // « Convertir » lançait deux conversions en parallèle.
@@ -671,7 +713,7 @@ export function VideoTrimModal({
     }
   };
 
-  const tooBigForDevice = file.size > maxUploadBytes && !localTrim;
+  const tooBigForDevice = maxUploadBytes != null && file.size > maxUploadBytes && !localTrim;
   const hugeFile = file.size > HUGE_FILE_WARN_BYTES;
 
   const fmt = (s: number) => `${s.toFixed(1)}s`;
@@ -914,7 +956,7 @@ export function VideoTrimModal({
       )}
       {tooBigForDevice ? (
         <p className="flex-shrink-0 text-center text-[11px] text-red-400 pb-2 px-4">
-          Vidéo trop lourde ({fmtSize(file.size)}, max {fmtSize(maxUploadBytes)}) et ce navigateur ne sait pas
+          Vidéo trop lourde ({fmtSize(file.size)}, max {fmtSize(maxUploadBytes ?? 0)}) et ce navigateur ne sait pas
           la recadrer sur l&apos;appareil — choisis une vidéo plus légère.
         </p>
       ) : hugeFile && !busy ? (
@@ -927,7 +969,7 @@ export function VideoTrimModal({
           ? "Préparation du passage sur l'appareil — pour n'envoyer que le segment, pas toute la vidéo…"
           : phase === "converting"
             ? "Conversion en cours sur le serveur — ça peut prendre quelques secondes…"
-            : `Ajuste le début et la fin, puis « Convertir » — ${maxDurationS}s maximum, vidéo jusqu'à ${fmtSize(maxUploadBytes)}.`}
+            : `Ajuste le début et la fin, puis « Convertir » — ${maxDurationS}s maximum, ${maxUploadBytes ? `vidéo jusqu'à ${fmtSize(maxUploadBytes)}.` : ""}`}
       </p>
     </div>,
     document.body,
