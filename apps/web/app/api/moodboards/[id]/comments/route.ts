@@ -3,7 +3,7 @@ import { db } from "@/lib/db";
 import { commentCreateSchema } from "@/lib/validators/comment";
 import {
   resolveCommentContext,
-  guestWriteBlocked,
+  writeBlocked,
   ipHashFrom,
   commentSelect,
   toDTO,
@@ -51,10 +51,10 @@ export async function POST(req: NextRequest, { params }: Params) {
   const { body, authorName, x, y, parentId } = parsed.data;
 
   const ipHash = ipHashFrom(req);
-  if (ctx.actor.kind === "guest") {
-    const blocked = await guestWriteBlocked(id, ipHash);
-    if (blocked) return NextResponse.json({ error: blocked }, { status: 429 });
-  }
+  // Cadence + plafond par planche : invités (par IP) ET membres non
+  // propriétaires (par compte). Le propriétaire n'est pas bridé.
+  const blocked = await writeBlocked(id, ctx.actor, ipHash);
+  if (blocked) return NextResponse.json({ error: blocked }, { status: 429 });
 
   // Une réponse doit viser un commentaire RACINE de CETTE planche : sans ce
   // contrôle, un parentId forgé rattacherait le message à une autre planche

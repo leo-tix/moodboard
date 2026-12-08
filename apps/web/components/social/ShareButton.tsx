@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Share2, X, Lock, Users, Globe, Search, Check, Link2, MessageSquare } from "lucide-react";
+import { Share2, X, Lock, Users, Globe, Search, Check, Link2, MessageSquare, AlertCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { UserAvatar } from "@/components/social/UserAvatar";
 
@@ -20,7 +20,53 @@ const VIS: { key: Visibility; label: string; hint: string; icon: typeof Lock }[]
 // Panneau de partage unifié : visibilité (Privé/Connexions/Public) + accès
 // nominatifs (personnes + rôle). `resource` = segment d'URL (moodboards/visits/
 // collections). `allowEditor` : proposer le rôle Éditeur (co-édition câblée).
-export function ShareButton({ resource, id, allowEditor = false, label = "Partager" }: { resource: string; id: string; allowEditor?: boolean; label?: string }) {
+// `canManage` (défaut true) : à false (ex. éditeur non propriétaire), le panneau
+// n'affiche qu'un message + le lien public s'il est connu, sans aucun réglage.
+// `initialPublicToken` (optionnel) : jeton du lien public déjà connu de l'appelant.
+
+/** Copie dans le presse-papiers, avec repli execCommand (HTTP, vieux Safari,
+ *  permission refusée). Renvoie false si aucune méthode n'a fonctionné. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* on tente le repli ci-dessous */
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-1000px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function ShareButton({
+  resource,
+  id,
+  allowEditor = false,
+  label = "Partager",
+  canManage = true,
+  initialPublicToken = null,
+}: {
+  resource: string;
+  id: string;
+  allowEditor?: boolean;
+  label?: string;
+  canManage?: boolean;
+  initialPublicToken?: string | null;
+}) {
   const [open, setOpen] = useState(false);
   const [visibility, setVisibility] = useState<Visibility>("PRIVATE");
   const [grants, setGrants] = useState<Grant[]>([]);
@@ -28,11 +74,14 @@ export function ShareButton({ resource, id, allowEditor = false, label = "Partag
   const [q, setQ] = useState("");
   const [results, setResults] = useState<UserLite[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
-  const [publicToken, setPublicToken] = useState<string | null>(null);
+  const [publicToken, setPublicToken] = useState<string | null>(initialPublicToken);
   // Commentaires d'invités — planches uniquement (null = sans objet ici).
   const [allowComments, setAllowComments] = useState<boolean | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"ok" | "fail" | null>(null);
+  // Erreur réseau visible (action refusée ou serveur injoignable).
+  const [error, setError] = useState<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fail = (msg: string) => setError(msg);
 
   // Lien public (token) : uniquement planches (/share) et visites (/carnet).
   const publicPrefix = resource === "moodboards" ? "/share/" : resource === "visits" ? "/carnet/" : null;
@@ -41,52 +90,96 @@ export function ShareButton({ resource, id, allowEditor = false, label = "Partag
     setLoading(true);
     try {
       const r = await fetch(`/api/share/${resource}/${id}`);
-      if (r.ok) { const d = await r.json(); setVisibility(d.visibility ?? "PRIVATE"); setGrants(d.grants ?? []); setPublicToken(d.publicToken ?? null); setAllowComments(d.allowComments ?? null); }
+      if (r.ok) {
+        const d = await r.json();
+        setVisibility(d.visibility ?? "PRIVATE");
+        setGrants(d.grants ?? []);
+        setPublicToken(d.publicToken ?? null);
+        setAllowComments(d.allowComments ?? null);
+      } else if (canManage) {
+        setError("Impossible de charger les réglages de partage.");
+      }
+    } catch {
+      // Hors gestion (canManage=false), l'échec est attendu : on garde le jeton connu.
+      if (canManage) setError("Connexion impossible — réessaie.");
     } finally { setLoading(false); }
-  }, [resource, id]);
+  }, [resource, id, canManage]);
 
   const togglePublicLink = async (create: boolean) => {
-    const r = await fetch(`/api/${resource}/${id}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expiry: create ? "never" : null }) });
-    if (r.ok) { const d = await r.json(); setPublicToken(d.shareToken ?? null); }
+    setError(null);
+    try {
+      const r = await fetch(`/api/${resource}/${id}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expiry: create ? "never" : null }) });
+      if (r.ok) { const d = await r.json(); setPublicToken(d.shareToken ?? null); }
+      else fail(create ? "Création du lien impossible." : "Révocation du lien impossible.");
+    } catch {
+      fail("Connexion impossible — réessaie.");
+    }
   };
   // Le réglage vit sur la planche, pas sur le lien : il survit à une
   // révocation puis recréation du lien public.
   const toggleComments = async (next: boolean) => {
     setAllowComments(next); // optimiste — l'interrupteur doit répondre au doigt
-    const r = await fetch(`/api/${resource}/${id}/share`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ allowComments: next }) });
-    if (!r.ok) setAllowComments(!next);
+    setError(null);
+    try {
+      const r = await fetch(`/api/${resource}/${id}/share`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ allowComments: next }) });
+      if (!r.ok) { setAllowComments(!next); fail("Réglage des commentaires non enregistré."); }
+    } catch {
+      setAllowComments(!next);
+      fail("Connexion impossible — réessaie.");
+    }
   };
-  const copyLink = () => {
+  const copyLink = async () => {
     if (!publicToken || !publicPrefix) return;
-    navigator.clipboard?.writeText(`${window.location.origin}${publicPrefix}${publicToken}`);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    const ok = await copyText(`${window.location.origin}${publicPrefix}${publicToken}`);
+    setCopied(ok ? "ok" : "fail");
+    setTimeout(() => setCopied(null), ok ? 1500 : 2500);
   };
 
-  useEffect(() => { if (open) void load(); }, [open, load]);
   useEffect(() => {
     if (!open) return;
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(async () => {
       if (!q.trim()) { setResults([]); return; }
-      const r = await fetch(`/api/members?q=${encodeURIComponent(q.trim())}`);
-      if (r.ok) setResults((await r.json()).members ?? []);
+      try {
+        const r = await fetch(`/api/members?q=${encodeURIComponent(q.trim())}`);
+        if (r.ok) setResults((await r.json()).members ?? []);
+      } catch { /* recherche best-effort : la liste reste simplement vide */ }
     }, 300);
   }, [q, open]);
 
   const changeVisibility = async (v: Visibility) => {
-    setVisibility(v);
-    await fetch(`/api/share/${resource}/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ visibility: v }) });
+    const prev = visibility;
+    setVisibility(v); // optimiste, annulé en cas d'échec
+    setError(null);
+    try {
+      const r = await fetch(`/api/share/${resource}/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ visibility: v }) });
+      if (!r.ok) { setVisibility(prev); fail("Visibilité non modifiée."); }
+    } catch {
+      setVisibility(prev);
+      fail("Connexion impossible — réessaie.");
+    }
   };
   const addGrant = async (userId: string, role: Role) => {
     setBusy(userId);
-    try { await fetch(`/api/share/${resource}/${id}/grants`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ userId, role }) }); await load(); }
-    finally { setBusy(null); }
+    setError(null);
+    try {
+      const r = await fetch(`/api/share/${resource}/${id}/grants`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ userId, role }) });
+      if (!r.ok) fail("Accès non ajouté.");
+      await load();
+    } catch {
+      fail("Connexion impossible — réessaie.");
+    } finally { setBusy(null); }
   };
   const removeGrant = async (userId: string) => {
     setBusy(userId);
-    try { await fetch(`/api/share/${resource}/${id}/grants`, { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ userId }) }); await load(); }
-    finally { setBusy(null); }
+    setError(null);
+    try {
+      const r = await fetch(`/api/share/${resource}/${id}/grants`, { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ userId }) });
+      if (!r.ok) fail("Accès non retiré.");
+      await load();
+    } catch {
+      fail("Connexion impossible — réessaie.");
+    } finally { setBusy(null); }
   };
 
   const grantedIds = new Set(grants.map((g) => g.user.id));
@@ -96,14 +189,17 @@ export function ShareButton({ resource, id, allowEditor = false, label = "Partag
   const [sentTo, setSentTo] = useState<string | null>(null);
   const sendResource = async (userId: string) => {
     setBusy(userId);
+    setError(null);
     try {
       const r = await fetch("/api/conversations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ userId }) });
       const d = await r.json().catch(() => ({}));
-      if (d.conversationId) {
-        await fetch(`/api/conversations/${d.conversationId}/messages`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sharedResource: grantResourceEnum, sharedResourceId: id }) });
-        setSentTo(userId);
-        setTimeout(() => setSentTo(null), 1500);
-      }
+      if (!d.conversationId) { fail("Envoi impossible."); return; }
+      const m = await fetch(`/api/conversations/${d.conversationId}/messages`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sharedResource: grantResourceEnum, sharedResourceId: id }) });
+      if (!m.ok) { fail("Envoi impossible."); return; }
+      setSentTo(userId);
+      setTimeout(() => setSentTo(null), 1500);
+    } catch {
+      fail("Connexion impossible — réessaie.");
     } finally { setBusy(null); }
   };
 
@@ -111,7 +207,8 @@ export function ShareButton({ resource, id, allowEditor = false, label = "Partag
     <>
       <button
         type="button"
-        onClick={() => setOpen(true)}
+        // Chargement déclenché à l'ouverture (pas dans un effet : évite un rendu en cascade).
+        onClick={() => { setError(null); setOpen(true); void load(); }}
         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
       >
         <Share2 size={14} strokeWidth={2} /> {label}
@@ -135,6 +232,32 @@ export function ShareButton({ resource, id, allowEditor = false, label = "Partag
             </div>
 
             <div className="p-4 space-y-5">
+              {error && (
+                <div role="alert" className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                  <AlertCircle size={14} className="shrink-0 mt-px" />
+                  <span className="flex-1">{error}</span>
+                  <button onClick={() => setError(null)} aria-label="Fermer" className="text-red-300/70 hover:text-red-200"><X size={13} /></button>
+                </div>
+              )}
+
+              {!canManage ? (
+                <div className="space-y-3">
+                  <p className="flex items-center gap-2 text-sm text-[var(--text-secondary)]">
+                    <Lock size={14} className="shrink-0" /> Seul le propriétaire peut gérer le partage.
+                  </p>
+                  {publicPrefix && publicToken && (
+                    <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
+                      <p className="text-[10px] uppercase tracking-widest text-[var(--text-tertiary)]">Lien public</p>
+                      <div className="flex items-center gap-2">
+                        <input readOnly value={`${typeof window !== "undefined" ? window.location.origin : ""}${publicPrefix}${publicToken}`} className="flex-1 min-w-0 bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] text-[11px] rounded-md px-2 py-1.5 truncate" />
+                        <button onClick={copyLink} className={cn("text-[11px] shrink-0", copied === "fail" ? "text-red-400" : "text-[var(--accent,#a78bfa)]")}>
+                          {copied === "ok" ? "Copié ✓" : copied === "fail" ? "Copie impossible" : "Copier"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (<>
               {/* Visibilité */}
               <div className="space-y-1.5">
                 {VIS.map((v) => {
@@ -215,7 +338,9 @@ export function ShareButton({ resource, id, allowEditor = false, label = "Partag
                   {publicToken ? (
                     <div className="flex items-center gap-2">
                       <input readOnly value={`${typeof window !== "undefined" ? window.location.origin : ""}${publicPrefix}${publicToken}`} className="flex-1 min-w-0 bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] text-[11px] rounded-md px-2 py-1.5 truncate" />
-                      <button onClick={copyLink} className="text-[11px] text-[var(--accent,#a78bfa)] shrink-0">{copied ? "Copié ✓" : "Copier"}</button>
+                      <button onClick={copyLink} className={cn("text-[11px] shrink-0", copied === "fail" ? "text-red-400" : "text-[var(--accent,#a78bfa)]")}>
+                        {copied === "ok" ? "Copié ✓" : copied === "fail" ? "Copie impossible" : "Copier"}
+                      </button>
                       <button onClick={() => togglePublicLink(false)} className="text-[11px] text-[var(--text-tertiary)] hover:text-red-400 shrink-0">Révoquer</button>
                     </div>
                   ) : (
@@ -245,6 +370,7 @@ export function ShareButton({ resource, id, allowEditor = false, label = "Partag
                   )}
                 </div>
               )}
+              </>)}
             </div>
           </div>
         </div>,

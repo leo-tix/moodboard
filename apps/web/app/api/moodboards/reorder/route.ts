@@ -22,6 +22,22 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "items manquant" }, { status: 400 });
   }
 
+  // Chaque dossier cible doit appartenir à l'utilisateur : sans ce contrôle, on
+  // pourrait rattacher sa planche au dossier (id deviné) d'un autre compte.
+  const folderIds = [
+    ...new Set(
+      items
+        .map((i) => i.folderId)
+        .filter((f): f is string => typeof f === "string" && f.length > 0),
+    ),
+  ];
+  if (folderIds.length > 0) {
+    const owned = await db.moodboardFolder.count({ where: { id: { in: folderIds }, userId } });
+    if (owned !== folderIds.length) {
+      return NextResponse.json({ error: "Dossier invalide" }, { status: 400 });
+    }
+  }
+
   // updateMany scoped par userId : n'affecte que les planches du profil
   await db.$transaction(
     items.map((item) =>

@@ -6,6 +6,7 @@ import { uploadToR2, deleteFromR2 } from "@/lib/storage/r2";
 import { checkUploadAllowed, checkAudioMimeType, QUOTA } from "@/lib/storage/quota";
 import { parseWordTimingsField } from "@/lib/audio/wordTimings";
 import { randomUUID } from "crypto";
+import { resolveAccess, canEdit } from "@/lib/access/resolve";
 
 interface Params { params: Promise<{ id: string }> }
 
@@ -22,8 +23,11 @@ export async function POST(req: NextRequest, { params }: Params) {
   const userId = session.user.id;
 
   const { id } = await params;
-  const moodboard = await db.moodboard.findFirst({ where: { id, userId }, select: { id: true } });
-  if (!moodboard) return NextResponse.json({ error: "Introuvable" }, { status: 404 });
+  // Propriétaire OU éditeur (co-édition) — même règle que PATCH /api/moodboards/[id].
+  // Le quota consommé est celui de l'auteur de l'upload (userId), pas du propriétaire.
+  if (!canEdit(await resolveAccess("MOODBOARD", id, userId))) {
+    return NextResponse.json({ error: "Introuvable" }, { status: 404 });
+  }
 
   const formData = await req.formData();
   const file = formData.get("file") as File | null;
