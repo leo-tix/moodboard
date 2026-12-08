@@ -18,7 +18,10 @@ export const config = {
   // route fait elle-même son contrôle (jeton de partage valide, non expiré, et
   // commentaires ouverts) et appelle `auth()` de son côté pour reconnaître un
   // membre connecté.
+  // extension-version.json : interrogé par l'extension Chrome SANS session
+  // (background.js, checkForUpdate) — redirigé vers /login, l'alerte de mise
+  // à jour ne se déclenchait jamais. Fichier statique sans donnée sensible.
   matcher: [
-    "/((?!api/auth|api/share|api/import|api/moodboards/[^/]+/comments|login|hors-ligne|_next/static|_next/image|favicon\\.ico|manifest\\.json|sw\\.js|icon|carnet\\/[^\\/]+|share\\/(?!(?:upload|social|done|instagram)(?:\\/|$))[^\\/]+).*)",
+    "/((?!api/auth|api/share|api/import|api/moodboards/[^/]+/comments|login|hors-ligne|_next/static|_next/image|favicon\\.ico|manifest\\.json|extension-version\\.json|sw\\.js|icon|carnet\\/[^\\/]+|share\\/(?!(?:upload|social|done|instagram)(?:\\/|$))[^\\/]+).*)",
   ],
 };
