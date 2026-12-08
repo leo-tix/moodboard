@@ -1,13 +1,66 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
-import { db } from "@/lib/db";
-import { uploadToR2 } from "@/lib/storage/r2";
-import { processImage } from "@/lib/image/process";
-import { extractColors } from "@/lib/image/colors";
 import { checkUploadAllowed, checkMimeType, QUOTA } from "@/lib/storage/quota";
-import { randomUUID } from "crypto";
+import { decodeForImport, persistImportedImage } from "@/lib/image/persistImport";
+import { fetchLinkPreview } from "@/lib/visits/linkPreview";
+
+export const maxDuration = 60;
 
 const ACCEPTED_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"];
+
+// ── Aiguillage des liens partagés ────────────────────────────────────────────
+// Doit rester aligné avec public/sw.js (handleShareTarget) : en PWA installée
+// c'est le service worker qui intercepte le partage, cette route ne sert
+// qu'en repli (SW pas encore actif, navigateur sans SW).
+
+/**
+ * Les applis Android (Instagram, YouTube, TikTok…) mettent le lien dans
+ * `text` (« Regarde cette vidéo https://youtu.be/…?si=… »), parfois dans
+ * `title`, rarement dans `url` : première URL http(s) trouvée dans l'ordre.
+ */
+function extractSharedUrl(...fields: string[]): string {
+  for (const f of fields) {
+    const m = (f || "").match(/https?:\/\/[^\s<>"']+/i);
+    // Ponctuation finale collée au lien dans une phrase (« …?si=abc). »).
+    if (m) return m[0].replace(/[),.;!?»]+$/, "");
+  }
+  return "";
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^(www|m)\./, "");
+  } catch {
+    return "";
+  }
+}
+
+/** Route interne pour un lien de réseau social connu, sinon null. */
+function routeSharedLink(url: string): string | null {
+  const host = hostOf(url);
+  const enc = encodeURIComponent(url);
+  if (host === "youtu.be" || host === "youtube.com" || host.endsWith(".youtube.com")) {
+    return `/import/youtube?url=${enc}`;
+  }
+  // Réels / vidéos Instagram (y compris ?igsh=…) et TikTok (liens courts
+  // vm./vt. compris) : yt-dlp côté gif-worker sait les télécharger.
+  if (host === "instagram.com" && /^\/(reel|reels|tv|p)\//i.test(new URL(url).pathname)) {
+    return `/import/video-link?url=${enc}`;
+  }
+  if (host === "tiktok.com" || host.endsWith(".tiktok.com")) {
+    return `/import/video-link?url=${enc}`;
+  }
+  // Autre lien Instagram (profil, story…) : rien d'importable automatiquement.
+  if (host === "instagram.com") return "/share/instagram";
+  if (/(^|\.)pinterest\.[a-z.]{2,6}$/.test(host) || host === "pin.it") {
+    return `/share/social?url=${enc}`;
+  }
+  return null;
+}
+
+function isHeicFile(f: File): boolean {
+  return /^image\/hei[cf]/i.test(f.type) || /\.hei[cf]$/i.test(f.name);
+}
 
 async function processOneFile(
   file: File,
@@ -24,85 +77,52 @@ async function processOneFile(
   if (!quotaCheck.allowed) return null;
 
   const buffer = Buffer.from(await file.arrayBuffer());
-  const processed = await processImage(buffer);
+  const processed = await decodeForImport(buffer);
 
   const finalCheck = await checkUploadAllowed(userId, processed.size);
   if (!finalCheck.allowed) return null;
 
-  const uuid = randomUUID();
-  const storageKey = `images/${uuid}.webp`;
-  const thumbnailKey = `thumbs/${uuid}.webp`;
-  const defaultTitle = title || file.name.replace(/\.\w+$/, "") || "Import";
-
-  const [inspiration] = await Promise.all([
-    db.inspiration.create({
-      data: { userId, title: defaultTitle, status: "PROCESSING", mediaType: "IMAGE" },
-    }),
-    uploadToR2(storageKey, processed.original, "image/webp"),
-    uploadToR2(thumbnailKey, processed.thumbnail, "image/webp"),
-  ]);
-
-  const colors = await extractColors(processed.original);
-
-  await db.image.create({
-    data: {
-      inspirationId: inspiration.id,
-      filename: `${uuid}.webp`,
-      originalName: file.name,
-      mimeType: processed.mimeType,
-      size: processed.size,
-      thumbnailSize: processed.thumbnail.length,
-      width: processed.width,
-      height: processed.height,
-      storageKey,
-      thumbnailKey,
-      blurHash: processed.blurHash,
-      isMain: true,
-      isAnimated: processed.isAnimated,
-    },
+  // persistImportedImage nettoie (inspiration + R2) si une étape échoue :
+  // plus d'inspiration fantôme bloquée en PROCESSING.
+  const saved = await persistImportedImage({
+    userId,
+    processed,
+    originalName: file.name,
+    inspiration: { title: title || file.name.replace(/\.\w+$/, "") || "Import" },
   });
-
-  if (colors.length > 0) {
-    await db.inspirationColor.createMany({
-      data: colors.map((c, i) => ({
-        inspirationId: inspiration.id,
-        hex: c.hex, r: c.r, g: c.g, b: c.b,
-        percentage: c.percentage, order: i,
-      })),
-    });
-  }
-
-  await db.inspiration.update({
-    where: { id: inspiration.id },
-    data: { status: "READY" },
-  });
-
-  return inspiration.id;
+  return saved.inspirationId;
 }
 
 // Web Share Target — called by Android/iOS when user shares to the PWA
 // Manifest declares: POST /api/share with multipart/form-data
+// Redirections en 303 (comme sw.js) : le 307 par défaut REJOUE le POST sur la
+// page cible, qui n'accepte que GET.
 export async function POST(req: NextRequest) {
   const session = await auth();
   if (!session?.user?.id) {
-    return NextResponse.redirect(new URL("/login", req.url));
+    return NextResponse.redirect(new URL("/login", req.url), 303);
   }
   const userId = session.user.id;
 
   const formData = await req.formData();
   const sharedTitle = (formData.get("title") as string | null)?.trim() || "";
   const sharedText = (formData.get("text") as string | null)?.trim() || "";
-  // Instagram/Pinterest "Share to" sends the link as plain text (ACTION_SEND),
-  // not the structured 'url' param — fall back to extracting it from text.
-  const sharedUrl =
-    (formData.get("url") as string | null)?.trim() ||
-    sharedText.match(/https?:\/\/\S+/i)?.[0] ||
-    "";
+  const sharedUrl = extractSharedUrl(
+    (formData.get("url") as string | null) ?? "",
+    sharedText,
+    sharedTitle,
+  );
 
   // ── Case 1: files shared (image or carousel) ─────────────────────────────
-  const files = formData.getAll("image").filter(
+  const allFiles = formData.getAll("image").filter(
     (f): f is File => f instanceof File && f.size > 0,
   );
+  // HEIC/HEIF (galeries iPhone, certains Android) : le sharp du serveur ne
+  // sait pas les décoder → message explicite plutôt qu'un échec muet.
+  const files = allFiles.filter((f) => !isHeicFile(f));
+  if (allFiles.length > 0 && files.length === 0) {
+    return NextResponse.redirect(new URL("/share/instagram?reason=heic", req.url), 303);
+  }
 
   if (files.length > 0) {
     try {
@@ -111,40 +131,33 @@ export async function POST(req: NextRequest) {
       );
       const saved = results.filter(Boolean).length;
       if (saved > 0) {
-        return NextResponse.redirect(new URL(`/share/done?count=${saved}`, req.url));
+        return NextResponse.redirect(new URL(`/share/done?count=${saved}`, req.url), 303);
       }
     } catch (err) {
       console.error("[SHARE UPLOAD ERROR]", err);
     }
-    return NextResponse.redirect(new URL("/upload?error=processing", req.url));
+    return NextResponse.redirect(new URL("/upload?error=processing", req.url), 303);
   }
 
-  // ── Case 2: Instagram link — automatic import unavailable (Meta API not
-  // approved), invite the user to screenshot instead ───────────────────────
-  if (sharedUrl && /instagram\.com/i.test(sharedUrl)) {
-    return NextResponse.redirect(new URL("/share/instagram", req.url));
-  }
-
-  // ── Case 3: Pinterest link ─────────────────────────────────────────────
-  if (sharedUrl && /pinterest\.[a-z.]+|pin\.it/i.test(sharedUrl)) {
-    return NextResponse.redirect(
-      new URL(`/share/social?url=${encodeURIComponent(sharedUrl)}`, req.url),
-    );
-  }
-
-  // ── Case 4: YouTube link — send to the stills/mosaic import module ────────
-  if (sharedUrl && /youtube\.com|youtu\.be/i.test(sharedUrl)) {
-    return NextResponse.redirect(
-      new URL(`/import/youtube?url=${encodeURIComponent(sharedUrl)}`, req.url),
-    );
-  }
-
-  // ── Case 5: other URL (assume direct image link) ──────────────────────────
+  // ── Case 2: lien de réseau social connu ───────────────────────────────────
   if (sharedUrl) {
-    const params = new URLSearchParams({ imageUrl: sharedUrl });
-    if (sharedTitle) params.set("title", sharedTitle);
-    return NextResponse.redirect(new URL(`/import/bookmarklet?${params}`, req.url));
+    const target = routeSharedLink(sharedUrl);
+    if (target) return NextResponse.redirect(new URL(target, req.url), 303);
+
+    // ── Case 3: autre page web — ce n'est presque jamais un lien d'image
+    // directe. On récupère son og:image pour l'aperçu ; /api/import/direct
+    // sait de toute façon retomber sur l'og:image si on lui passe la page.
+    let imageUrl = sharedUrl;
+    let title = sharedTitle;
+    if (!/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.test(sharedUrl)) {
+      const preview = await fetchLinkPreview(sharedUrl).catch(() => null);
+      if (preview?.image) imageUrl = preview.image;
+      if (!title && preview?.title) title = preview.title;
+    }
+    const params = new URLSearchParams({ imageUrl, sourceUrl: sharedUrl });
+    if (title) params.set("title", title);
+    return NextResponse.redirect(new URL(`/import/bookmarklet?${params}`, req.url), 303);
   }
 
-  return NextResponse.redirect(new URL("/upload", req.url));
+  return NextResponse.redirect(new URL("/upload", req.url), 303);
 }

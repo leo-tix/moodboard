@@ -1,10 +1,17 @@
-'use client';
-
-import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 import { Share2 } from 'lucide-react';
 
-export default function ShareInstagramPage() {
-  const router = useRouter();
+// Page d'explication quand un partage ne peut pas être importé tel quel.
+// - défaut : lien Instagram qui n'est ni un réel ni une publication (profil,
+//   story…) — les réels/publications partent désormais vers l'import vidéo ;
+// - ?reason=heic : photo HEIC (iPhone) que le serveur ne sait pas décoder.
+export default async function ShareInstagramPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ reason?: string }>;
+}) {
+  const { reason } = await searchParams;
+  const isHeic = reason === 'heic';
 
   return (
     <div className="flex flex-col items-center justify-center min-h-[60vh] gap-6 px-6">
@@ -13,17 +20,28 @@ export default function ShareInstagramPage() {
           <Share2 size={20} strokeWidth={1.75} className="text-[var(--text-secondary)]" />
         </div>
         <p className="text-sm font-medium text-[var(--text-primary)]">
-          Import automatique indisponible pour Instagram
+          {isHeic ? 'Format HEIC non pris en charge' : 'Import automatique indisponible pour ce lien Instagram'}
         </p>
         <p className="text-xs text-[var(--text-tertiary)]">
-          Faites une capture d&apos;écran de la publication, puis partagez l&apos;image (et non le lien) vers Moodboard — elle sera importée normalement.
+          {isHeic ? (
+            <>
+              Les photos HEIC de l&apos;iPhone ne peuvent pas encore être converties. Dans Réglages → Appareil photo →
+              Formats, choisis « Le plus compatible », ou partage une capture d&apos;écran de la photo.
+            </>
+          ) : (
+            <>
+              Partage directement un réel ou une publication (lien instagram.com/reel/… ou /p/…) pour l&apos;importer
+              en GIF. Pour une photo : utilise l&apos;extension Moodboard sur ordinateur, ou partage une capture
+              d&apos;écran (l&apos;image, pas le lien).
+            </>
+          )}
         </p>
-        <button
-          onClick={() => router.push('/upload')}
+        <Link
+          href="/upload"
           className="mt-2 text-xs text-[var(--text-secondary)] underline hover:text-[var(--text-primary)] transition-colors"
         >
           Retour
-        </button>
+        </Link>
       </div>
     </div>
   );

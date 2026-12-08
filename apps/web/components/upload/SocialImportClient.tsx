@@ -2,6 +2,7 @@
 
 import { useState, useRef } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { Check, X, AlertTriangle } from "lucide-react";
 import { getThumbnailUrl } from "@/lib/storage/urls";
 
@@ -23,12 +24,32 @@ export function SocialImportClient() {
   const [result, setResult]     = useState<ImportResult | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const router = useRouter();
+
   const isPinterest = /pinterest\.[a-z.]+|pin\.it/i.test(url);
   const isInstagram = url.includes("instagram.com");
-  const isValid     = isPinterest || isInstagram;
+  // Réels Instagram et vidéos TikTok : pas d'image à extraire ici, ils passent
+  // par l'import vidéo (GIF, yt-dlp côté gif-worker). L'ancien import Instagram
+  // via l'oEmbed Meta ne fonctionnait plus (application jamais validée).
+  const isVideoLink =
+    /instagram\.com\/(reel|reels|tv)\//i.test(url) || /(^|\/\/|\.)tiktok\.com\//i.test(url);
+  const isValid     = isPinterest || isInstagram || isVideoLink;
+  const videoLinkHref = `/import/video-link?url=${encodeURIComponent(url.trim())}`;
 
   const handleImport = async () => {
     if (!url.trim() || !isValid) return;
+    if (isVideoLink) {
+      router.push(videoLinkHref);
+      return;
+    }
+    // Publication photo Instagram : le serveur ne peut pas la lire (Meta
+    // bloque l'accès anonyme) — on explique sans aller-retour réseau inutile.
+    if (isInstagram) {
+      setError(
+        "Instagram bloque l'import automatique des photos. Utilise l'extension Moodboard sur la publication (ordinateur), ou partage une capture d'écran."
+      );
+      return;
+    }
     setLoading(true);
     setError(null);
     setResult(null);
@@ -70,14 +91,17 @@ export function SocialImportClient() {
       {/* Instructions */}
       <div className="space-y-1.5">
         <p className="text-xs text-[var(--text-tertiary)]">
-          Colle le lien d&apos;une épingle Pinterest ou d&apos;une publication Instagram.
+          Colle le lien d&apos;une épingle Pinterest, ou d&apos;un réel Instagram / d&apos;une vidéo TikTok (import en GIF).
         </p>
         <div className="flex flex-wrap gap-2 text-[10px] text-[var(--text-tertiary)]">
           <span className="px-2 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
             pinterest.com/pin/…
           </span>
           <span className="px-2 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
-            instagram.com/p/…
+            instagram.com/reel/…
+          </span>
+          <span className="px-2 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+            tiktok.com/…
           </span>
         </div>
       </div>
@@ -87,11 +111,17 @@ export function SocialImportClient() {
         <input
           ref={inputRef}
           type="url"
+          // Clavier mobile adapté (touche « / », « .com ») et pas de
+          // majuscule/correction automatique qui casseraient le lien collé.
+          inputMode="url"
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
           value={url}
           onChange={(e) => { setUrl(e.target.value); setError(null); }}
           onKeyDown={handleKeyDown}
           placeholder="https://www.pinterest.com/pin/…"
-          className={`${fieldClass} flex-1`}
+          className={`${fieldClass} flex-1 min-w-0`}
           disabled={loading}
           autoFocus
         />
@@ -114,12 +144,18 @@ export function SocialImportClient() {
       {/* Indicateur réseau */}
       {url && isValid && !loading && (
         <p className="text-[10px] text-[var(--text-tertiary)] -mt-3 inline-flex items-center gap-1">
-          {isPinterest ? <><Check size={11} strokeWidth={2} /> Lien Pinterest détecté</> : <><AlertTriangle size={11} strokeWidth={2} /> Lien Instagram détecté — peut échouer si la publication est protégée</>}
+          {isPinterest ? (
+            <><Check size={11} strokeWidth={2} /> Lien Pinterest détecté</>
+          ) : isVideoLink ? (
+            <><Check size={11} strokeWidth={2} /> Lien vidéo détecté — ouverture de l&apos;import GIF</>
+          ) : (
+            <><AlertTriangle size={11} strokeWidth={2} /> Publication photo Instagram — utilise plutôt l&apos;extension</>
+          )}
         </p>
       )}
       {url && !isValid && url.startsWith("http") && (
         <p className="text-[10px] text-red-400 -mt-3">
-          URL non reconnue. Acceptés : pinterest.com/pin/… ou instagram.com/p/…
+          URL non reconnue. Acceptés : pinterest.com/pin/…, instagram.com/reel/…, tiktok.com/…
         </p>
       )}
 
@@ -132,7 +168,10 @@ export function SocialImportClient() {
             <p className="text-xs text-red-300/80 mt-0.5">{error}</p>
             {isInstagram && (
               <p className="text-[10px] text-red-300/60 mt-1.5">
-                Instagram bloque souvent les accès automatiques. Essayez avec une image directe (clic droit → Copier l&apos;adresse de l&apos;image).
+                C&apos;est une vidéo ?{" "}
+                <Link href={videoLinkHref} className="underline">
+                  L&apos;importer en GIF
+                </Link>
               </p>
             )}
           </div>
