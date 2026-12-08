@@ -11,6 +11,11 @@ import { LibraryTabs } from "@/components/social/LibraryTabs";
 import { SharedResourceGrid, type SharedItem } from "@/components/social/SharedResourceGrid";
 
 export const metadata: Metadata = { title: "Carnet de visite" };
+
+function coverThumbFor(coverKey: string): string | null {
+  const m = /^images\/([A-Za-z0-9-]+)\.webp$/.exec(coverKey);
+  return m ? `thumbs/${m[1]}.webp` : null;
+}
 export const revalidate = 0;
 
 export default async function VisitesPage({ searchParams }: { searchParams: Promise<{ tab?: string }> }) {
@@ -66,6 +71,13 @@ export default async function VisitesPage({ searchParams }: { searchParams: Prom
     // couverture réglée par l'utilisateur (retour 2026-08-05). Le feed et les
     // profils l'honoraient déjà — on s'aligne dessus.
     coverKey: v.coverKey,
+    // Vignette de la couverture (audit 2026-12-08) : la liste chargeait chaque
+    // couverture en PLEINE résolution pour une carte de ~300px. Tous les
+    // pipelines d'upload écrivent la paire images/<uuid>.webp ↔
+    // thumbs/<uuid>.webp ; hors de ce motif (clé ancienne), pas de vignette et
+    // le client retombe sur l'image pleine (il y retombe aussi si la vignette
+    // dérivée n'existe pas, via onError).
+    coverThumbKey: v.coverKey ? coverThumbFor(v.coverKey) : null,
     thumbnails: v.inspirations
       .map((i) => i.images[0]?.thumbnailKey)
       .filter((k): k is string => Boolean(k)),

@@ -18,6 +18,7 @@ export const maxDuration = 60;
 
 // POST /api/visits/[id]/audio — upload d'un clip audio, bloc autonome du
 // carnet (waveform + transcription, voir components/visits/AudioPlayer.tsx).
+const TRANSCRIPT_MAX = 200_000; // même plafond que PATCH /audio/[audioId]
 export async function POST(req: NextRequest, { params }: Params) {
   const session = await auth();
   if (!session?.user?.id) return NextResponse.json({ error: "Non autorisé" }, { status: 401 });
@@ -29,7 +30,11 @@ export async function POST(req: NextRequest, { params }: Params) {
   const formData = await req.formData();
   const file = formData.get("file") as File | null;
   const durationSec = Number(formData.get("durationSec") ?? 0) || null;
-  const transcript = (formData.get("transcript") as string | null)?.trim() || null;
+  // Audit 2026-12-08 : transcript non borné à la création (le PATCH plafonne
+  // déjà à 200 000 caractères). On TRONQUE plutôt que rejeter : un mémo capté
+  // hors ligne et rejoué par l'outbox ne doit pas être perdu pour un texte trop
+  // long — l'audio, lui, reste intact.
+  const transcript = (formData.get("transcript") as string | null)?.trim().slice(0, TRANSCRIPT_MAX) || null;
   // Timings par mot (Whisper) — JSON sérialisé, best-effort : parsé
   // défensivement, ignoré si malformé (le mémo reste enregistrable sans).
   const wordTimings = parseWordTimingsField(formData.get("wordTimings"));

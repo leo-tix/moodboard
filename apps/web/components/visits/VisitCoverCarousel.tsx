@@ -4,11 +4,13 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ChevronLeft } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { getImageUrl } from "@/lib/storage/urls";
+import { getImageUrl, getThumbnailUrl } from "@/lib/storage/urls";
 
 export interface CoverImage {
   id: string;
   storageKey: string;
+  /** Vignette (halo flouté) — optionnelle, repli sur l'image pleine. */
+  thumbnailKey?: string | null;
   width: number | null;
   height: number | null;
 }
@@ -51,7 +53,12 @@ export function VisitCoverCarousel({
   // Ref miroir pour lire l'index courant depuis le setInterval sans le
   // recréer à chaque changement (évite un autoplay qui repart de zéro).
   const activeIndexRef = useRef(activeIndex);
-  activeIndexRef.current = activeIndex;
+  useEffect(() => { activeIndexRef.current = activeIndex; }, [activeIndex]);
+  // Indices déjà affichés : seuls ceux-là ont un calque de halo (voir rendu).
+  const [seen, setSeen] = useState<ReadonlySet<number>>(() => new Set([0]));
+  // Ajustement pendant le rendu (motif React « state dérivé ») plutôt qu'un
+  // effet : pas de rendu intermédiaire sans le calque de l'image active.
+  if (!seen.has(activeIndex)) setSeen(new Set(seen).add(activeIndex));
 
   useEffect(() => {
     const scroller = scrollerRef.current;
@@ -96,7 +103,6 @@ export function VisitCoverCarousel({
       if (resumeTimeout) window.clearTimeout(resumeTimeout);
       scroller.removeEventListener("pointerdown", onInteractionStart);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [images.length]);
 
   if (images.length === 0) return null;
@@ -123,12 +129,18 @@ export function VisitCoverCarousel({
           (-inset-x-8) débordait de 16px hors du viewport sur mobile → léger
           scroll horizontal parasite (2026-07-18). Le flou (blur-[40px]) adoucit
           de toute façon les bords latéralement, sans déborder la mise en page. */}
+      {/* Audit 2026-12-08 : le halo montait un calque par image (jusqu'à 12)
+          en PLEINE résolution, tous chargés d'emblée alors qu'invisibles. On ne
+          monte plus que les calques des images DÉJÀ affichées (l'active et les
+          précédentes, pour garder le fondu enchaîné), en vignette si elle
+          existe — floutée à 40px, la pleine résolution n'apporte rien — sinon
+          avec la même URL que la carte nette (déjà en cache). */}
       <div className="pointer-events-none absolute inset-x-0 -inset-y-8 md:-inset-y-24 -z-10">
-        {images.map((img, i) => (
+        {images.map((img, i) => seen.has(i) && (
           // eslint-disable-next-line @next/next/no-img-element
           <img
             key={img.id}
-            src={getImageUrl(img.storageKey)}
+            src={img.thumbnailKey ? getThumbnailUrl(img.thumbnailKey) : getImageUrl(img.storageKey)}
             alt=""
             aria-hidden
             className={cn(

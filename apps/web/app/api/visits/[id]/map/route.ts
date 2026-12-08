@@ -8,8 +8,10 @@ interface Params { params: Promise<{ id: string }> }
 
 const createSchema = z.object({
   locationName: z.string().min(1).max(200),
-  latitude: z.number(),
-  longitude: z.number(),
+  // Bornes géographiques (audit 2026-12-08) : sans elles, une tuile carte pouvait
+  // stocker 1e9 et faire planter le rendu Leaflet du carnet (y compris public).
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
 });
 
 // POST /api/visits/[id]/map — crée un bloc carte (tuile bento), distinct de

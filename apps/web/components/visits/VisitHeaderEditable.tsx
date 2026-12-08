@@ -1,8 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Check } from "lucide-react";
+import { Check, Pencil } from "lucide-react";
 import { PlaceAutocomplete, type PlaceGeo } from "@/components/visits/PlaceAutocomplete";
 import { cn } from "@/lib/utils";
 
@@ -27,13 +27,43 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
   const [localPlace, setLocalPlace] = useState(place);
   const [localExhibition, setLocalExhibition] = useState(exhibition ?? "");
   const [localDate, setLocalDate] = useState(visitDate.slice(0, 10));
+  const [error, setError] = useState<string | null>(null);
+  // Champ en cours d'édition, lu par les handlers différés (blur) : évite une
+  // double sauvegarde (Entrée PUIS blur au démontage) ou une sauvegarde après
+  // Échap.
+  const editingRef = useRef(editingField);
+  useEffect(() => { editingRef.current = editingField; }, [editingField]);
 
+  // Message d'erreur éphémère.
+  useEffect(() => {
+    if (!error) return;
+    const t = window.setTimeout(() => setError(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [error]);
+
+  // Audit 2026-12-08 : les échecs étaient avalés (.catch(() => {})) — la
+  // modification semblait prise puis disparaissait au rafraîchissement. On
+  // affiche désormais l'erreur ; l'affichage repart des valeurs serveur.
   const patch = async (data: Record<string, unknown>) => {
-    await fetch(`/api/visits/${visitId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(data),
-    }).catch(() => {});
+    setError(null);
+    try {
+      const res = await fetch(`/api/visits/${visitId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data),
+      });
+      if (!res.ok) throw new Error();
+    } catch {
+      setError(
+        typeof navigator !== "undefined" && navigator.onLine === false
+          ? "Hors ligne — modification non enregistrée."
+          : "Échec de l'enregistrement. Réessaie.",
+      );
+      // Réaligne les champs locaux sur les valeurs serveur.
+      setLocalPlace(place);
+      setLocalExhibition(exhibition ?? "");
+      setLocalDate(visitDate.slice(0, 10));
+    }
     router.refresh();
   };
 
@@ -42,6 +72,8 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
   // corrigeable APRÈS création (auparavant l'édition n'offrait qu'un champ
   // texte libre, sans suggestions ni lat/lon — retour utilisateur 2026-08-05).
   const savePlace = (geo?: PlaceGeo | null) => {
+    if (editingRef.current !== "place") return;
+    editingRef.current = null;
     setEditingField(null);
     const v = localPlace.trim();
     if (!v) { setLocalPlace(place); return; }
@@ -53,7 +85,15 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
     patch({ place: v });
   };
 
+  const cancelPlace = () => {
+    editingRef.current = null;
+    setLocalPlace(place);
+    setEditingField(null);
+  };
+
   const saveExhibition = () => {
+    if (editingRef.current !== "exhibition") return;
+    editingRef.current = null;
     setEditingField(null);
     const v = localExhibition.trim();
     if (v === (exhibition ?? "")) return;
@@ -61,6 +101,8 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
   };
 
   const saveDate = () => {
+    if (editingRef.current !== "date") return;
+    editingRef.current = null;
     setEditingField(null);
     if (!localDate || localDate === visitDate.slice(0, 10)) return;
     patch({ visitDate: localDate });
@@ -87,6 +129,11 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
   const subLineCls = onCover
     ? "text-white/85 drop-shadow-[0_1px_8px_rgba(0,0,0,0.6)]"
     : "text-[var(--text-secondary)]";
+  // Anneau de focus clavier lisible sur la photo comme sur fond uni.
+  const focusCls = cn(
+    "rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2",
+    onCover ? "focus-visible:ring-white/80 focus-visible:ring-offset-transparent" : "focus-visible:ring-[var(--text-primary)] focus-visible:ring-offset-[var(--bg-base)]",
+  );
   const dotCls = onCover ? "text-white/60" : "text-[var(--text-tertiary)]";
 
   return (
@@ -101,20 +148,27 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
           onBlur={saveExhibition}
           onKeyDown={(e) => {
             if (e.key === "Enter") saveExhibition();
-            if (e.key === "Escape") { setLocalExhibition(exhibition ?? ""); setEditingField(null); }
+            if (e.key === "Escape") { editingRef.current = null; setLocalExhibition(exhibition ?? ""); setEditingField(null); }
           }}
           placeholder="Titre de l'exposition"
+          aria-label="Titre de l'exposition"
           className={cn(inputCls, titleCls, "w-full max-w-md")}
         />
       ) : (
-        <h1
-          onClick={() => setEditingField("exhibition")}
-          className={cn(titleCls, "flex items-baseline gap-2 flex-wrap cursor-text group/title")}
-          title="Cliquer pour modifier le titre de l'exposition"
-        >
-          {exhibition || <span className={placeholderCls}>+ Titre de l&apos;exposition</span>}
-          <span className={cn("text-sm font-normal", countCls)}>{imageCount}</span>
-          <span className={cn("text-xs opacity-0 group-hover/title:opacity-100 pointer-coarse:opacity-100 transition-opacity", countCls)}>✎</span>
+        // Bouton DANS le h1 (audit 2026-12-08) : un h1 cliquable n'était ni
+        // focalisable ni activable au clavier. Le bouton hérite de la typo
+        // (preflight Tailwind : font/color: inherit).
+        <h1 className={titleCls}>
+          <button
+            type="button"
+            onClick={() => setEditingField("exhibition")}
+            className={cn(focusCls, "flex items-baseline gap-2 flex-wrap cursor-text group/title text-left")}
+            title="Modifier le titre de l'exposition"
+          >
+            {exhibition || <span className={placeholderCls}>+ Titre de l&apos;exposition</span>}
+            <span className={cn("text-sm font-normal", countCls)} aria-label={`${imageCount} image${imageCount !== 1 ? "s" : ""}`}>{imageCount}</span>
+            <Pencil size={12} strokeWidth={2} aria-hidden className={cn("self-center opacity-0 group-hover/title:opacity-100 group-focus-visible/title:opacity-100 pointer-coarse:opacity-100 transition-opacity", countCls)} />
+          </button>
         </h1>
       )}
 
@@ -123,33 +177,50 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
       <div className={cn("text-sm mt-0.5 flex items-center gap-1.5 flex-wrap", subLineCls)}>
         {editingField === "place" ? (
           <span className="inline-flex items-center gap-1.5">
+            {/* Entrée = valider, Échap = annuler, perte de focus = valider
+                (comme le titre) — le lieu n'avait ni blur ni Échap : on
+                restait coincé en édition (audit 2026-12-08). La liste de
+                suggestions consomme d'abord Entrée/Échap quand elle est ouverte. */}
             <PlaceAutocomplete
               value={localPlace}
               onChange={setLocalPlace}
               onSelectGeo={(geo) => { if (geo) savePlace(geo); }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") { e.preventDefault(); savePlace(null); }
+                if (e.key === "Escape") { e.preventDefault(); cancelPlace(); }
+              }}
+              // Léger différé : laisse aboutir un clic sur le bouton ✓ ou une
+              // suggestion avant de valider le texte libre.
+              onBlur={() => window.setTimeout(() => savePlace(null), 150)}
+              autoFocus
+              ariaLabel="Lieu de la visite"
               placeholder="Musée, ville…"
               className={cn(inputCls, "text-sm w-56")}
             />
             {/* Valide un lieu tapé librement (sans suggestion). `onMouseDown`
-                neutralisé pour ne pas fermer la liste avant le clic. */}
+                neutralisé pour ne pas fermer la liste avant le clic. Cible
+                ≥ 40px au tactile (24px auparavant). */}
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => savePlace(null)}
-              className="w-6 h-6 flex items-center justify-center rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
+              className="w-6 h-6 pointer-coarse:w-10 pointer-coarse:h-10 flex items-center justify-center rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
               title="Valider le lieu"
+              aria-label="Valider le lieu"
             >
               <Check size={14} strokeWidth={2} />
             </button>
           </span>
         ) : (
-          <span
+          <button
+            type="button"
             onClick={() => setEditingField("place")}
-            className="cursor-text"
-            title="Cliquer pour modifier le lieu"
+            className={cn(focusCls, "cursor-text text-left")}
+            title="Modifier le lieu"
+            aria-label={`Lieu : ${place} — modifier`}
           >
             {place}
-          </span>
+          </button>
         )}
         <span className={dotCls}>·</span>
         {editingField === "date" ? (
@@ -159,15 +230,31 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
             value={localDate}
             onChange={(e) => setLocalDate(e.target.value)}
             onBlur={saveDate}
-            onKeyDown={(e) => { if (e.key === "Enter") saveDate(); }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") saveDate();
+              // Échap annule (auparavant impossible de renoncer au changement).
+              if (e.key === "Escape") { editingRef.current = null; setLocalDate(visitDate.slice(0, 10)); setEditingField(null); }
+            }}
+            aria-label="Date de la visite"
             className={cn(inputCls, "text-sm")}
           />
         ) : (
-          <span onClick={() => setEditingField("date")} className="cursor-text" title="Cliquer pour changer la date">
+          <button
+            type="button"
+            onClick={() => setEditingField("date")}
+            className={cn(focusCls, "cursor-text text-left")}
+            title="Changer la date"
+            aria-label={`Date : ${dateLabel} — modifier`}
+          >
             {dateLabel}
-          </span>
+          </button>
         )}
       </div>
+      {error && (
+        <p role="alert" className={cn("text-xs mt-1", onCover ? "text-red-300 drop-shadow-[0_1px_6px_rgba(0,0,0,0.7)]" : "text-red-400")}>
+          {error}
+        </p>
+      )}
     </div>
   );
 }

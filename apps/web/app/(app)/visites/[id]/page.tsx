@@ -17,6 +17,7 @@ import { OutboxIndicator } from "@/components/visits/OutboxIndicator";
 import { VisitTopBar } from "@/components/visits/VisitTopBar";
 import { ShareButton } from "@/components/social/ShareButton";
 import { buildBentoLayout } from "@/lib/visits/journalItems";
+import { ChevronLeft, FolderOpen, Globe } from "lucide-react";
 
 export const revalidate = 0;
 
@@ -25,10 +26,15 @@ interface Props { params: Promise<{ id: string }> }
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { id } = await params;
   const user = await getCurrentUser();
-  const visit = user
-    ? await db.visit.findFirst({ where: { id, userId: user.id }, select: { place: true } })
+  // Titre pour TOUT accès autorisé (propriétaire, éditeur, lecteur) — avant,
+  // seul le propriétaire avait le nom de la visite dans l'onglet (audit
+  // 2026-12-08). Même résolution ACL que la page : sans accès, titre neutre
+  // (ne divulgue pas le lieu d'une visite privée).
+  const access = user ? await resolveAccess("VISIT", id, user.id) : null;
+  const visit = access
+    ? await db.visit.findUnique({ where: { id }, select: { place: true, exhibition: true } })
     : null;
-  return { title: visit ? `Visite — ${visit.place}` : "Visite" };
+  return { title: visit ? `Visite — ${visit.exhibition || visit.place}` : "Visite" };
 }
 
 export default async function VisiteDetailPage({ params }: Props) {
@@ -48,7 +54,7 @@ export default async function VisiteDetailPage({ params }: Props) {
     return (
       <div className="max-w-4xl mx-auto px-4 md:px-6 md:pt-6 pb-10">
         <div className="pt-4 md:pt-0 mb-1">
-          <Link href="/feed" className="text-xs text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]">← Retour</Link>
+          <Link href="/feed" className="inline-flex items-center gap-0.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]"><ChevronLeft size={13} strokeWidth={2} aria-hidden /> Retour</Link>
         </div>
         <VisitReadOnlyView visit={roVisit} />
       </div>
@@ -107,11 +113,11 @@ export default async function VisiteDetailPage({ params }: Props) {
   );
   const carouselImages = orderedInspirations
     .slice(0, 12)
-    .map((i) => ({ id: i.id, storageKey: i.images[0]?.storageKey, width: i.images[0]?.width ?? null, height: i.images[0]?.height ?? null }))
-    .filter((i): i is { id: string; storageKey: string; width: number | null; height: number | null } => Boolean(i.storageKey));
+    .map((i) => ({ id: i.id, storageKey: i.images[0]?.storageKey, thumbnailKey: i.images[0]?.thumbnailKey ?? null, width: i.images[0]?.width ?? null, height: i.images[0]?.height ?? null }))
+    .filter((i): i is { id: string; storageKey: string; thumbnailKey: string | null; width: number | null; height: number | null } => Boolean(i.storageKey));
   // Couverture personnalisée (une image fixe) si définie, sinon le carrousel.
   const coverImages = visit.coverKey
-    ? [{ id: "custom-cover", storageKey: visit.coverKey, width: null as number | null, height: null as number | null }]
+    ? [{ id: "custom-cover", storageKey: visit.coverKey, thumbnailKey: null, width: null as number | null, height: null as number | null }]
     : carouselImages;
   // Toutes les photos de la visite — sélecteur de couverture personnalisée.
   const pickerImages = orderedInspirations
@@ -126,6 +132,32 @@ export default async function VisiteDetailPage({ params }: Props) {
   );
   // Le partage (visibilité + membres) reste une prérogative du propriétaire.
   const shareButton = isOwner ? <ShareButton resource="visits" id={visit.id} allowEditor /> : null;
+  // Lien public actif (non expiré) : le propriétaire peut ouvrir la page
+  // /carnet telle qu'un visiteur la verra (audit 2026-12-08 — rien ne
+  // permettait de vérifier le rendu public). Calculé au rendu serveur : un lien
+  // créé à l'instant via ShareButton n'apparaît qu'après rafraîchissement.
+  const publicHref =
+    isOwner && visit.shareToken && !(visit.shareExpiry && visit.shareExpiry < new Date())
+      ? `/carnet/${visit.shareToken}`
+      : null;
+  const pillCls =
+    "flex items-center justify-center gap-1.5 h-8 rounded-full px-2.5 md:px-3 text-xs bg-[var(--bg-elevated)] border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors";
+  const topBarActions = (
+    <div className="flex items-center gap-2">
+      {publicHref && (
+        <a href={publicHref} target="_blank" rel="noopener" className={pillCls} title="Ouvrir la page publique (vue visiteur)" aria-label="Ouvrir la page publique">
+          <Globe size={14} strokeWidth={2} aria-hidden /> <span className="hidden sm:inline">Page publique</span>
+        </a>
+      )}
+      {/* « Dossier » (FolderLab, export image façon dossier macOS) : n'était
+          accessible que depuis VisitShareButton, composant importé nulle part
+          → module introuvable (audit 2026-12-08). */}
+      <Link href={`/visites/${visit.id}/dossier`} className={pillCls} title="Partager en dossier (image)" aria-label="Partager en dossier (image)">
+        <FolderOpen size={14} strokeWidth={2} aria-hidden /> <span className="hidden sm:inline">Dossier</span>
+      </Link>
+      {shareButton}
+    </div>
+  );
   const editableHeader = (
     <VisitHeaderEditable
       visitId={visit.id}
@@ -147,10 +179,12 @@ export default async function VisiteDetailPage({ params }: Props) {
     // Grande marge basse sur mobile : le FAB de capture est `fixed` au-dessus
     // de la BottomNav (~128px + safe area) et chevauchait sinon le bouton
     // « Ajouter une tuile » en bas de grille (retour utilisateur 2026-07-19).
-    <div className="max-w-4xl mx-auto px-4 pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-6 md:px-6 md:pt-6">
+    // Même problème en desktop : le FAB (56px, md:bottom-6) recouvrait ce
+    // bouton avec l'ancien md:pb-6 → md:pb-28 (audit 2026-12-08).
+    <div className="max-w-4xl mx-auto px-4 pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-28 md:px-6 md:pt-6">
       {/* Retour + Partager ancrés en haut (sticky) : accessibles pendant tout
           le défilement du carnet (demande utilisateur 2026-07-14). */}
-      <VisitTopBar backHref="/visites">{shareButton}</VisitTopBar>
+      <VisitTopBar backHref="/visites">{topBarActions}</VisitTopBar>
 
       {/* Cover premium : le titre/lieu/date (éditables) superposés SUR la
           couverture — plus de bloc d'infos dupliqué en dessous. Détachée +

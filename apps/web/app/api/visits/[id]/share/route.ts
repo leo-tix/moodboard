@@ -2,8 +2,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
 import { randomUUID } from "crypto";
+import { z } from "zod";
 
 interface Params { params: Promise<{ id: string }> }
+
+// Audit 2026-12-08 : `expiry` n'était pas validé — une valeur inconnue
+// (« foo ») tombait dans la branche « jeton sans expiration », et un corps vide
+// faisait planter req.json() en 500. Enum strict + corps illisible → 400.
+const bodySchema = z.object({ expiry: z.enum(["7d", "30d", "never"]).nullable() });
 
 // POST /api/visits/[id]/share
 // body: { expiry: "7d" | "30d" | "never" | null }  — null = révoquer
@@ -13,7 +19,9 @@ export async function POST(req: NextRequest, { params }: Params) {
   if (!session?.user?.id) return NextResponse.json({ error: "Non autorisé" }, { status: 401 });
 
   const { id } = await params;
-  const { expiry } = (await req.json()) as { expiry: "7d" | "30d" | "never" | null };
+  const parsed = bodySchema.safeParse(await req.json().catch(() => undefined));
+  if (!parsed.success) return NextResponse.json({ error: "Expiration invalide" }, { status: 400 });
+  const { expiry } = parsed.data;
 
   const owned = await db.visit.findFirst({
     where: { id, userId: session.user.id },

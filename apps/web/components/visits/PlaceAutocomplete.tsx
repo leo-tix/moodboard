@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 export interface PlaceGeo {
@@ -35,6 +35,14 @@ interface PlaceAutocompleteProps {
   onSelectGeo?: (geo: PlaceGeo | null) => void;
   placeholder?: string;
   className?: string;
+  // Ajouts audit 2026-12-08 (création de visite / en-tête éditable) : autofocus,
+  // touches non consommées par la liste (Entrée = valider, Échap = annuler),
+  // validation à la perte de focus, libellé accessible.
+  autoFocus?: boolean;
+  /** Appelé pour les touches que la liste de suggestions n'a PAS consommées. */
+  onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+  onBlur?: (e: React.FocusEvent<HTMLInputElement>) => void;
+  ariaLabel?: string;
 }
 
 // Autocomplétion de lieux via Photon (photon.komoot.io) — géocodeur
@@ -47,6 +55,10 @@ export function PlaceAutocomplete({
   onSelectGeo,
   placeholder,
   className,
+  autoFocus,
+  onKeyDown,
+  onBlur,
+  ariaLabel,
 }: PlaceAutocompleteProps) {
   const [suggestions, setSuggestions] = useState<PhotonFeature[]>([]);
   const [open, setOpen] = useState(false);
@@ -59,6 +71,7 @@ export function PlaceAutocomplete({
   const justSelectedRef = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const listId = useId();
   // Position ANCRÉE du menu, en coordonnées viewport. Le menu est rendu dans un
   // portal (voir plus bas) : il ne peut donc plus se positionner tout seul par
   // rapport à l'input, on la calcule ici.
@@ -85,7 +98,8 @@ export function PlaceAutocomplete({
   // défilement (capture : n'importe quel conteneur défilant compte) et au
   // redimensionnement — sinon le menu resterait figé pendant que l'input bouge.
   useEffect(() => {
-    if (!open) { setAnchor(null); return; }
+    // Fermé : rien à recalculer (le menu n'est rendu que si `open`).
+    if (!open) return;
     const place = () => {
       const el = inputRef.current;
       if (!el) return;
@@ -166,20 +180,37 @@ export function PlaceAutocomplete({
           search(e.target.value);
         }}
         onKeyDown={(e) => {
-          if (!open || suggestions.length === 0) return;
-          if (e.key === "ArrowDown") {
-            e.preventDefault();
-            setHighlighted((h) => Math.min(h + 1, suggestions.length - 1));
-          } else if (e.key === "ArrowUp") {
-            e.preventDefault();
-            setHighlighted((h) => Math.max(h - 1, -1));
-          } else if (e.key === "Enter" && highlighted >= 0) {
-            e.preventDefault();
-            select(suggestions[highlighted]);
-          } else if (e.key === "Escape") {
-            setOpen(false);
+          if (open && suggestions.length > 0) {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setHighlighted((h) => Math.min(h + 1, suggestions.length - 1));
+              return;
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setHighlighted((h) => Math.max(h - 1, -1));
+              return;
+            } else if (e.key === "Enter" && highlighted >= 0) {
+              e.preventDefault();
+              select(suggestions[highlighted]);
+              return;
+            } else if (e.key === "Escape") {
+              // Consommée : Échap ferme d'abord la LISTE, pas la modale ni
+              // l'édition (preventDefault = signal lu par les parents).
+              e.preventDefault();
+              e.stopPropagation();
+              setOpen(false);
+              return;
+            }
           }
+          onKeyDown?.(e);
         }}
+        onBlur={onBlur}
+        autoFocus={autoFocus}
+        aria-label={ariaLabel ?? placeholder}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={open && suggestions.length > 0}
+        aria-controls={listId}
         autoComplete="off"
         spellCheck={false}
       />
@@ -192,6 +223,7 @@ export function PlaceAutocomplete({
       {open && suggestions.length > 0 && anchor && typeof document !== "undefined" && createPortal(
         <div
           ref={listRef}
+          id={listId}
           style={{ position: "fixed", top: anchor.top, bottom: anchor.bottom, left: anchor.left, width: anchor.width }}
           className="z-[90] rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-default)] shadow-xl overflow-hidden max-h-56 overflow-y-auto">
           {suggestions.map((f, i) => {
@@ -200,6 +232,10 @@ export function PlaceAutocomplete({
               <button
                 key={i}
                 type="button"
+                // Garde le focus dans l'input : sans ça, presser une suggestion
+                // déclenchait d'abord le blur de l'input (qui valide/ferme
+                // l'édition chez le parent) avant que le clic n'aboutisse.
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => select(f)}
                 className={`w-full text-left px-3 py-2 transition-colors ${
                   i === highlighted ? "bg-[var(--bg-surface)]" : "hover:bg-[var(--bg-surface)]"
