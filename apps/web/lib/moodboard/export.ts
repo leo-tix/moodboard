@@ -1,5 +1,16 @@
 import type { CanvasElement } from "./types";
 import { buildCachedStroke, drawCachedStroke } from "./pencil";
+import {
+  FALLBACK_FONT_FAMILY,
+  drawAudioElement,
+  drawLinearElement,
+  drawShapeElement,
+  drawStickyElement,
+  drawTextElement,
+  fontString,
+  roundRectPath,
+  type DrawCtx,
+} from "./exportShapes";
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -63,7 +74,30 @@ export async function exportMoodboardAsPng(
     ctx.fillRect(0, 0, canvas.width, canvas.height);
   }
 
+  // ── Police : celle du <body> (Geist via next/font), comme l'éditeur ──────
+  const fontFamily = resolveFontFamily();
+  await ensureFontsLoaded(fontFamily);
+
+  // ── Images : chargées en parallèle, un échec ne bloque pas l'export ───────
+  const images = new Map<string, HTMLImageElement | null>();
+  const keysToLoad = new Set<string>();
+  for (const el of elements) {
+    if (el.type === "image") keysToLoad.add(el.storageKey);
+    else if (el.type === "audio" && el.authorImage) keysToLoad.add(el.authorImage);
+  }
+  await Promise.all(
+    [...keysToLoad].map(async (key) => {
+      try {
+        images.set(key, await loadProxiedImage(key));
+      } catch {
+        images.set(key, null);
+      }
+    }),
+  );
+
   // ── Elements (sorted by effective z-order) ────────────────────────────────
+  // Même ordre que l'éditeur : les post-it passent au-dessus (+100 000).
+  // Tri stable → à zIndex égal, l'ordre du tableau est conservé.
   const sorted = [...elements].sort((a, b) => {
     const az = a.type === "sticky" ? a.zIndex + 100_000 : a.zIndex;
     const bz = b.type === "sticky" ? b.zIndex + 100_000 : b.zIndex;
@@ -74,9 +108,14 @@ export async function exportMoodboardAsPng(
   // export function is called multiple times in the same session).
   const strokeCache = new Map<string, ReturnType<typeof buildCachedStroke>>();
 
+  const d: DrawCtx = { ctx, fontFamily, pxScale: scale };
+
   for (const el of sorted) {
+    const opacity = el.opacity ?? 1;
+    if (opacity <= 0 || el.w < 0 || el.h < 0) continue;
+
     ctx.save();
-    ctx.globalAlpha = el.opacity ?? 1;
+    ctx.globalAlpha = opacity;
 
     if (el.type === "stroke") {
       // Per-element matrix: scale + translate from origin bbox to current bbox,
@@ -100,56 +139,50 @@ export async function exportMoodboardAsPng(
       continue;
     }
 
-    const x  = (el.x - minX) * scale;
-    const y  = (el.y - minY) * scale;
-    const w  = el.w * scale;
-    const h  = el.h * scale;
-    const br = BORDER_R * scale;
+    // Tous les autres types se dessinent en unités canvas : la matrice
+    // ci-dessous convertit planche → pixels d'export (traits, polices et
+    // rayons suivent donc automatiquement l'échelle).
+    ctx.setTransform(scale, 0, 0, scale, -minX * scale, -minY * scale);
 
-    if (el.type === "color") {
-      ctx.fillStyle = el.color;
-      roundRect(ctx, x, y, w, h, br);
-      ctx.fill();
-    }
-
-    else if (el.type === "sticky") {
-      // Background
-      ctx.fillStyle = el.backgroundColor;
-      roundRect(ctx, x, y, w, h, br);
-      ctx.fill();
-      // Text
-      ctx.fillStyle = el.textColor;
-      const fs      = Math.round(13 * scale);
-      const lh      = fs * 1.45;
-      const pad     = 12 * scale;
-      ctx.font      = `${fs}px system-ui, -apple-system, sans-serif`;
-      ctx.textBaseline = "top";
-      drawWrappedText(ctx, el.content, x + pad, y + pad, w - pad * 2, lh);
-    }
-
-    else if (el.type === "text") {
-      const fs    = Math.round(el.fontSize * scale);
-      const lh    = fs * 1.4;
-      const style = el.italic ? "italic " : "";
-      const wt    = el.bold   ? "bold "   : "";
-      ctx.font    = `${style}${wt}${fs}px system-ui, -apple-system, sans-serif`;
-      ctx.fillStyle    = el.color;
-      ctx.textBaseline = "top";
-      drawWrappedText(ctx, el.content, x + 4 * scale, y + 4 * scale, w - 8 * scale, lh);
-    }
-
-    else if (el.type === "image") {
-      try {
-        const img = await loadProxiedImage(el.storageKey);
-        roundRect(ctx, x, y, w, h, br);
-        ctx.clip();
-        drawImageCover(ctx, img, x, y, w, h, el.objectFit ?? "cover");
-      } catch {
-        // Image failed — grey placeholder so export still completes
-        ctx.fillStyle = "rgba(120,120,140,0.3)";
-        roundRect(ctx, x, y, w, h, br);
-        ctx.fill();
+    try {
+      switch (el.type) {
+        case "color":
+          ctx.fillStyle = el.color;
+          roundRectPath(ctx, el.x, el.y, el.w, el.h, BORDER_R);
+          ctx.fill();
+          break;
+        case "sticky":
+          drawStickyElement(d, el);
+          break;
+        case "text":
+          drawTextElement(d, el);
+          break;
+        case "shape":
+          drawShapeElement(d, el);
+          break;
+        case "linear":
+          drawLinearElement(d, el);
+          break;
+        case "audio":
+          drawAudioElement(d, el, el.authorImage ? images.get(el.authorImage) ?? null : null);
+          break;
+        case "image": {
+          const img = images.get(el.storageKey) ?? null;
+          roundRectPath(ctx, el.x, el.y, el.w, el.h, BORDER_R);
+          if (img) {
+            ctx.clip();
+            drawImageCover(ctx, img, el.x, el.y, el.w, el.h, el.objectFit ?? "cover");
+          } else {
+            // Image indisponible — bloc gris pour que l'export aboutisse
+            ctx.fillStyle = "rgba(120,120,140,0.3)";
+            ctx.fill();
+          }
+          break;
+        }
       }
+    } catch (err) {
+      // Un élément mal formé ne doit pas faire échouer tout l'export.
+      console.warn(`[export] élément ${el.id} (${el.type}) ignoré`, err);
     }
 
     ctx.restore();
@@ -168,24 +201,6 @@ function makeCanvas(w: number, h: number): HTMLCanvasElement {
   c.width  = w;
   c.height = h;
   return c;
-}
-
-function roundRect(
-  ctx: CanvasRenderingContext2D,
-  x: number, y: number, w: number, h: number, r: number,
-) {
-  const rad = Math.min(r, w / 2, h / 2);
-  ctx.beginPath();
-  ctx.moveTo(x + rad, y);
-  ctx.lineTo(x + w - rad, y);
-  ctx.quadraticCurveTo(x + w, y,     x + w, y + rad);
-  ctx.lineTo(x + w, y + h - rad);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
-  ctx.lineTo(x + rad, y + h);
-  ctx.quadraticCurveTo(x,     y + h, x, y + h - rad);
-  ctx.lineTo(x, y + rad);
-  ctx.quadraticCurveTo(x,     y,     x + rad, y);
-  ctx.closePath();
 }
 
 function drawImageCover(
@@ -212,29 +227,33 @@ function drawImageCover(
   ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
 }
 
-/** Wraps text at word boundaries, respects \n line breaks. */
-function drawWrappedText(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  x: number, y: number,
-  maxW: number, lineH: number,
-) {
-  let curY = y;
-  for (const paragraph of text.split("\n")) {
-    const words = paragraph.split(" ");
-    let line = "";
-    for (const word of words) {
-      const test = line ? `${line} ${word}` : word;
-      if (ctx.measureText(test).width > maxW && line) {
-        ctx.fillText(line, x, curY);
-        line  = word;
-        curY += lineH;
-      } else {
-        line = test;
-      }
-    }
-    if (line) ctx.fillText(line, x, curY);
-    curY += lineH;
+/** Famille de police effective du document (celle héritée par l'éditeur). */
+function resolveFontFamily(): string {
+  try {
+    const fam = getComputedStyle(document.body).fontFamily;
+    return fam && fam.trim() ? fam : FALLBACK_FONT_FAMILY;
+  } catch {
+    return FALLBACK_FONT_FAMILY;
+  }
+}
+
+/**
+ * Garantit que les variantes utilisées (normal / gras / italique) sont
+ * chargées avant de dessiner — sinon le canvas retombe silencieusement sur
+ * la police de secours.
+ */
+async function ensureFontsLoaded(family: string) {
+  if (typeof document === "undefined" || !("fonts" in document)) return;
+  try {
+    await Promise.all([
+      document.fonts.load(fontString(family, 16)),
+      document.fonts.load(fontString(family, 16, { bold: true })),
+      document.fonts.load(fontString(family, 16, { italic: true })),
+      document.fonts.load(fontString(family, 16, { bold: true, italic: true })),
+    ]);
+    await document.fonts.ready;
+  } catch {
+    // Pas bloquant : on dessinera avec ce qui est disponible.
   }
 }
 
