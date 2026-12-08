@@ -27,9 +27,18 @@ STATIQUE server-à-serveur ou TICKET signé côté navigateur, comme `/convert`)
   `{ error, message? }` en JSON si échec (vidéo privée, géo-bloquée, trop
   longue/lourde…).
 
-Nécessite le binaire `yt-dlp` dans l'environnement (voir Dockerfile —
-paquet Alpine `yt-dlp` ; en local, installer via `pip install yt-dlp` ou le
-gestionnaire de paquets du système).
+`yt-dlp` est installé via pip dans un venv (`/opt/ytdlp`, voir Dockerfile),
+avec `yt-dlp-ejs` (défis JS YouTube, résolus par Node : `--js-runtimes node`)
+et `curl-cffi` (impersonation exigée par TikTok). Il se met à jour tout seul
+au démarrage du conteneur (`entrypoint.sh`) puis toutes les 24 h
+(`YTDLP_AUTO_UPDATE_HOURS`) : les plateformes cassent les extracteurs toutes
+les quelques semaines, une version figée = imports aléatoires.
+Diagnostic : `GET /admin/ytdlp` (jeton statique) ; mise à jour forcée :
+`POST /admin/ytdlp/update`. En local : `pip install -U "yt-dlp[default,curl-cffi]"`.
+
+Les erreurs yt-dlp sont classées (`login_required`, `private`, `unavailable`,
+`rate_limited`, `network`, `timeout`…) et renvoyées en JSON
+`{ error, message, detail }`, avec un `message` en français affichable tel quel.
 
 ## Déploiement (VPS)
 

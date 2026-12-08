@@ -62,7 +62,23 @@ const OUTPUT_SIZE_FALLBACKS = [
 // /convert : poids plafonné, nettoyage systématique, concurrence à part
 // (réseau/disque, pas CPU ffmpeg : sa propre file, voir runYtDlpExclusive).
 const YTDLP_BIN = process.env.YTDLP_BIN || "yt-dlp";
-const YTDLP_MAX_CONCURRENCY = Number(process.env.YTDLP_MAX_CONCURRENCY || 1);
+// 2 téléchargements en parallèle (réseau/disque, peu de CPU) : avec 1, un
+// seul téléchargement lent (jusqu'à FETCH_TIMEOUT_MS) bloquait TOUS les
+// autres utilisateurs, dont les tickets expiraient en file d'attente.
+const YTDLP_MAX_CONCURRENCY = Number(process.env.YTDLP_MAX_CONCURRENCY || 2);
+// Les métadonnées (/meta-url, appelé par une fonction Vercel à durée
+// limitée) ont leur PROPRE file : elles ne doivent jamais attendre derrière
+// un téléchargement de plusieurs minutes, sinon la fonction Vercel expire.
+const YTDLP_META_CONCURRENCY = Number(process.env.YTDLP_META_CONCURRENCY || 2);
+// Runtime JS utilisé par yt-dlp pour résoudre les défis YouTube (signature/
+// « n »). Sans lui, YouTube ne renvoie qu'une partie des formats, voire
+// aucun — source majeure d'échecs aléatoires. Node est déjà dans l'image.
+const YTDLP_JS_RUNTIME = process.env.YTDLP_JS_RUNTIME || "node";
+// Mise à jour périodique de yt-dlp (0 = désactivée). Les plateformes cassent
+// régulièrement les extracteurs : une version de plus de quelques semaines
+// suffit à rendre les imports YouTube/Instagram/TikTok aléatoires.
+const YTDLP_AUTO_UPDATE_HOURS = Number(process.env.YTDLP_AUTO_UPDATE_HOURS ?? 24);
+const YTDLP_VENV = process.env.YTDLP_VENV || "";
 // 500 Mo / 10 min — mêmes plafonds que les métadonnées vérifiées côté
 // apps/web (/api/video-link/ticket) AVANT l'émission du ticket ; reposés
 // ici en dur comme GARDE-FOU RÉEL (le ticket n'est pas lié à une URL
@@ -120,10 +136,18 @@ if (!TOKEN) {
 function createLimiter(max) {
   let active = 0;
   const queue = [];
-  return function runExclusive(task) {
+  return function runExclusive(task, signal) {
     return new Promise((resolve, reject) => {
       const attempt = () => {
         if (active >= max) { queue.push(attempt); return; }
+        // Client parti pendant l'attente en file : inutile d'occuper un
+        // créneau (et de faire attendre les suivants) pour rien.
+        if (signal?.aborted) {
+          reject(new Error("aborted"));
+          const next = queue.shift();
+          if (next) next();
+          return;
+        }
         active++;
         task().then(resolve, reject).finally(() => {
           active--;
@@ -137,6 +161,7 @@ function createLimiter(max) {
 }
 const runExclusive = createLimiter(MAX_CONCURRENCY);
 const runYtDlpExclusive = createLimiter(YTDLP_MAX_CONCURRENCY);
+const runYtDlpMetaExclusive = createLimiter(YTDLP_META_CONCURRENCY);
 
 function timingSafeTokenEqual(a, b) {
   const bufA = Buffer.from(a || "");
@@ -254,23 +279,186 @@ async function assertPublicVideoUrl(rawUrl) {
 // Stdout plafonné : -J sur une vidéo seule (--no-playlist) tient très
 // largement dans cette marge ; ça évite un stdout démesuré de saturer la
 // mémoire sur une URL inattendue.
-function runYtDlp(args, { timeoutMs, captureStdout = false } = {}) {
+function runYtDlp(args, { timeoutMs, captureStdout = false, signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new YtDlpError("aborted", ""));
     const proc = spawn(YTDLP_BIN, args, { stdio: ["ignore", captureStdout ? "pipe" : "ignore", "pipe"] });
     let stdout = "";
     let stderr = "";
+    let timedOut = false;
     if (captureStdout) {
       proc.stdout.on("data", (d) => { if (stdout.length < 5_000_000) stdout += d.toString(); });
     }
     proc.stderr.on("data", (d) => { stderr += d.toString(); if (stderr.length > 8000) stderr = stderr.slice(-8000); });
-    const killer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
-    proc.on("error", (err) => { clearTimeout(killer); reject(err); });
+    const killer = setTimeout(() => { timedOut = true; proc.kill("SIGKILL"); }, timeoutMs);
+    // Client parti (onglet fermé, annulation) : on tue yt-dlp tout de suite
+    // pour libérer le créneau au lieu de télécharger dans le vide.
+    const onAbort = () => proc.kill("SIGKILL");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const done = () => { clearTimeout(killer); signal?.removeEventListener("abort", onAbort); };
+    proc.on("error", (err) => { done(); reject(err); });
     proc.on("close", (code) => {
-      clearTimeout(killer);
-      if (code === 0) resolve(stdout);
-      else reject(new Error(`yt-dlp a échoué (code ${code}): ${stderr.slice(-2000) || "raison inconnue"}`));
+      done();
+      if (code === 0) return resolve(stdout);
+      if (signal?.aborted) return reject(new YtDlpError("aborted", stderr));
+      if (timedOut) return reject(new YtDlpError("timeout", stderr));
+      reject(new YtDlpError(null, stderr, code));
     });
   });
+}
+
+// ── Erreurs yt-dlp → code stable + message utilisateur ─────────────────
+// Avant : le stderr brut (anglais, technique) remontait tel quel, et toutes
+// les causes se ressemblaient. Ici on classe les causes connues pour que
+// l'UI affiche quoi faire, et pour savoir lesquelles valent un 2e essai.
+const YTDLP_ERROR_RULES = [
+  { code: "login_required", re: /login required|sign in to confirm|use --cookies|cookies-from-browser|empty media response|requested content is not available|rate-limit reached or login|not a bot/i,
+    message: "La plateforme exige une connexion pour cette vidéo depuis notre serveur. Réessaie dans quelques minutes ; si ça persiste, les cookies d'import (Réglages → Import vidéo) sont à renouveler." },
+  { code: "private", re: /private video|this video is private|account is private|members-only|join this channel/i,
+    message: "Cette vidéo est privée ou réservée aux abonnés : impossible de la récupérer." },
+  { code: "unavailable", re: /video (?:is )?unavailable|has been removed|no longer available|does not exist|404: not found|post .* (?:not|isn't) available|this content isn.t available/i,
+    message: "Vidéo introuvable : elle a peut-être été supprimée, ou le lien est incomplet." },
+  { code: "geo_blocked", re: /not available in your country|geo.?restrict|blocked it in your country/i,
+    message: "Vidéo bloquée géographiquement pour notre serveur." },
+  { code: "age_restricted", re: /age.?restrict|confirm your age|inappropriate for some users/i,
+    message: "Vidéo soumise à une limite d'âge : elle nécessite un compte connecté (cookies d'import)." },
+  { code: "live", re: /live event will begin|is a live|premieres in|is_live/i,
+    message: "Les directs et premières ne peuvent pas être importés — réessaie une fois la vidéo publiée." },
+  { code: "unsupported", re: /unsupported url|no video formats found|no video could be found|there's no video in this/i,
+    message: "Aucune vidéo trouvée à ce lien (lien non pris en charge, ou publication sans vidéo)." },
+  { code: "rate_limited", re: /http error 429|too many requests|rate.?limit/i,
+    message: "La plateforme limite temporairement nos requêtes. Réessaie dans quelques minutes." },
+  { code: "too_large", re: /file is larger than max-filesize|does not pass filter/i,
+    message: "Vidéo trop longue ou trop lourde pour être importée." },
+  { code: "network", re: /timed out|timeout|connection (?:reset|refused|aborted)|temporary failure|http error 5\d\d|unable to download (?:webpage|json|api)|incomplete read|remote end closed|ssl/i,
+    message: "Problème réseau temporaire avec la plateforme. Réessaie." },
+];
+
+class YtDlpError extends Error {
+  constructor(forcedCode, stderr, exitCode) {
+    const rule = forcedCode ? null : YTDLP_ERROR_RULES.find((r) => r.re.test(stderr || ""));
+    const code = forcedCode || rule?.code || "unknown";
+    const message =
+      code === "timeout" ? "La plateforme a mis trop de temps à répondre. Réessaie, ou choisis un passage plus court."
+      : code === "aborted" ? "Import annulé."
+      : rule?.message || "Échec de récupération de la vidéo depuis la plateforme. Réessaie ; si ça persiste, le lien n'est sans doute pas pris en charge.";
+    super(message);
+    this.code = code;
+    this.exitCode = exitCode;
+    // Dernière ligne ERROR utile, pour les logs serveur et le détail UI.
+    this.detail = (stderr || "").split("\n").filter((l) => /ERROR/.test(l)).pop()?.slice(0, 400) || (stderr || "").slice(-400);
+  }
+}
+
+// Causes pour lesquelles un 2e essai a de vraies chances de passer
+// (aléas réseau, extracteur qui échoue de façon intermittente).
+const RETRYABLE_CODES = new Set(["network", "unknown", "rate_limited"]);
+
+function ytDlpErrorBody(err) {
+  if (err instanceof YtDlpError) return { error: err.code, message: err.message, detail: err.detail };
+  return { error: "unknown", message: String(err?.message || err) };
+}
+
+function ytDlpErrorStatus(err) {
+  const code = err?.code;
+  if (code === "too_large") return 413;
+  if (code === "timeout") return 504;
+  if (code === "aborted") return 499;
+  if (["private", "unavailable", "unsupported", "geo_blocked", "age_restricted", "live", "login_required"].includes(code)) return 422;
+  return 502;
+}
+
+// Arguments communs à toutes les invocations yt-dlp.
+function ytDlpBaseArgs(url) {
+  return [
+    "--no-warnings", "--no-playlist", "--no-progress",
+    "--js-runtimes", YTDLP_JS_RUNTIME,
+    "--socket-timeout", "20",
+    // Réessais internes de yt-dlp (requêtes HTTP, fragments HLS/DASH,
+    // extraction de page) : couvre la majorité des aléas réseau.
+    "--retries", "3", "--fragment-retries", "3", "--extractor-retries", "2",
+    ...cookiesArgsFor(url),
+  ];
+}
+
+// Un 2e essai complet après une courte pause pour les erreurs transitoires.
+async function withRetry(fn, { attempts = 2, delayMs = 1500, signal } = {}) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn(i);
+    } catch (err) {
+      lastErr = err;
+      if (signal?.aborted || !RETRYABLE_CODES.has(err?.code) || i === attempts - 1) break;
+      console.warn(`[yt-dlp] essai ${i + 1} échoué (${err.code}) — nouvel essai :`, err.detail);
+      await new Promise((r) => setTimeout(r, delayMs * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+// Format : flux déjà muxé d'abord (voir le commentaire historique dans
+// /fetch-url : 403 googlevideo.com sur certains itags séparés depuis l'IP du
+// VPS), MAIS avec un repli sur vidéo+audio séparés fusionnés par ffmpeg :
+// certaines vidéos n'ont plus AUCUN flux combiné, et « b » seul échouait
+// alors systématiquement (« Requested format is not available »).
+const YTDLP_FORMAT = "b[ext=mp4]/b/bv*[height<=720]+ba/bv*+ba";
+
+// Fichier final produit par yt-dlp dans workDir. En cas de fusion, des
+// fichiers intermédiaires (video.f137.mp4, .part, .ytdl) peuvent traîner :
+// on prend le fichier final, et à défaut le plus gros fichier vidéo complet.
+async function pickDownloadedFile(workDir) {
+  const files = (await readdir(workDir)).filter(
+    (f) => f.startsWith("video.") && !/\.(part|ytdl|temp|json)$/i.test(f) && !/\.part-Frag/i.test(f),
+  );
+  const finals = files.filter((f) => !/^video\.f[\w-]+\./.test(f));
+  const candidates = finals.length ? finals : files;
+  let best = null;
+  for (const f of candidates) {
+    const { size } = await stat(path.join(workDir, f));
+    if (size > 0 && (!best || size > best.size)) best = { name: f, size };
+  }
+  return best;
+}
+
+// AbortSignal déclenché si le client ferme la connexion avant la réponse.
+function clientAbortSignal(res) {
+  const ctrl = new AbortController();
+  res.on("close", () => { if (!res.writableFinished) ctrl.abort(); });
+  return ctrl.signal;
+}
+
+// ── Mise à jour automatique de yt-dlp ───────────────────────────────────
+let ytDlpVersion = null;
+async function refreshYtDlpVersion() {
+  try {
+    ytDlpVersion = (await runYtDlp(["--version"], { timeoutMs: 15_000, captureStdout: true })).trim();
+  } catch { /* garde l'ancienne valeur */ }
+}
+function updateYtDlp() {
+  if (!YTDLP_VENV) return Promise.resolve();
+  return new Promise((resolve) => {
+    const proc = spawn(path.join(YTDLP_VENV, "bin", "pip"),
+      ["install", "--no-cache-dir", "-q", "-U", "yt-dlp[default,curl-cffi]"],
+      { stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    proc.stderr.on("data", (d) => { stderr = (stderr + d).slice(-2000); });
+    const killer = setTimeout(() => proc.kill("SIGKILL"), 180_000);
+    const finish = async (ok) => {
+      clearTimeout(killer);
+      const before = ytDlpVersion;
+      await refreshYtDlpVersion();
+      if (!ok) console.warn("[yt-dlp] mise à jour échouée :", stderr.trim());
+      else if (before !== ytDlpVersion) console.log(`[yt-dlp] mis à jour : ${before} → ${ytDlpVersion}`);
+      resolve();
+    };
+    proc.on("error", () => finish(false));
+    proc.on("close", (code) => finish(code === 0));
+  });
+}
+refreshYtDlpVersion().then(() => console.log(`[yt-dlp] version ${ytDlpVersion ?? "introuvable"}`));
+if (YTDLP_AUTO_UPDATE_HOURS > 0 && YTDLP_VENV) {
+  setInterval(updateYtDlp, YTDLP_AUTO_UPDATE_HOURS * 3600_000).unref();
 }
 
 // yt-dlp ne donne pas toujours un poids direct (`filesize`/`filesize_approx`
@@ -460,29 +648,107 @@ app.delete("/admin/cookies/:platform", requireStaticToken, async (req, res) => {
 // Métadonnées d'une vidéo par lien — AUCUN téléchargement (yt-dlp -J
 // --skip-download). Appelé server-à-serveur par apps/web
 // (/api/video-link/ticket) avant d'émettre un ticket, pour rejeter tôt les
-// vidéos trop longues/lourdes sans consommer de bande passante.
+// vidéos trop longues/lourdes sans consommer de bande passante. File
+// d'attente DÉDIÉE (runYtDlpMetaExclusive) : ne patiente jamais derrière un
+// téléchargement.
 app.post("/meta-url", requireAuth, async (req, res) => {
+  const signal = clientAbortSignal(res);
   try {
     const rawUrl = String(req.body?.url || "");
-    const url = await assertPublicVideoUrl(rawUrl);
+    const url = await assertPublicVideoUrl(rawUrl).catch((e) => {
+      throw Object.assign(new Error(e.message), { code: "bad_url" });
+    });
 
-    const stdout = await runYtDlpExclusive(() =>
+    const stdout = await withRetry(() => runYtDlpMetaExclusive(() =>
       runYtDlp(
-        ["-J", "--no-warnings", "--no-playlist", "--skip-download", ...cookiesArgsFor(url), url.toString()],
-        { timeoutMs: META_TIMEOUT_MS, captureStdout: true },
-      ),
-    );
+        [...ytDlpBaseArgs(url), "-J", "--skip-download", url.toString()],
+        { timeoutMs: META_TIMEOUT_MS, captureStdout: true, signal },
+      ), signal), { signal });
     const info = JSON.parse(stdout);
     res.json({
       title: info.title || null,
       durationS: Number(info.duration) || 0,
       approxBytes: estimateApproxBytes(info),
+      isLive: Boolean(info.is_live),
     });
   } catch (err) {
-    console.error("[meta-url]", err);
-    res.status(422).json({ error: "meta_failed", message: String(err.message || err) });
+    if (err?.code === "bad_url") return res.status(400).json({ error: "bad_url", message: err.message });
+    console.error("[meta-url]", err?.code, err?.detail || err);
+    if (res.headersSent || signal.aborted) return;
+    res.status(err instanceof YtDlpError ? ytDlpErrorStatus(err) : 422).json(ytDlpErrorBody(err));
   }
 });
+
+// Téléchargement via yt-dlp dans un dossier temporaire puis streaming de la
+// vidéo en réponse — partagé par /fetch-url et /fetch-url-section.
+async function streamYtDlpDownload(req, res, { label, buildArgs }) {
+  const signal = clientAbortSignal(res);
+  let workDir;
+  const cleanup = () => (workDir ? rm(workDir, { recursive: true, force: true }).catch(() => {}) : Promise.resolve());
+  try {
+    workDir = await mkdtemp(path.join(tmpdir(), `${label}-`));
+    const rawUrl = String(req.body?.url || "");
+    let url;
+    try {
+      url = await assertPublicVideoUrl(rawUrl);
+    } catch (e) {
+      await cleanup();
+      return res.status(400).json({ error: "bad_url", message: e.message });
+    }
+    const extra = buildArgs(req, res);
+    if (!extra) { await cleanup(); return; } // réponse 400 déjà envoyée
+
+    const outputTemplate = path.join(workDir, "video.%(ext)s");
+    await withRetry(async (attempt) => {
+      if (attempt > 0) {
+        // Repart d'un dossier propre (fragments/partiels du 1er essai).
+        for (const f of await readdir(workDir)) await rm(path.join(workDir, f), { force: true, recursive: true });
+      }
+      await runYtDlpExclusive(() =>
+        runYtDlp(
+          [
+            ...ytDlpBaseArgs(url),
+            "-f", YTDLP_FORMAT,
+            // H.264 + mp4 d'abord : TikTok/Instagram servent souvent du HEVC
+            // (bytevc1/hvc1) que Chrome/Firefox ne savent pas lire → l'aperçu
+            // du découpage restait noir et « Convertir » grisé sans message.
+            "-S", "vcodec:h264,res:720,ext:mp4:m4a",
+            "--merge-output-format", "mp4",
+            "--max-filesize", String(MAX_FETCH_BYTES),
+            ...extra,
+            "-o", outputTemplate,
+            url.toString(),
+          ],
+          { timeoutMs: FETCH_TIMEOUT_MS, signal },
+        ), signal);
+    }, { signal });
+
+    const picked = await pickDownloadedFile(workDir);
+    if (!picked) {
+      throw new YtDlpError("unsupported", "", 0);
+    }
+    if (picked.size > MAX_FETCH_BYTES) {
+      await cleanup();
+      return res.status(413).json({ error: "too_large", maxBytes: MAX_FETCH_BYTES, message: "Vidéo trop lourde pour être importée." });
+    }
+
+    const fullPath = path.join(workDir, picked.name);
+    const ext = path.extname(picked.name).slice(1).toLowerCase();
+    const mime = { mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska" }[ext] || "video/mp4";
+    res.set("Content-Type", mime);
+    res.set("Content-Length", String(picked.size));
+    const { createReadStream } = await import("node:fs");
+    const stream = createReadStream(fullPath);
+    stream.pipe(res);
+    stream.on("close", cleanup);
+    stream.on("error", cleanup);
+  } catch (err) {
+    console.error(`[${label}]`, err?.code, err?.detail || err);
+    cleanup();
+    if (res.headersSent || signal.aborted) return;
+    res.status(ytDlpErrorStatus(err)).json(ytDlpErrorBody(err));
+  }
+}
 
 // Téléchargement complet d'une vidéo par lien (TikTok / Instagram /
 // générique) via yt-dlp, streamé en réponse — le navigateur la reçoit
@@ -491,62 +757,15 @@ app.post("/meta-url", requireAuth, async (req, res) => {
 // /convert. Le poids/la durée sont le véritable garde-fou ICI (MAX_FETCH_*
 // ci-dessus) — le ticket émis par apps/web n'est pas lié à une URL
 // précise, tout comme pour /convert.
-app.post("/fetch-url", requireAuth, async (req, res) => {
-  const workDir = await mkdtemp(path.join(tmpdir(), "ytdlp-"));
-  const cleanup = () => rm(workDir, { recursive: true, force: true }).catch(() => {});
-  try {
-    const rawUrl = String(req.body?.url || "");
-    const url = await assertPublicVideoUrl(rawUrl);
-
-    const outputTemplate = path.join(workDir, "video.%(ext)s");
-    await runYtDlpExclusive(() =>
-      runYtDlp(
-        [
-          "--no-warnings", "--no-playlist",
-          // Flux combiné déjà muxé plutôt que piste vidéo+audio séparées à
-          // fusionner : certains itags mp4 haute résolution renvoient un 403
-          // de googlevideo.com depuis une IP de datacenter (PO token exigé),
-          // alors que le flux combiné "best" passe — testé en prod 2026-10-20,
-          // voir la section Déploiement du README. Qualité suffisante de
-          // toute façon : tout repart en GIF basse résolution derrière.
-          "-f", "b[ext=mp4]/b",
-          "--max-filesize", String(MAX_FETCH_BYTES),
-          "--match-filter", `duration <= ${MAX_FETCH_DURATION_S}`,
-          "--socket-timeout", "20",
-          ...cookiesArgsFor(url),
-          "-o", outputTemplate,
-          url.toString(),
-        ],
-        { timeoutMs: FETCH_TIMEOUT_MS },
-      ),
-    );
-
-    const files = await readdir(workDir);
-    const videoFile = files.find((f) => f.startsWith("video."));
-    if (!videoFile) throw new Error("Téléchargement vide — vidéo introuvable ou refusée par la plateforme.");
-
-    const fullPath = path.join(workDir, videoFile);
-    const { size } = await stat(fullPath);
-    if (size > MAX_FETCH_BYTES) {
-      await cleanup();
-      return res.status(413).json({ error: "too_large", maxBytes: MAX_FETCH_BYTES });
-    }
-
-    const ext = path.extname(videoFile).slice(1).toLowerCase();
-    const mime = { mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska" }[ext] || "video/mp4";
-    res.set("Content-Type", mime);
-    res.set("Content-Length", String(size));
-    const { createReadStream } = await import("node:fs");
-    const stream = createReadStream(fullPath);
-    stream.pipe(res);
-    stream.on("close", cleanup);
-    stream.on("error", cleanup);
-  } catch (err) {
-    console.error("[fetch-url]", err);
-    res.status(502).json({ error: "fetch_failed", message: String(err.message || err) });
-    cleanup();
-  }
-});
+app.post("/fetch-url", requireAuth, (req, res) =>
+  streamYtDlpDownload(req, res, {
+    label: "fetch-url",
+    // « <=? » et non « <= » : avec « <= », une vidéo dont la plateforme ne
+    // fournit PAS la durée (fréquent sur Instagram/TikTok) était écartée en
+    // silence → « Téléchargement vide ». La taille reste plafonnée par
+    // --max-filesize et la vérification après coup.
+    buildArgs: () => ["--match-filter", `duration <=? ${MAX_FETCH_DURATION_S} & !is_live`],
+  }));
 
 // Téléchargement d'une SECTION seulement d'une vidéo YouTube (#7) — jamais
 // la vidéo entière (potentiellement longue, contrairement à TikTok/
@@ -554,65 +773,32 @@ app.post("/fetch-url", requireAuth, async (req, res) => {
 // [start, end] choisie par l'utilisateur dans le lecteur embarqué, avant
 // même de télécharger quoi que ce soit. Mêmes garde-fous que /fetch-url
 // (ticket, nettoyage systématique, limiteur de concurrence dédié à yt-dlp).
-app.post("/fetch-url-section", requireAuth, async (req, res) => {
-  const workDir = await mkdtemp(path.join(tmpdir(), "ytdlp-section-"));
-  const cleanup = () => rm(workDir, { recursive: true, force: true }).catch(() => {});
-  try {
-    const rawUrl = String(req.body?.url || "");
-    const url = await assertPublicVideoUrl(rawUrl);
-    const start = Number(req.body?.start);
-    const end = Number(req.body?.end);
-    if (!Number.isFinite(start) || start < 0 || !Number.isFinite(end) || end <= start) {
-      return res.status(400).json({ error: "bad_range" });
-    }
-    if (end - start > MAX_FETCH_SECTION_DURATION_S) {
-      return res.status(400).json({ error: "section_too_long", maxSeconds: MAX_FETCH_SECTION_DURATION_S });
-    }
+app.post("/fetch-url-section", requireAuth, (req, res) =>
+  streamYtDlpDownload(req, res, {
+    label: "fetch-url-section",
+    buildArgs: (rq, rs) => {
+      const start = Number(rq.body?.start);
+      const end = Number(rq.body?.end);
+      if (!Number.isFinite(start) || start < 0 || !Number.isFinite(end) || end <= start) {
+        rs.status(400).json({ error: "bad_range", message: "Passage invalide." });
+        return null;
+      }
+      if (end - start > MAX_FETCH_SECTION_DURATION_S) {
+        rs.status(400).json({ error: "section_too_long", maxSeconds: MAX_FETCH_SECTION_DURATION_S, message: `Passage trop long (max ${MAX_FETCH_SECTION_DURATION_S}s).` });
+        return null;
+      }
+      return ["--download-sections", `*${start}-${end}`];
+    },
+  }));
 
-    const outputTemplate = path.join(workDir, "video.%(ext)s");
-    await runYtDlpExclusive(() =>
-      runYtDlp(
-        [
-          "--no-warnings", "--no-playlist",
-          // Voir le commentaire identique dans /fetch-url ci-dessus (403
-          // googlevideo.com sur les itags mp4 séparés depuis cette IP VPS).
-          "-f", "b[ext=mp4]/b",
-          "--download-sections", `*${start}-${end}`,
-          "--max-filesize", String(MAX_FETCH_BYTES),
-          "--socket-timeout", "20",
-          ...cookiesArgsFor(url),
-          "-o", outputTemplate,
-          url.toString(),
-        ],
-        { timeoutMs: FETCH_TIMEOUT_MS },
-      ),
-    );
-
-    const files = await readdir(workDir);
-    const videoFile = files.find((f) => f.startsWith("video."));
-    if (!videoFile) throw new Error("Téléchargement vide — section introuvable ou vidéo refusée.");
-
-    const fullPath = path.join(workDir, videoFile);
-    const { size } = await stat(fullPath);
-    if (size > MAX_FETCH_BYTES) {
-      await cleanup();
-      return res.status(413).json({ error: "too_large", maxBytes: MAX_FETCH_BYTES });
-    }
-
-    const ext = path.extname(videoFile).slice(1).toLowerCase();
-    const mime = { mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska" }[ext] || "video/mp4";
-    res.set("Content-Type", mime);
-    res.set("Content-Length", String(size));
-    const { createReadStream } = await import("node:fs");
-    const stream = createReadStream(fullPath);
-    stream.pipe(res);
-    stream.on("close", cleanup);
-    stream.on("error", cleanup);
-  } catch (err) {
-    console.error("[fetch-url-section]", err);
-    res.status(502).json({ error: "fetch_failed", message: String(err.message || err) });
-    cleanup();
-  }
+// Diagnostic (jeton statique) : version de yt-dlp, mise à jour à la demande.
+app.get("/admin/ytdlp", requireStaticToken, (_req, res) => {
+  res.json({ version: ytDlpVersion, jsRuntime: YTDLP_JS_RUNTIME, autoUpdateHours: YTDLP_AUTO_UPDATE_HOURS });
+});
+app.post("/admin/ytdlp/update", requireStaticToken, async (_req, res) => {
+  const before = ytDlpVersion;
+  await updateYtDlp();
+  res.json({ before, after: ytDlpVersion });
 });
 
 // Erreurs non interceptées plus haut (ex. mkdtemp).
