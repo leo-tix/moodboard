@@ -25,7 +25,58 @@ let dropdown = null;      // moodboard picker
 let currentImg = null;
 let hideTimer = null;
 let moodboards = [];      // cached list
+// Posé UNIQUEMENT après une réponse réussie : avant, il passait à true dès
+// l'envoi de la requête, et un seul échec (service worker endormi, réseau)
+// laissait la liste vide jusqu'au rechargement de la page.
 let moodboardsLoaded = false;
+let moodboardsLoading = false;
+let moodboardsError = false;
+
+// ── Messagerie robuste vers le service worker ─────────────────────────────────
+// Après une mise à jour / un rechargement de l'extension, le content script
+// des onglets déjà ouverts survit mais son contexte est « invalidé » :
+// chrome.runtime.sendMessage lève alors une exception (ou renvoie
+// lastError) et le callback n'est JAMAIS appelé — le bouton restait bloqué
+// sur le spinner, typiquement sur YouTube/Instagram (onglets SPA jamais
+// rechargés). `send` résout toujours, avec { ok:false, error } en cas de
+// souci, et borne l'attente par un délai.
+const INVALIDATED = 'invalidated';
+const INVALIDATED_MSG = 'Extension mise à jour — recharge la page';
+
+function send(msg, timeoutMs = 60000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => finish({ ok: false, error: 'Délai dépassé' }), timeoutMs);
+
+    // chrome.runtime.id disparaît quand le contexte est invalidé.
+    if (!chrome.runtime?.id) { finish({ ok: false, error: INVALIDATED }); return; }
+    try {
+      chrome.runtime.sendMessage(msg, (resp) => {
+        let err = null;
+        try { err = chrome.runtime.lastError; } catch { err = { message: 'context invalidated' }; }
+        if (err) {
+          const invalid = /context invalidated|Receiving end does not exist/i.test(err.message || '');
+          finish({ ok: false, error: invalid ? INVALIDATED : (err.message || 'Erreur') });
+          return;
+        }
+        finish(resp);
+      });
+    } catch {
+      finish({ ok: false, error: INVALIDATED });
+    }
+  });
+}
+
+function errorLabel(error) {
+  if (error === INVALIDATED) return INVALIDATED_MSG;
+  return error ? String(error).slice(0, 28) : 'Erreur';
+}
 
 // ── Video → GIF state ─────────────────────────────────────────────────────────
 let videoBtn = null;
@@ -248,28 +299,49 @@ function toggleDropdown() {
   positionDropdown();
   dropdown.style.display = 'flex';
 
-  if (!moodboardsLoaded) {
-    moodboardsLoaded = true;
-    chrome.runtime.sendMessage({ action: 'getMoodboards' }, (boards) => {
-      moodboards = boards || [];
-      buildDropdown();
-    });
-  }
+  if (!moodboardsLoaded && !moodboardsLoading) loadMoodboards();
 }
 
-// Returns { total: N|null, nextSel } if a carousel is detected, else null
-function detectCarousel(img) {
-  const nextSel = 'button[aria-label*="Next" i], button[aria-label*="Suivant" i], button[aria-label*="Siguiente" i], button[aria-label*="Weiter" i], button[aria-label*="Avanti" i]';
-  if (!document.querySelector(nextSel)) return null;
+async function loadMoodboards() {
+  moodboardsLoading = true;
+  moodboardsError = false;
+  buildDropdown();
+  const resp = await send({ action: 'getMoodboards' }, 15000);
+  moodboardsLoading = false;
+  // Le service worker renvoie un tableau en cas de succès, { ok:false } sinon.
+  if (Array.isArray(resp)) {
+    moodboards = resp;
+    moodboardsLoaded = true;
+  } else {
+    moodboardsError = resp?.error || 'Erreur';
+  }
+  buildDropdown();
+}
 
+const NEXT_SEL = 'button[aria-label*="Next" i], button[aria-label*="Suivant" i], button[aria-label*="Siguiente" i], button[aria-label*="Weiter" i], button[aria-label*="Avanti" i]';
+
+// Returns { total: N|null, scope } if a carousel is detected, else null.
+// `scope` = plus proche ancêtre de l'image qui contient un bouton « Suivant ».
+// Avant, `document.querySelector(nextSel)` prenait le PREMIER bouton de la
+// page : dans un fil Instagram, c'était souvent celui d'une autre publication
+// — on capturait alors les images du mauvais post.
+function detectCarousel(img) {
+  let scope = null;
   let el = img.parentElement;
-  for (let d = 0; d < 12; d++) {
+  for (let d = 0; d < 15; d++) {
     if (!el || ['BODY', 'HTML'].includes(el.tagName)) break;
-    const tabs = el.querySelectorAll('[role="tab"]');
-    if (tabs.length > 1) return { total: tabs.length, nextSel };
+    if (el.querySelector(NEXT_SEL)) { scope = el; break; }
     el = el.parentElement;
   }
-  return { total: null, nextSel }; // carousel confirmed but count unknown
+  if (!scope) return null;
+
+  el = img.parentElement;
+  for (let d = 0; d < 12 && el && el !== scope.parentElement; d++) {
+    const tabs = el.querySelectorAll('[role="tab"]');
+    if (tabs.length > 1) return { total: tabs.length, scope };
+    el = el.parentElement;
+  }
+  return { total: null, scope }; // carousel confirmed but count unknown
 }
 
 function buildDropdown() {
@@ -295,7 +367,7 @@ function buildDropdown() {
         dropdown.style.display = 'none';
         const imgRef = currentImg;
         const rc = imgRef.getBoundingClientRect();
-        doSaveCarousel(info.total, (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2, info.nextSel);
+        doSaveCarousel(info.total, (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2, info.scope);
       });
       dropdown.appendChild(carItem);
 
@@ -314,7 +386,14 @@ function buildDropdown() {
   if (moodboards.length === 0) {
     const empty = document.createElement('div');
     S(empty, { padding: '8px 10px', color: 'rgba(255,255,255,0.4)', fontStyle: 'italic' });
-    empty.textContent = moodboardsLoaded ? 'Aucune planche' : 'Chargement…';
+    if (moodboardsError) {
+      // Échec : on propose de réessayer au lieu d'afficher « Aucune planche ».
+      empty.textContent = moodboardsError === INVALIDATED ? INVALIDATED_MSG : 'Erreur — cliquer pour réessayer';
+      S(empty, { cursor: 'pointer', color: '#f87171' });
+      empty.addEventListener('click', (e) => { e.stopPropagation(); loadMoodboards(); });
+    } else {
+      empty.textContent = moodboardsLoaded ? 'Aucune planche' : 'Chargement…';
+    }
     dropdown.appendChild(empty);
     return;
   }
@@ -335,14 +414,48 @@ function buildDropdown() {
 }
 
 // ── Save logic ────────────────────────────────────────────────────────────────
+// Résout une URL relative contre la page (srcset relatif → « /img/a.jpg »
+// était envoyé tel quel au serveur, qui ne pouvait pas le télécharger).
+function absUrl(u) {
+  try { return new URL(u, document.baseURI).href; } catch { return ''; }
+}
+
+// Découpe un srcset en candidats. Un simple split(',') cassait les URL qui
+// contiennent des virgules (CDN type Cloudinary : « w_400,h_300,c_fill »).
+// Séparateur retenu : une virgule suivie d'un espace, ou une virgule qui suit
+// un descripteur (« 400w, » / « 2x, »).
+function parseSrcset(srcset, widthHint) {
+  return srcset
+    .split(/,\s+|(?<=\s\d+(?:\.\d+)?[wxh]),\s*/)
+    .map((part) => {
+      const m = part.trim().match(/^(\S+)(?:\s+(\d+(?:\.\d+)?)([wxh]))?/);
+      if (!m) return null;
+      const url = m[1].replace(/,$/, '');
+      const n = parseFloat(m[2] || '0');
+      // Les densités (2x) sont ramenées à une largeur approximative pour
+      // pouvoir comparer avec les descripteurs en w.
+      const w = m[3] === 'x' ? n * widthHint : n;
+      return { url, w };
+    })
+    .filter((c) => c && c.url);
+}
+
+// Miniatures YouTube (i.ytimg.com) : on vise maxresdefault ; le serveur
+// (import/direct) retombe sur sd/hqdefault si elle n'existe pas.
+function upgradeYtThumb(u) {
+  return u.replace(/^https?:\/\/i\d?\.ytimg\.com\/vi(?:_webp)?\/([\w-]+)\/[\w-]+\.(jpg|webp)(\?.*)?$/i, 'https://i.ytimg.com/vi/$1/maxresdefault.jpg');
+}
+
 function bestUrl(img) {
-  if (!img.srcset) return img.currentSrc || img.src;
-  const parts = img.srcset.split(',').map((s) => {
-    const [url, w] = s.trim().split(/\s+/);
-    return { url, w: parseInt(w || '0') };
-  });
-  parts.sort((a, b) => b.w - a.w);
-  return parts[0]?.url || img.src;
+  let url = '';
+  if (img.srcset) {
+    const parts = parseSrcset(img.srcset, img.width || img.naturalWidth || 1000);
+    parts.sort((a, b) => b.w - a.w);
+    if (parts[0]) url = absUrl(parts[0].url);
+  }
+  // currentSrc couvre aussi <picture><source srcset> que img.srcset ignore.
+  if (!url) url = img.currentSrc || absUrl(img.getAttribute('src') || '') || img.src;
+  return upgradeYtThumb(url);
 }
 
 // ── Metadata extraction ───────────────────────────────────────────────────────
@@ -575,22 +688,28 @@ function doSave(moodboardId) {
   showLoading('…');
   const meta = extractMetadata(currentImg);
 
-  chrome.runtime.sendMessage({
+  // 90 s : le serveur peut prendre jusqu'à 60 s (maxDuration) + l'ajout à la planche.
+  send({
     action: 'save',
     imageUrl,
     sourceUrl: location.href,
     moodboardId: moodboardId || null,
     ...meta,
-  }, (resp) => {
-    if (resp?.ok) {
+  }, 90000).then((resp) => {
+    if (resp?.ok && resp.boardError) {
+      // Image bien sauvegardée mais PAS ajoutée à la planche : on le dit,
+      // au lieu d'un « ✓ Dans la planche » trompeur.
+      showFeedback('✓ Sauvé · planche ✕', '#fb923c');
+      flyThumbnail(capturedImg);
+      scheduleHide(3500);
+    } else if (resp?.ok) {
       showFeedback(moodboardId ? '✓ Dans la planche' : '✓ Sauvegardé', '#4ade80');
       flyThumbnail(capturedImg);
       scheduleHide(2200);
     } else if (resp?.error === 'no_token') {
       showFeedback('⚠ Token manquant', '#fb923c');
     } else {
-      const msg = resp?.error ? String(resp.error).slice(0, 28) : 'Erreur';
-      showFeedback(`✕ ${msg}`, '#f87171');
+      showFeedback(`✕ ${errorLabel(resp?.error)}`, '#f87171');
     }
   });
 }
@@ -621,29 +740,48 @@ function showStatus(text) {
   showLoading(text);
 }
 
-async function doSaveCarousel(total, cx, cy, nextSel) {
+// Image actuellement affichée au centre du carousel.
+function imgAtPoint(cx, cy) {
+  return document.elementsFromPoint(cx, cy).find((el) => el.tagName === 'IMG') || null;
+}
+
+async function doSaveCarousel(total, cx, cy, scope) {
   const urls = [];
   const seen = new Set();
   const limit = total || 20;
+  let prevUrl = '';
 
   for (let i = 0; i < limit; i++) {
     showStatus(`Récup. ${i + 1}/${total || '?'}…`);
 
+    let img = null;
     if (i > 0) {
-      const btn = document.querySelector(nextSel);
+      // Bouton « Suivant » cherché DANS le carousel survolé (re-cherché à
+      // chaque tour : les sites le recréent souvent, et il disparaît sur la
+      // dernière diapo).
+      const btn = scope && scope.isConnected ? scope.querySelector(NEXT_SEL) : null;
       if (!btn) break;
       btn.click();
-      await new Promise((res) => setTimeout(res, 550));
+      // Attente active (≤ 2 s) que l'image affichée change, au lieu d'un
+      // délai fixe de 550 ms : trop court sur connexion lente (même image
+      // capturée deux fois → arrêt prématuré), inutilement long sinon.
+      const deadline = Date.now() + 2000;
+      for (;;) {
+        await new Promise((res) => setTimeout(res, 100));
+        img = imgAtPoint(cx, cy);
+        if (img && img.complete && bestUrl(img) !== prevUrl) break;
+        if (Date.now() > deadline) break;
+      }
+    } else {
+      img = imgAtPoint(cx, cy);
     }
-
-    const els = document.elementsFromPoint(cx, cy);
-    const img = els.find((el) => el.tagName === 'IMG');
     if (!img) break;
 
     const url = bestUrl(img);
-    if (seen.has(url)) break; // looped back to first slide
+    if (seen.has(url)) break; // looped back to first slide / plus de changement
     seen.add(url);
     urls.push(url);
+    prevUrl = url;
   }
 
   if (urls.length === 0) { showFeedback('✕ Aucune image', '#f87171'); return; }
@@ -652,18 +790,21 @@ async function doSaveCarousel(total, cx, cy, nextSel) {
 
   const meta = extractMetadata(currentImg || document.querySelector('img'));
 
-  chrome.runtime.sendMessage({
+  // Envois séquentiels côté service worker : délai proportionnel au nombre d'images.
+  send({
     action: 'saveMany',
     imageUrls: urls,
     sourceUrl: location.href,
     ...meta,
-  }, (resp) => {
+  }, 30000 + urls.length * 65000).then((resp) => {
     if (resp?.ok) {
       const n = resp.saved;
-      showFeedback(`✓ ${n}/${urls.length} sauvegardée${n > 1 ? 's' : ''}`, '#4ade80');
+      showFeedback(`✓ ${n}/${urls.length} sauvegardée${n > 1 ? 's' : ''}`, n === urls.length ? '#4ade80' : '#fb923c');
       scheduleHide(3500);
+    } else if (resp?.error === 'no_token') {
+      showFeedback('⚠ Token manquant', '#fb923c');
     } else {
-      showFeedback(`✕ ${resp?.error || 'Erreur'}`, '#f87171');
+      showFeedback(`✕ ${errorLabel(resp?.error)}`, '#f87171');
     }
   });
 }
@@ -742,22 +883,57 @@ function bestVideoUrl(video) {
   return source ? source.src : '';
 }
 
+// URL de la PUBLICATION qui contient la vidéo — c'est elle que yt-dlp
+// (gif-worker) sait télécharger quand le <video> ne lit qu'un flux blob:.
+const POST_LINK_SEL = 'a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"], a[href*="/tv/"], a[href*="/video/"], a[href*="/watch?v="], a[href*="/shorts/"]';
+const POST_PATH_RE = /\/(reel|reels|p|tv)\/[\w-]+|\/video\/\d+|\/watch\b|\/shorts\/[\w-]+/;
+
+function findPostUrl(video) {
+  // 1. Lien englobant ou lien le plus proche dans les ancêtres (vignettes
+  //    d'un fil, aperçus au survol sur l'accueil YouTube).
+  const closest = video.closest(POST_LINK_SEL);
+  if (closest) return closest.href;
+  let el = video.parentElement;
+  for (let d = 0; d < 10 && el && el !== document.body; d++) {
+    const a = el.querySelector(POST_LINK_SEL);
+    if (a) return a.href;
+    el = el.parentElement;
+  }
+  // 2. Page de la publication elle-même (réel ouvert, vidéo TikTok, /watch).
+  if (POST_PATH_RE.test(location.pathname + location.search)) return location.href;
+  return '';
+}
+
+function flashVideoBtn(text) {
+  if (!videoBtn) return;
+  videoBtn.textContent = text;
+  setTimeout(() => { if (videoBtn) videoBtn.textContent = '▸ GIF'; }, 2200);
+}
+
 function doSaveVideoGif() {
   if (!currentVideo || !videoBtn) return;
-  const src = bestVideoUrl(currentVideo);
-  // blob:/data: = flux généré côté client (lecteur custom, MSE/HLS) —
-  // injoignable depuis le serveur, pas de repli possible ici.
+  let src = bestVideoUrl(currentVideo);
+  // blob:/data: = flux généré côté client (MSE/HLS — YouTube, Instagram,
+  // TikTok le font tous) : injoignable depuis le serveur. On envoie à la
+  // place l'URL de la publication, que l'import vidéo sait résoudre.
   if (!src || src.startsWith('blob:') || src.startsWith('data:')) {
-    videoBtn.textContent = '⚠ Non supporté';
-    setTimeout(() => { if (videoBtn) videoBtn.textContent = '▸ GIF'; }, 2200);
+    src = findPostUrl(currentVideo);
+    if (!src) { flashVideoBtn('⚠ Non supporté'); return; }
+  }
+  // Contexte invalidé (extension mise à jour) : chrome.storage lève.
+  if (!chrome.runtime?.id) { flashVideoBtn(INVALIDATED_MSG); return; }
+  try {
+    chrome.storage.local.get(['appUrl'], (r) => {
+      const appUrl = ((r && r.appUrl) || DEFAULT_APP_URL_CT).replace(/\/$/, '');
+      // /import/video-link gère aussi YouTube (choix d'un passage → GIF),
+      // pas seulement Instagram/TikTok.
+      window.open(`${appUrl}/import/video-link?url=${encodeURIComponent(src)}`, '_blank');
+    });
+  } catch {
+    flashVideoBtn(INVALIDATED_MSG);
     return;
   }
-  chrome.storage.local.get(['appUrl'], (r) => {
-    const appUrl = (r.appUrl || DEFAULT_APP_URL_CT).replace(/\/$/, '');
-    window.open(`${appUrl}/import/video-link?url=${encodeURIComponent(src)}`, '_blank');
-  });
-  videoBtn.textContent = '↗ Ouvert';
-  setTimeout(() => { if (videoBtn) videoBtn.textContent = '▸ GIF'; }, 2200);
+  flashVideoBtn('↗ Ouvert');
 }
 
 function scheduleVideoHide(delay = 280) {
@@ -778,11 +954,18 @@ function initListeners() {
 
     // Direct hit on an <img>
     let img = e.target.closest('img');
+    let video = e.target.closest('video');
 
-    // Fallback: overlay div covering the image (Instagram carousel, Pinterest, etc.)
-    if (!img) {
+    // Fallback: overlay div covering the image/video (Instagram carousel et
+    // réels, Pinterest, TikTok…) — `closest` ne voit pas sous un calque.
+    if (!img && !video) {
       const els = document.elementsFromPoint(e.clientX, e.clientY);
-      img = els.find((el) => el.tagName === 'IMG') || null;
+      const iImg = els.findIndex((el) => el.tagName === 'IMG');
+      const iVid = els.findIndex((el) => el.tagName === 'VIDEO');
+      // Le plus haut dans la pile gagne : sur un réel, l'affiche (<img>) peut
+      // traîner SOUS la vidéo en lecture.
+      if (iVid !== -1 && (iImg === -1 || iVid < iImg)) video = els[iVid];
+      else if (iImg !== -1) img = els[iImg];
     }
 
     if (img) {
@@ -795,8 +978,12 @@ function initListeners() {
     }
 
     // <video> hover → bouton GIF dédié (indépendant du système image/moodboard)
-    const video = e.target.closest('video');
-    if (!video) return;
+    if (!video) {
+      // Vidéo détectée sous un calque : `mouseout` ne la voit jamais partir,
+      // on masque donc le bouton dès qu'on survole autre chose.
+      if (currentVideo) scheduleVideoHide();
+      return;
+    }
     const vr = video.getBoundingClientRect();
     if (vr.width < 120 || vr.height < 80) return;
     clearTimeout(videoHideTimer);

@@ -9,6 +9,9 @@ async function cfg() {
 }
 
 // Fetch & cache moodboards list (TTL: 5 min)
+// Renvoie null en cas d'échec (et non []) : le content script distingue ainsi
+// « aucune planche » d'« erreur, réessayer » — un [] d'erreur était affiché
+// côté page comme une liste vide définitive.
 async function getMoodboards(appUrl, token) {
   const now = Date.now();
   const data = await cfg();
@@ -19,13 +22,13 @@ async function getMoodboards(appUrl, token) {
     const res = await fetch(`${appUrl}/api/moodboards`, {
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!res.ok) return [];
+    if (!res.ok) return null;
     const list = await res.json();
     const boards = list.map((b) => ({ id: b.id, title: b.title }));
     chrome.storage.local.set({ moodboards: boards, moodboardsAt: now });
     return boards;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -66,26 +69,39 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           return;
         }
 
-        // If a moodboard target is specified, add the image to it
+        // If a moodboard target is specified, add the image to it.
+        // Statut VÉRIFIÉ : avant, `.catch(() => {})` sans lecture de res.ok
+        // affichait « ✓ Dans la planche » même quand l'ajout échouait. L'image
+        // est bien sauvegardée (ok: true) ; boardError décrit l'échec d'ajout.
+        let boardError = null;
         if (msg.moodboardId && result.inspirationId) {
-          await fetch(`${appUrl}/api/moodboards/${msg.moodboardId}/items`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              inspirationId: result.inspirationId,
-              storageKey:    result.storageKey,
-              thumbnailKey:  result.thumbnailKey,
-              width:         result.width  || 800,
-              height:        result.height || 600,
-              title:         result.title  || '',
-            }),
-          }).catch(() => {});
+          try {
+            const boardRes = await fetch(`${appUrl}/api/moodboards/${msg.moodboardId}/items`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                inspirationId: result.inspirationId,
+                storageKey:    result.storageKey,
+                thumbnailKey:  result.thumbnailKey,
+                width:         result.width  || 800,
+                height:        result.height || 600,
+                title:         result.title  || '',
+              }),
+            });
+            if (!boardRes.ok) {
+              let body = {};
+              try { body = await boardRes.json(); } catch { /* empty */ }
+              boardError = body.error || `HTTP ${boardRes.status}`;
+            }
+          } catch (e) {
+            boardError = e.message || 'Erreur réseau';
+          }
         }
 
-        sendResponse({ ok: true });
+        sendResponse({ ok: true, boardError });
       } catch (e) {
         sendResponse({ ok: false, error: e.message });
       }
@@ -100,7 +116,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const token  = data.apiToken || '';
       if (!token) { sendResponse({ ok: false, error: 'no_token' }); return; }
 
-      let saved = 0, failed = 0;
+      let saved = 0, failed = 0, lastError = '';
       for (const imageUrl of msg.imageUrls) {
         try {
           const res = await fetch(`${appUrl}/api/import/direct`, {
@@ -119,10 +135,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           let result = {};
           try { result = await res.json(); } catch { /* empty */ }
           if (res.ok && result.inspirationId) saved++;
-          else failed++;
-        } catch { failed++; }
+          else { failed++; lastError = result.error || `HTTP ${res.status}`; }
+        } catch (e) { failed++; lastError = e.message || 'Erreur réseau'; }
       }
-      sendResponse({ ok: saved > 0, saved, failed });
+      // error renseigné pour que la page affiche la vraie cause si tout échoue.
+      sendResponse({ ok: saved > 0, saved, failed, error: saved > 0 ? undefined : lastError });
     })();
     return true;
   }
@@ -132,9 +149,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const data = await cfg();
       const appUrl = (data.appUrl || DEFAULT_APP_URL).replace(/\/$/, '');
       const token  = data.apiToken || '';
-      if (!token) { sendResponse([]); return; }
+      if (!token) { sendResponse({ ok: false, error: 'Token manquant' }); return; }
       const boards = await getMoodboards(appUrl, token);
-      sendResponse(boards);
+      sendResponse(boards || { ok: false, error: 'Chargement impossible' });
     })();
     return true;
   }
