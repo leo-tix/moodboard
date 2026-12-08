@@ -316,7 +316,7 @@ function runYtDlp(args, { timeoutMs, captureStdout = false, signal } = {}) {
 // les causes se ressemblaient. Ici on classe les causes connues pour que
 // l'UI affiche quoi faire, et pour savoir lesquelles valent un 2e essai.
 const YTDLP_ERROR_RULES = [
-  { code: "login_required", re: /login required|sign in to confirm|use --cookies|cookies-from-browser|empty media response|requested content is not available|rate-limit reached or login|not a bot/i,
+  { code: "login_required", re: /login required|http error 401|sign in to confirm|use --cookies|cookies-from-browser|empty media response|requested content is not available|rate-limit reached or login|not a bot/i,
     message: "La plateforme exige une connexion pour cette vidéo depuis notre serveur. Réessaie dans quelques minutes ; si ça persiste, les cookies d'import (Réglages → Import vidéo) sont à renouveler." },
   { code: "private", re: /private video|this video is private|account is private|members-only|join this channel/i,
     message: "Cette vidéo est privée ou réservée aux abonnés : impossible de la récupérer." },
