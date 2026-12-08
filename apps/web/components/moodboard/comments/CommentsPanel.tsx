@@ -113,10 +113,10 @@ function CommentBody({
               className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-md px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none resize-none"
             />
             <div className="flex gap-2">
-              <button onClick={save} disabled={busy} className="text-[11px] text-[var(--accent,#a78bfa)] disabled:opacity-50">
+              <button onClick={save} disabled={busy} className="text-[11px] pointer-coarse:text-xs pointer-coarse:min-h-9 text-[var(--accent,#a78bfa)] disabled:opacity-50">
                 Enregistrer
               </button>
-              <button onClick={() => { setDraft(comment.body); setEditing(false); }} className="text-[11px] text-[var(--text-tertiary)]">
+              <button onClick={() => { setDraft(comment.body); setEditing(false); }} className="text-[11px] pointer-coarse:text-xs pointer-coarse:min-h-9 text-[var(--text-tertiary)]">
                 Annuler
               </button>
             </div>
@@ -128,15 +128,15 @@ function CommentBody({
         )}
 
         {!editing && (comment.mine || canModerate) && (
-          <div className="mt-1 flex gap-2.5">
+          <div className="mt-1 flex gap-2.5 pointer-coarse:gap-4">
             {comment.mine && (
-              <button onClick={() => setEditing(true)} className="text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] flex items-center gap-1">
+              <button onClick={() => setEditing(true)} className="text-[10px] pointer-coarse:text-xs pointer-coarse:min-h-9 pointer-coarse:px-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] flex items-center gap-1">
                 <Pencil size={10} /> Modifier
               </button>
             )}
             <button
               onClick={() => { if (confirm("Supprimer ce commentaire ?")) void onDelete(); }}
-              className="text-[10px] text-[var(--text-tertiary)] hover:text-red-400 flex items-center gap-1"
+              className="text-[10px] pointer-coarse:text-xs pointer-coarse:min-h-9 pointer-coarse:px-1 text-[var(--text-tertiary)] hover:text-red-400 flex items-center gap-1"
             >
               <Trash2 size={10} /> Supprimer
             </button>
@@ -222,7 +222,7 @@ function Thread({
           <button
             onClick={(e) => { e.stopPropagation(); onFocusThread(thread.x!, thread.y!); }}
             title="Centrer la vue sur cette pastille"
-            className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+            className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] pointer-coarse:w-10 pointer-coarse:h-10 flex items-center justify-center"
           >
             <Crosshair size={13} />
           </button>
@@ -231,7 +231,7 @@ function Thread({
           <button
             onClick={(e) => { e.stopPropagation(); void controller.toggleResolved(thread.id, !thread.resolved); }}
             title={thread.resolved ? "Rouvrir le fil" : "Marquer comme résolu"}
-            className={thread.resolved ? "text-[var(--accent,#a78bfa)]" : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"}
+            className={`pointer-coarse:w-10 pointer-coarse:h-10 flex items-center justify-center ${thread.resolved ? "text-[var(--accent,#a78bfa)]" : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"}`}
           >
             <Check size={14} />
           </button>
@@ -274,7 +274,7 @@ function Thread({
           <button
             onClick={sendReply}
             disabled={busy || !replyDraft.trim()}
-            className="text-[11px] text-[var(--accent,#a78bfa)] disabled:opacity-40"
+            className="text-[11px] pointer-coarse:text-xs pointer-coarse:min-h-9 text-[var(--accent,#a78bfa)] disabled:opacity-40"
           >
             {busy ? "Envoi…" : "Répondre"}
           </button>
@@ -340,7 +340,19 @@ export function CommentsPanel({
   };
 
   return (
-    <aside className="flex-shrink-0 w-72 border-l border-[var(--border-subtle)] bg-[var(--bg-base)] flex flex-col overflow-hidden">
+    // Sous md : bottom-sheet fixe (le panneau latéral de 288px mangerait tout
+    // l'écran d'un téléphone). Pendant l'épinglage, la feuille se replie sur son
+    // en-tête pour libérer la planche où l'on doit taper. Au-dessus de md :
+    // panneau latéral classique, dans le flux flex du parent (éditeur ou
+    // visionneuse, sans changement de leur côté).
+    <aside
+      className={[
+        "fixed inset-x-0 bottom-0 z-[90] rounded-t-2xl border-t shadow-2xl pb-[env(safe-area-inset-bottom)]",
+        placing ? "h-auto" : "h-[70dvh]",
+        "md:static md:z-auto md:h-auto md:w-72 md:flex-shrink-0 md:border-t-0 md:border-l md:rounded-none md:shadow-none md:pb-0",
+        "border-[var(--border-subtle)] bg-[var(--bg-base)] flex flex-col overflow-hidden",
+      ].join(" ")}
+    >
       {/* En-tête */}
       <div className="flex items-center gap-2 px-3 h-11 border-b border-[var(--border-subtle)] flex-shrink-0">
         <span className="text-xs font-medium text-[var(--text-primary)]">Commentaires</span>
@@ -348,7 +360,12 @@ export function CommentsPanel({
           {threads.length - resolvedCount} ouvert{threads.length - resolvedCount > 1 ? "s" : ""}
         </span>
         <span className="flex-1" />
-        <button onClick={onClose} className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)]" title="Fermer">
+        <button
+          onClick={onClose}
+          className="-mr-1 w-7 h-7 pointer-coarse:w-11 pointer-coarse:h-11 pointer-coarse:-mr-2.5 flex items-center justify-center rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+          title="Fermer"
+          aria-label="Fermer les commentaires"
+        >
           <X size={15} />
         </button>
       </div>
@@ -404,7 +421,7 @@ export function CommentsPanel({
       )}
 
       {/* Liste */}
-      <div className="flex-1 overflow-y-auto">
+      <div className={`flex-1 overflow-y-auto ${placing ? "max-md:hidden" : ""}`}>
         {loading ? (
           <p className="px-3 py-6 text-[11px] text-[var(--text-tertiary)] text-center">Chargement…</p>
         ) : error ? (

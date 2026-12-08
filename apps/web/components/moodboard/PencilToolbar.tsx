@@ -63,6 +63,23 @@ export function PencilToolbar({
   onClose,
 }: Props) {
   const [confirmClear, setConfirmClear] = useState(false);
+  // Côté d'ouverture de la confirmation « Tout effacer » : à droite par défaut,
+  // à gauche si la palette a été glissée près du bord droit, au-dessus si
+  // aucun des deux côtés n'a la place (téléphone étroit).
+  const [confirmSide, setConfirmSide] = useState<"right" | "left" | "above">("right");
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  const openConfirmClear = () => {
+    if (!canClear) return;
+    const CONFIRM_W = 208 + 12; // w-52 + marge
+    const r = rootRef.current?.getBoundingClientRect();
+    if (r) {
+      if (r.right + CONFIRM_W <= window.innerWidth - 8) setConfirmSide("right");
+      else if (r.left - CONFIRM_W >= 8) setConfirmSide("left");
+      else setConfirmSide("above");
+    }
+    setConfirmClear(true);
+  };
 
   // ── Draggable position ──────────────────────────────────────────────────────
   // Initial position: left edge, vertically centered (adjusted on mount)
@@ -86,8 +103,13 @@ export function PencilToolbar({
     if (!isDragging.current) return;
     e.preventDefault();
     e.stopPropagation();
-    const newX = Math.max(0, dragStart.current.tx + e.clientX - dragStart.current.mx);
-    const newY = Math.max(0, dragStart.current.ty + e.clientY - dragStart.current.my);
+    // Recadrée dans l'écran : on ne doit jamais pouvoir perdre la palette
+    // (et son bouton de sortie du mode dessin) hors champ.
+    const r = rootRef.current?.getBoundingClientRect();
+    const maxX = r ? Math.max(0, window.innerWidth - r.width) : Infinity;
+    const maxY = r ? Math.max(0, window.innerHeight - r.height) : Infinity;
+    const newX = Math.min(maxX, Math.max(0, dragStart.current.tx + e.clientX - dragStart.current.mx));
+    const newY = Math.min(maxY, Math.max(0, dragStart.current.ty + e.clientY - dragStart.current.my));
     setPos({ x: newX, y: newY });
   }, []);
 
@@ -102,6 +124,7 @@ export function PencilToolbar({
     // onPointerDown stopPropagation: ensures the Apple Pencil can tap toolbar buttons
     // without the PencilLayer's viewport listener intercepting the event.
     <div
+      ref={rootRef}
       className="absolute z-[160] flex flex-col items-center gap-1.5
                  bg-[var(--bg-elevated)]/95 backdrop-blur border border-[var(--border-default)]
                  rounded-2xl shadow-2xl px-2 py-2 select-none"
@@ -163,13 +186,19 @@ export function PencilToolbar({
       <div className="w-5 h-px bg-[var(--border-subtle)]" />
 
       {/* ── Colors ── */}
-      <div className="flex flex-col gap-1">
+      {/* Tactile : zone de frappe 36px autour de la pastille de 24px, sur deux
+          colonnes pour que la palette ne devienne pas plus haute que l'écran. */}
+      <div className="flex flex-col gap-1 pointer-coarse:grid pointer-coarse:grid-cols-2 pointer-coarse:gap-0">
         {COLORS.map((c) => (
           <button
             key={c}
             onClick={() => onColorChange(c)}
             title={c}
-            className="w-6 h-6 rounded-full transition-transform hover:scale-110 flex-shrink-0"
+            aria-label={`Couleur ${c}`}
+            className="group/swatch w-6 h-6 pointer-coarse:w-9 pointer-coarse:h-9 flex items-center justify-center flex-shrink-0"
+          >
+          <span
+            className="block w-6 h-6 rounded-full transition-transform group-hover/swatch:scale-110"
             style={{
               backgroundColor: c,
               border: color === c
@@ -181,10 +210,11 @@ export function PencilToolbar({
               outline: c === "#000000" ? "1px solid rgba(255,255,255,0.12)" : undefined,
             }}
           />
+          </button>
         ))}
         {/* Custom color picker */}
         <label
-          className="w-6 h-6 rounded-full cursor-pointer flex items-center justify-center
+          className="w-6 h-6 pointer-coarse:w-8 pointer-coarse:h-8 pointer-coarse:m-0.5 rounded-full cursor-pointer flex items-center justify-center
                      bg-[var(--bg-surface)] border border-[var(--border-default)]
                      hover:border-[var(--border-strong)] transition-colors relative overflow-hidden"
           title="Couleur personnalisée"
@@ -234,7 +264,7 @@ export function PencilToolbar({
       {/* ── Clear all ── */}
       <div className="relative">
         <button
-          onClick={() => canClear && setConfirmClear(true)}
+          onClick={openConfirmClear}
           disabled={!canClear}
           title="Tout effacer"
           className="w-9 h-9 flex items-center justify-center rounded-xl transition-colors
@@ -244,12 +274,18 @@ export function PencilToolbar({
           <TrashIcon />
         </button>
 
-        {/* Inline confirmation panel — appears to the right of the toolbar */}
+        {/* Confirmation — du côté où elle tient à l'écran (voir openConfirmClear).
+            Alignée sur le BAS du bouton (le bouton est en pied de palette) :
+            elle s'étend vers le haut et ne sort pas par le bas de l'écran. */}
         {confirmClear && (
           <div
-            className="absolute left-full ml-3 top-1/2 -translate-y-1/2
+            className={`absolute ${
+              confirmSide === "right" ? "left-full ml-3 bottom-0"
+              : confirmSide === "left" ? "right-full mr-3 bottom-0"
+              : "bottom-full mb-3 left-0"
+            } max-w-[calc(100vw-16px)]
                        bg-[var(--bg-elevated)] border border-red-500/30 rounded-2xl
-                       shadow-2xl p-3 w-52 z-[170]"
+                       shadow-2xl p-3 w-52 z-[170]`}
             onMouseDown={(e) => e.stopPropagation()}
             onTouchStart={(e) => e.stopPropagation()}
           >
