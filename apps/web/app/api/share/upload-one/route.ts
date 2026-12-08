@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
-import { db } from "@/lib/db";
-import { uploadToR2 } from "@/lib/storage/r2";
-import { processImage } from "@/lib/image/process";
-import { extractColors } from "@/lib/image/colors";
 import { checkUploadAllowed, checkMimeType, QUOTA } from "@/lib/storage/quota";
-import { randomUUID } from "crypto";
+import {
+  decodeForImport,
+  persistImportedImage,
+  ImportDecodeError,
+  HEIC_MESSAGE,
+} from "@/lib/image/persistImport";
 
 export const maxDuration = 30;
 
@@ -29,6 +30,12 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "no_file" }, { status: 400 });
   }
 
+  // HEIC/HEIF : non décodable par le sharp du serveur (libheif sans HEVC) —
+  // code dédié + message lisible plutôt qu'un « type » générique.
+  if (/^image\/hei[cf]/i.test(file.type) || /\.hei[cf]$/i.test(file.name)) {
+    return NextResponse.json({ error: "heic", message: HEIC_MESSAGE }, { status: 415 });
+  }
+
   if (!checkMimeType(file.type, file.name) && !ACCEPTED_TYPES.includes(file.type)) {
     return NextResponse.json({ error: "type" }, { status: 400 });
   }
@@ -41,64 +48,31 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "quota" }, { status: 400 });
   }
 
+  // Décodage séparé : une image illisible est une erreur 422 explicite, pas
+  // un 500 « processing ».
+  let processed;
   try {
-    const buffer = Buffer.from(await file.arrayBuffer());
-    const processed = await processImage(buffer);
+    processed = await decodeForImport(Buffer.from(await file.arrayBuffer()));
+  } catch (e) {
+    const message = e instanceof ImportDecodeError ? e.message : "Image illisible";
+    return NextResponse.json({ error: "decode", message }, { status: 422 });
+  }
 
-    const finalCheck = await checkUploadAllowed(userId, processed.size);
-    if (!finalCheck.allowed) {
-      return NextResponse.json({ error: "quota" }, { status: 400 });
-    }
+  const finalCheck = await checkUploadAllowed(userId, processed.size);
+  if (!finalCheck.allowed) {
+    return NextResponse.json({ error: "quota" }, { status: 400 });
+  }
 
-    const uuid = randomUUID();
-    const storageKey = `images/${uuid}.webp`;
-    const thumbnailKey = `thumbs/${uuid}.webp`;
-    const defaultTitle = title || file.name.replace(/\.\w+$/, "") || "Import";
-
-    const [inspiration] = await Promise.all([
-      db.inspiration.create({
-        data: { userId, title: defaultTitle, status: "PROCESSING", mediaType: "IMAGE" },
-      }),
-      uploadToR2(storageKey, processed.original, "image/webp"),
-      uploadToR2(thumbnailKey, processed.thumbnail, "image/webp"),
-    ]);
-
-    const colors = await extractColors(processed.original);
-
-    await db.image.create({
-      data: {
-        inspirationId: inspiration.id,
-        filename: `${uuid}.webp`,
-        originalName: file.name,
-        mimeType: processed.mimeType,
-        size: processed.size,
-        thumbnailSize: processed.thumbnail.length,
-        width: processed.width,
-        height: processed.height,
-        storageKey,
-        thumbnailKey,
-        blurHash: processed.blurHash,
-        isMain: true,
-        isAnimated: processed.isAnimated,
-      },
+  try {
+    // persistImportedImage supprime l'inspiration et les objets R2 si une
+    // étape échoue : plus d'inspiration fantôme bloquée en PROCESSING.
+    const saved = await persistImportedImage({
+      userId,
+      processed,
+      originalName: file.name,
+      inspiration: { title: title || file.name.replace(/\.\w+$/, "") || "Import" },
     });
-
-    if (colors.length > 0) {
-      await db.inspirationColor.createMany({
-        data: colors.map((c, i) => ({
-          inspirationId: inspiration.id,
-          hex: c.hex, r: c.r, g: c.g, b: c.b,
-          percentage: c.percentage, order: i,
-        })),
-      });
-    }
-
-    await db.inspiration.update({
-      where: { id: inspiration.id },
-      data: { status: "READY" },
-    });
-
-    return NextResponse.json({ ok: true, inspirationId: inspiration.id });
+    return NextResponse.json({ ok: true, inspirationId: saved.inspirationId });
   } catch (err) {
     console.error("[SHARE UPLOAD-ONE ERROR]", err);
     return NextResponse.json({ error: "processing" }, { status: 500 });

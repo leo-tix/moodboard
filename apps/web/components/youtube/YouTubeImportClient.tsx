@@ -61,6 +61,14 @@ export function YouTubeImportClient({ initialUrl }: { initialUrl?: string } = {}
   const [importProgress, setImportProgress] = useState<number>(0); // 0–totalSteps
   const [importTotal, setImportTotal] = useState<number>(1);
   const [collectionId, setCollectionId] = useState<string | null>(null);
+  // Bilan réel de l'import : avant, l'écran « Import terminé · 4 images »
+  // s'affichait même si tous les envois avaient échoué (réponse jamais lue).
+  const [summary, setSummary] = useState<{
+    saved: number;
+    failed: number;
+    metaFailed: number;
+    collectionFailed: boolean;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // ── Load video info then metadata ─────────────────────────────────────────
@@ -147,13 +155,24 @@ export function YouTubeImportClient({ initialUrl }: { initialUrl?: string } = {}
         return;
       }
 
-      // Helper: upload a File and return its inspirationId
+      // Helper: upload a File and return its inspirationId (null = échec,
+      // compté et affiché — jamais avalé en silence).
+      let lastUploadError = "";
       const uploadFile = async (file: File): Promise<string | null> => {
-        const formData = new FormData();
-        formData.append("file", file);
-        const res = await fetch("/api/upload/image", { method: "POST", body: formData });
-        const data = await res.json();
-        return (data.inspirationId as string) ?? null;
+        try {
+          const formData = new FormData();
+          formData.append("file", file);
+          const res = await fetch("/api/upload/image", { method: "POST", body: formData });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.inspirationId) {
+            lastUploadError = data.error ?? `HTTP ${res.status}`;
+            return null;
+          }
+          return data.inspirationId as string;
+        } catch {
+          lastUploadError = "Erreur réseau";
+          return null;
+        }
       };
 
       // Helper: PATCH inspiration with metadata + AI suggestions
@@ -165,7 +184,7 @@ export function YouTubeImportClient({ initialUrl }: { initialUrl?: string } = {}
         extraCategories: { categoryId: string }[] = []
       ) => {
         const notes = metadata ? compileNotes(metadata) : undefined;
-        await fetch(`/api/inspirations/${id}`, {
+        const res = await fetch(`/api/inspirations/${id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -179,10 +198,15 @@ export function YouTubeImportClient({ initialUrl }: { initialUrl?: string } = {}
             tags: extraTags.length ? extraTags : undefined,
             categories: extraCategories.length ? extraCategories : undefined,
           }),
-        });
+        }).catch(() => null);
+        // L'image est enregistrée même si les métadonnées échouent : on le
+        // signale sans annuler l'import.
+        if (!res?.ok) metaFailed++;
       };
 
       const inspirationIds: string[] = [];
+      let failed = 0;
+      let metaFailed = 0;
 
       if (mode === "mosaic") {
         setImportTotal(1);
@@ -199,6 +223,8 @@ export function YouTubeImportClient({ initialUrl }: { initialUrl?: string } = {}
             []
           );
           inspirationIds.push(id);
+        } else {
+          failed++;
         }
         setImportProgress(1);
       } else {
@@ -222,31 +248,50 @@ export function YouTubeImportClient({ initialUrl }: { initialUrl?: string } = {}
               []
             );
             inspirationIds.push(id);
+          } else {
+            failed++;
           }
           setImportProgress(i + 1);
         }
       }
 
-      // 4. Optionally create collection
-      if (createCollection && collectionName.trim() && inspirationIds.length > 0) {
-        setImportStatus("Création de la collection…");
-        const colRes = await fetch("/api/collections", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: collectionName.trim(),
-            description: `${info.author} · Import YouTube`,
-          }),
-        });
-        const col = await colRes.json();
-        await fetch(`/api/collections/${col.id}/items`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ inspirationIds }),
-        });
-        setCollectionId(col.id as string);
+      // Rien d'enregistré : on reste sur l'écran précédent avec la cause,
+      // plutôt qu'un « Import terminé » mensonger.
+      if (inspirationIds.length === 0) {
+        setError(`Aucune image enregistrée${lastUploadError ? ` : ${lastUploadError}` : ""}`);
+        setStep("ready");
+        return;
       }
 
+      // 4. Optionally create collection
+      let collectionFailed = false;
+      if (createCollection && collectionName.trim()) {
+        setImportStatus("Création de la collection…");
+        try {
+          const colRes = await fetch("/api/collections", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: collectionName.trim(),
+              description: `${info.author} · Import YouTube`,
+            }),
+          });
+          const col = await colRes.json().catch(() => ({}));
+          // Sans ces gardes, un échec donnait /api/collections/undefined/items.
+          if (!colRes.ok || !col.id) throw new Error("collection");
+          const itemsRes = await fetch(`/api/collections/${col.id}/items`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ inspirationIds }),
+          });
+          if (!itemsRes.ok) collectionFailed = true;
+          setCollectionId(col.id as string);
+        } catch {
+          collectionFailed = true;
+        }
+      }
+
+      setSummary({ saved: inspirationIds.length, failed, metaFailed, collectionFailed });
       setStep("done");
     } catch {
       setError("Erreur réseau lors de l'import");
@@ -260,6 +305,7 @@ export function YouTubeImportClient({ initialUrl }: { initialUrl?: string } = {}
     setStep("input");
     setUrl("");
     setCollectionId(null);
+    setSummary(null);
     setCollectionName("");
     setError(null);
     setImportStatus("");
@@ -288,7 +334,14 @@ export function YouTubeImportClient({ initialUrl }: { initialUrl?: string } = {}
               <div className="flex gap-2">
                 <input
                   autoFocus
-                  className="flex-1 bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] rounded-md px-3 py-2 focus:outline-none focus:border-[var(--border-default)] transition-colors placeholder:text-[var(--text-tertiary)]"
+                  type="url"
+                  // Clavier mobile adapté, sans majuscule ni correction
+                  // automatique qui casseraient un lien collé.
+                  inputMode="url"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className="flex-1 min-w-0 bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] rounded-md px-3 py-2 focus:outline-none focus:border-[var(--border-default)] transition-colors placeholder:text-[var(--text-tertiary)]"
                   placeholder="https://youtube.com/watch?v=… ou youtu.be/…"
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
@@ -416,7 +469,7 @@ export function YouTubeImportClient({ initialUrl }: { initialUrl?: string } = {}
               <p className="text-[9px] text-[var(--text-tertiary)] uppercase tracking-widest mb-2">
                 Aperçu des 4 captures
               </p>
-              <div className="grid grid-cols-4 gap-1.5">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                 {info.frameUrls.map((src, i) => (
                   <div
                     key={i}
@@ -567,11 +620,24 @@ export function YouTubeImportClient({ initialUrl }: { initialUrl?: string } = {}
             <div>
               <p className="text-lg font-light text-[var(--text-primary)]">Import terminé</p>
               <p className="text-sm text-[var(--text-tertiary)] mt-1">
-                {mode === "mosaic" ? "Mosaïque créée" : "4 images importées"}
-                {createCollection && collectionId ? " · Collection créée" : ""}
+                {mode === "mosaic"
+                  ? "Mosaïque créée"
+                  : `${summary?.saved ?? 0} image${(summary?.saved ?? 0) > 1 ? "s" : ""} importée${(summary?.saved ?? 0) > 1 ? "s" : ""}`}
+                {createCollection && collectionId && !summary?.collectionFailed ? " · Collection créée" : ""}
               </p>
+              {summary && (summary.failed > 0 || summary.metaFailed > 0 || summary.collectionFailed) && (
+                <p className="text-xs text-amber-400 mt-2">
+                  {[
+                    summary.failed > 0 && `${summary.failed} image${summary.failed > 1 ? "s" : ""} non enregistrée${summary.failed > 1 ? "s" : ""}`,
+                    summary.metaFailed > 0 && "métadonnées incomplètes",
+                    summary.collectionFailed && "collection non créée",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+              )}
             </div>
-            <div className="flex gap-3">
+            <div className="flex flex-wrap justify-center gap-3">
               {collectionId && (
                 <Link
                   href={`/collections/${collectionId}`}

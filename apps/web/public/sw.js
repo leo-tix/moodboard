@@ -4,21 +4,58 @@ const SHARE_DB = 'moodboard-share';
 // quand une navigation échoue faute de réseau (cf. docs/carnet-hors-ligne.md).
 const OFFLINE_URL = '/hors-ligne';
 
-function extractUrl(text) {
-  const m = (text || '').match(/https?:\/\/\S+/i);
-  return m ? m[0] : '';
+// ── Aiguillage des liens partagés ────────────────────────────────────────────
+// Miroir de app/api/share/route.ts (repli quand le SW n'est pas actif) : les
+// deux doivent rester alignés.
+
+// Les applis Android (Instagram, YouTube, TikTok…) mettent le lien dans
+// `text` (« Regarde cette vidéo https://youtu.be/…?si=… »), parfois dans
+// `title`, rarement dans `url` : première URL http(s) trouvée dans l'ordre.
+function extractUrl(...fields) {
+  for (const f of fields) {
+    const m = (f || '').match(/https?:\/\/[^\s<>"']+/i);
+    // Ponctuation finale collée au lien dans une phrase (« …?si=abc). »).
+    if (m) return m[0].replace(/[),.;!?»]+$/, '');
+  }
+  return '';
 }
 
-function isInstagramUrl(url) {
-  return /instagram\.com/i.test(url);
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^(www|m)\./, '');
+  } catch {
+    return '';
+  }
 }
 
-function isPinterestUrl(url) {
-  return /pinterest\.[a-z.]+|pin\.it/i.test(url);
+// Route interne pour un lien de réseau social connu, sinon null. On compare
+// l'HÔTE (et non une sous-chaîne de l'URL) : youtu.be, m.youtube.com,
+// /shorts/, liens instagram ?igsh=…, liens courts TikTok vm./vt.
+function routeSharedLink(url) {
+  const host = hostOf(url);
+  const enc = encodeURIComponent(url);
+  if (host === 'youtu.be' || host === 'youtube.com' || host.endsWith('.youtube.com')) {
+    return `/import/youtube?url=${enc}`;
+  }
+  // Réels / vidéos Instagram et TikTok : yt-dlp (gif-worker) sait les lire.
+  if (host === 'instagram.com' && /^\/(reel|reels|tv|p)\//i.test(new URL(url).pathname)) {
+    return `/import/video-link?url=${enc}`;
+  }
+  if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) {
+    return `/import/video-link?url=${enc}`;
+  }
+  // Autre lien Instagram (profil, story…) : rien d'importable automatiquement.
+  if (host === 'instagram.com') return '/share/instagram';
+  if (/(^|\.)pinterest\.[a-z.]{2,6}$/.test(host) || host === 'pin.it') {
+    return `/share/social?url=${enc}`;
+  }
+  return null;
 }
 
-function isYouTubeUrl(url) {
-  return /youtube\.com|youtu\.be/i.test(url);
+// HEIC/HEIF (galeries iPhone, certains Android) : le serveur ne sait pas les
+// décoder — on prévient au lieu d'échouer en silence.
+function isHeicFile(f) {
+  return /^image\/hei[cf]/i.test(f.type || '') || /\.hei[cf]$/i.test(f.name || '');
 }
 
 function openShareDb() {
@@ -49,10 +86,15 @@ async function handleShareTarget(request) {
   const formData = await request.formData();
   const sharedTitle = (formData.get('title') || '').trim();
   const sharedText = (formData.get('text') || '').trim();
-  // Instagram/Pinterest "Share to" sends the link as plain text (ACTION_SEND),
-  // not the structured 'url' param — fall back to extracting it from text.
-  const sharedUrl = (formData.get('url') || '').trim() || extractUrl(sharedText);
-  const files = formData.getAll('image').filter((f) => f && f.size > 0);
+  // Instagram/YouTube/TikTok "Share to" sends the link as plain text
+  // (ACTION_SEND), not the structured 'url' param — see extractUrl.
+  const sharedUrl = extractUrl(formData.get('url') || '', sharedText, sharedTitle);
+  const allFiles = formData.getAll('image').filter((f) => f && f.size > 0);
+  const files = allFiles.filter((f) => !isHeicFile(f));
+
+  if (allFiles.length > 0 && files.length === 0) {
+    return Response.redirect('/share/instagram?reason=heic', 303);
+  }
 
   if (files.length > 0) {
     const id = crypto.randomUUID();
@@ -60,20 +102,15 @@ async function handleShareTarget(request) {
     return Response.redirect(`/share/upload?id=${id}`, 303);
   }
 
-  if (sharedUrl && isInstagramUrl(sharedUrl)) {
-    return Response.redirect('/share/instagram', 303);
-  }
-
-  if (sharedUrl && isPinterestUrl(sharedUrl)) {
-    return Response.redirect(`/share/social?url=${encodeURIComponent(sharedUrl)}`, 303);
-  }
-
-  if (sharedUrl && isYouTubeUrl(sharedUrl)) {
-    return Response.redirect(`/import/youtube?url=${encodeURIComponent(sharedUrl)}`, 303);
-  }
-
   if (sharedUrl) {
-    const params = new URLSearchParams({ imageUrl: sharedUrl });
+    const target = routeSharedLink(sharedUrl);
+    if (target) return Response.redirect(target, 303);
+
+    // Autre page web : presque jamais un lien d'image directe. On passe la
+    // page comme source ET comme « image » : /api/import/direct détecte le
+    // HTML et retombe sur l'og:image de la page (le SW ne peut pas la lire
+    // lui-même sans CORS).
+    const params = new URLSearchParams({ imageUrl: sharedUrl, sourceUrl: sharedUrl });
     if (sharedTitle) params.set('title', sharedTitle);
     return Response.redirect(`/import/bookmarklet?${params}`, 303);
   }

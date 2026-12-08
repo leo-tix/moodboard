@@ -28,7 +28,12 @@ export async function POST(req: NextRequest) {
   const tiles = await Promise.all(
     frameUrls.map(async (url, i) => {
       try {
-        const res = await fetch(url);
+        // Seules les miniatures YouTube sont attendues ici : refuser tout
+        // autre hôte évite que la route serve de proxy vers n'importe quelle
+        // URL fournie par le client. Délai borné : une miniature qui traîne
+        // ne doit pas faire expirer tout le lot.
+        if (!/^https:\/\/i\d?\.ytimg\.com\//.test(url)) return null;
+        const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
         if (!res.ok) return null;
         const buf = Buffer.from(await res.arrayBuffer());
         const resized = await sharp(buf)

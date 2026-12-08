@@ -1,15 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { getAuthUserId } from "@/lib/auth/withToken";
-import { uploadToR2 } from "@/lib/storage/r2";
-import { processImage } from "@/lib/image/process";
-import { extractColors } from "@/lib/image/colors";
-import { checkUploadAllowed } from "@/lib/storage/quota";
-import { randomUUID } from "crypto";
-import { safeFetch } from "@/lib/security/safeFetch";
+import { checkUploadAllowed, QUOTA } from "@/lib/storage/quota";
+import { fetchRemoteImage, expandImageCandidates, RemoteImageError } from "@/lib/image/remoteImage";
+import { decodeForImport, persistImportedImage, ImportDecodeError } from "@/lib/image/persistImport";
+import { fetchLinkPreview } from "@/lib/visits/linkPreview";
 
-const BROWSER_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+// Téléchargement distant + décodage sharp + éventuel détour par l'og:image
+// d'une page : le délai par défaut coupait les grosses images en plein vol.
+export const maxDuration = 60;
 
 function refererFor(imageUrl: string): string {
   if (imageUrl.includes("cdninstagram.com") || imageUrl.includes("fbcdn.net"))
@@ -54,138 +53,117 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "URL invalide" }, { status: 400 });
   }
 
-  // Download the image
+  // ── Téléchargement ────────────────────────────────────────────────────────
+  // fetchRemoteImage passe par safeFetch : l'URL vient du client (extension
+  // Chrome / bookmarklet / partage), elle ne doit pas pouvoir viser le réseau
+  // interne de l'hébergeur. Plafond BRUT = 50 Mo (MAX_UPLOAD_SIZE_BYTES), le
+  // plafond de stockage s'applique plus bas, après recompression.
   let imageBuffer: Buffer;
-  let mimeType: string;
+  let ogTitle = "";
   try {
-    // safeFetch : l'URL vient du client (extension Chrome / bookmarklet), elle
-    // ne doit pas pouvoir viser le réseau interne de l'hébergeur.
-    const res = await safeFetch(imageUrl, {
-      headers: {
-        "User-Agent": BROWSER_UA,
-        "Referer": refererFor(imageUrl),
-        "Accept": "image/*,*/*",
-      },
-      signal: AbortSignal.timeout(20_000),
-    });
-
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-    const ct = res.headers.get("content-type") ?? "";
-    if (!ct.startsWith("image/")) {
-      throw new Error(`Type inattendu : ${ct}`);
+    try {
+      ({ buffer: imageBuffer } = await fetchRemoteImage(expandImageCandidates(imageUrl), {
+        referer: refererFor(imageUrl),
+      }));
+    } catch (e) {
+      // Lien de PAGE (partage mobile, bookmarklet sur un article…) au lieu
+      // d'un lien d'image : on prend l'image de partage déclarée par la page.
+      if (!(e instanceof RemoteImageError) || !e.sawHtml) throw e;
+      const preview = await fetchLinkPreview(imageUrl);
+      if (!preview.image) {
+        throw new RemoteImageError("Aucune image trouvée sur cette page", "html");
+      }
+      ogTitle = preview.title ?? "";
+      ({ buffer: imageBuffer } = await fetchRemoteImage([preview.image], {
+        referer: refererFor(imageUrl),
+      }));
     }
-    mimeType = ct;
-    imageBuffer = Buffer.from(await res.arrayBuffer());
   } catch (e) {
+    const err = e as RemoteImageError;
     return NextResponse.json(
-      { error: `Impossible de télécharger l'image : ${(e as Error).message}` },
-      { status: 422 }
+      { error: `Impossible de télécharger l'image : ${err.message}` },
+      { status: err.kind === "too_large" ? 413 : 422 }
     );
   }
 
-  const quotaCheck = await checkUploadAllowed(userId, imageBuffer.byteLength);
+  // Contrôle d'entrée (quota global / ops) avec le plafond BRUT.
+  const quotaCheck = await checkUploadAllowed(userId, imageBuffer.byteLength, QUOTA.MAX_UPLOAD_SIZE_BYTES);
   if (!quotaCheck.allowed) {
     return NextResponse.json({ error: quotaCheck.reason }, { status: 413 });
   }
 
+  // ── Décodage : un échec ici est une image illisible, pas une panne serveur.
+  let processed;
   try {
-    const processed = await processImage(imageBuffer);
-    const uuid = randomUUID();
-    const storageKey = `images/${uuid}.webp`;
-    const thumbnailKey = `thumbs/${uuid}.webp`;
+    processed = await decodeForImport(imageBuffer);
+  } catch (e) {
+    const message = e instanceof ImportDecodeError ? e.message : "Image illisible";
+    return NextResponse.json({ error: message }, { status: 422 });
+  }
 
-    const defaultTitle = title?.trim() || parsedUrl.hostname;
+  // Vrai contrôle de quota : taille réelle après compression.
+  const finalCheck = await checkUploadAllowed(userId, processed.size);
+  if (!finalCheck.allowed) {
+    return NextResponse.json({ error: finalCheck.reason }, { status: 413 });
+  }
 
-    const [inspiration] = await Promise.all([
-      db.inspiration.create({
-        data: {
-          userId,
-          title: defaultTitle,
-          author: author?.trim() || undefined,
-          description: description?.trim() || undefined,
-          year: year?.trim() ? parseInt(year.trim(), 10) || undefined : undefined,
-          sourceUrl: sourceUrl?.trim() || imageUrl,
-          status: "PROCESSING",
-          mediaType: "IMAGE",
-        },
-      }),
-      uploadToR2(storageKey, processed.original, "image/webp"),
-      uploadToR2(thumbnailKey, processed.thumbnail, "image/webp"),
-    ]);
+  try {
+    const defaultTitle = title?.trim() || ogTitle.trim() || parsedUrl.hostname;
 
-    const colors = await extractColors(processed.original);
-
-    await db.image.create({
-      data: {
-        inspirationId: inspiration.id,
-        filename: `${uuid}.webp`,
-        originalName: `import-${uuid}.webp`,
-        mimeType: processed.mimeType,
-        size: processed.size,
-        thumbnailSize: processed.thumbnail.length,
-        width: processed.width,
-        height: processed.height,
-        storageKey,
-        thumbnailKey,
-        blurHash: processed.blurHash,
-        isMain: true,
-        isAnimated: processed.isAnimated,
+    const saved = await persistImportedImage({
+      userId,
+      processed,
+      inspiration: {
+        title: defaultTitle,
+        author: author?.trim() || undefined,
+        description: description?.trim() || undefined,
+        year: year?.trim() ? parseInt(year.trim(), 10) || undefined : undefined,
+        sourceUrl: sourceUrl?.trim() || imageUrl,
       },
-    });
-
-    if (colors.length > 0) {
-      await db.inspirationColor.createMany({
-        data: colors.map((c, i) => ({
-          inspirationId: inspiration.id,
-          hex: c.hex, r: c.r, g: c.g, b: c.b,
-          percentage: c.percentage, order: i,
-        })),
-      });
-    }
-
-    // Apply tags
-    if (tags && tags.length > 0) {
-      for (const name of tags) {
-        const tag = await db.tag.upsert({
-          where: { userId_name: { userId, name } },
-          update: {},
-          create: { userId, name, slug: name.toLowerCase().replace(/\s+/g, "-") },
-        });
-        await db.inspirationTag.create({
-          data: { inspirationId: inspiration.id, tagId: tag.id },
-        });
-      }
-    }
-
-    // Apply categories
-    if (categories && categories.length > 0) {
-      await db.inspirationCategory.createMany({
-        data: categories.map((c) => ({
-          inspirationId: inspiration.id,
-          categoryId: c.categoryId,
-          subcategoryId: c.subcategoryId ?? null,
-        })),
-        skipDuplicates: true,
-      });
-    }
-
-    await db.inspiration.update({
-      where: { id: inspiration.id },
-      data: { status: "READY" },
+      // Tags et catégories DANS la transaction logique : s'ils échouent,
+      // l'inspiration est supprimée plutôt que laissée en PROCESSING.
+      extra: async (inspirationId) => {
+        // Dédoublonnés : un tag répété violait l'unicité inspirationTag et,
+        // désormais, annulerait tout l'import.
+        const tagNames = Array.isArray(tags)
+          ? [...new Set(tags.map((t) => String(t).trim()).filter(Boolean))]
+          : [];
+        if (tagNames.length > 0) {
+          for (const name of tagNames) {
+            const tag = await db.tag.upsert({
+              where: { userId_name: { userId, name } },
+              update: {},
+              create: { userId, name, slug: name.toLowerCase().replace(/\s+/g, "-") },
+            });
+            await db.inspirationTag.create({
+              data: { inspirationId, tagId: tag.id },
+            });
+          }
+        }
+        if (categories && categories.length > 0) {
+          await db.inspirationCategory.createMany({
+            data: categories.map((c) => ({
+              inspirationId,
+              categoryId: c.categoryId,
+              subcategoryId: c.subcategoryId ?? null,
+            })),
+            skipDuplicates: true,
+          });
+        }
+      },
     });
 
     return NextResponse.json({
       success: true,
-      inspirationId: inspiration.id,
-      storageKey,
-      thumbnailKey,
+      inspirationId: saved.inspirationId,
+      storageKey: saved.storageKey,
+      thumbnailKey: saved.thumbnailKey,
       width: processed.width,
       height: processed.height,
       title: defaultTitle,
     });
   } catch (error) {
     console.error("[IMPORT DIRECT ERROR]", error);
-    return NextResponse.json({ error: "Erreur lors du traitement" }, { status: 500 });
+    return NextResponse.json({ error: "Erreur lors de l'enregistrement" }, { status: 500 });
   }
 }
