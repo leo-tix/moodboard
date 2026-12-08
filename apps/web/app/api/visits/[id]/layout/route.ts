@@ -15,7 +15,7 @@ const tileSchema = z.object({
     "image", "note", "audio", "embed", "map",
     "cartel", "palette", "ticket", "sketch", "highlight", "checklist", "timeline", "separator",
   ]),
-  id: z.string().min(1),
+  id: z.string().min(1).max(64),
   w: z.union([z.literal(1), z.literal(2)]),
   // Les médias tiennent en 1|2 (format fixe) ; les blocs texte s'étendent en
   // hauteur automatique par paliers de grille — h peut donc dépasser 2 (borné
@@ -25,7 +25,10 @@ const tileSchema = z.object({
   hideImage: z.boolean().optional(),
   hideInfo: z.boolean().optional(),
   hideParagraph: z.boolean().optional(),
-  label: z.string().max(120).optional(), // texte du séparateur
+  // Texte du séparateur — TRONQUÉ au lieu d'être rejeté : un seul titre trop
+  // long faisait refuser (400) TOUT le PATCH, et le client avalait l'erreur →
+  // la grille entière cessait d'être sauvegardée (audit 2026-12-08).
+  label: z.string().transform((s) => s.slice(0, 120)).optional(),
   fitContain: z.boolean().optional(), // image/croquis au ratio d'origine
 });
 
@@ -41,16 +44,27 @@ export async function PATCH(req: NextRequest, { params }: Params) {
 
   const { id } = await params;
   const body = await req.json().catch(() => ({}));
-  const parsed = z.object({ layout: z.array(tileSchema) }).safeParse(body);
+  // Tableau borné (garde-fou contre un payload démesuré — audit 2026-12-08).
+  const parsed = z.object({ layout: z.array(tileSchema).max(500) }).safeParse(body);
   if (!parsed.success) {
     return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
   }
+  // Dédoublonnage par (type, id) : une même tuile présente deux fois (course
+  // client, double ajout) s'afficherait en double et casserait les clés React.
+  // On garde la première occurrence (audit 2026-12-08).
+  const seen = new Set<string>();
+  const layout = parsed.data.layout.filter((t) => {
+    const k = `${t.type}:${t.id}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
 
   if (!(await canEditResource("VISIT", id, session.user.id))) return NextResponse.json({ error: "Introuvable" }, { status: 404 });
 
   const visit = await db.visit.update({
     where: { id },
-    data: { journalLayout: parsed.data.layout },
+    data: { journalLayout: layout },
     select: { journalLayout: true },
   });
   return NextResponse.json(visit);

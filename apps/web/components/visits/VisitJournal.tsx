@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { BookOpen, Pencil, TriangleAlert, X } from "lucide-react";
+import { BookOpen, Pencil, TriangleAlert, Undo2, X } from "lucide-react";
 import { useSortableGrid } from "@/hooks/useSortableGrid";
 import { BentoGrid } from "@/components/visits/bento/BentoGrid";
 import { SectionNav } from "@/components/visits/bento/SectionNav";
@@ -33,6 +33,43 @@ interface VisitJournalProps {
 
 const isEmptyHtml = (html: string) => !html.replace(/<[^>]*>/g, "").trim();
 
+// Limite serveur du contenu d'un bloc texte (HTML compris) — cf.
+// app/api/visits/[id]/notes/[noteId]/route.ts. Au-delà, le PATCH était rejeté
+// (400) sans que l'utilisateur sache pourquoi (audit 2026-12-08).
+const NOTE_MAX_CHARS = 20000;
+const NOTE_TOO_LONG_MSG =
+  "Ce bloc de texte dépasse la limite de 20 000 caractères (mise en forme comprise) : raccourcissez-le ou répartissez-le sur plusieurs blocs.";
+const SAVE_FAILED_MSG = "Modification non enregistrée. Vérifiez votre connexion, puis réessayez.";
+// Délai pendant lequel une suppression reste annulable (toast « Annuler »).
+const UNDO_DELAY_MS = 6000;
+// Titre de séparateur : même borne que le serveur (layout/route.ts).
+const SEPARATOR_MAX_CHARS = 120;
+
+// Message serveur exploitable (`{ error: "…" }`), sinon null. Les messages
+// génériques d'autorisation ne disent rien d'utile à l'utilisateur.
+async function serverMessage(res: Response): Promise<string | null> {
+  const data = (await res.json().catch(() => null)) as { error?: unknown } | null;
+  const msg = typeof data?.error === "string" ? data.error : null;
+  return msg && msg !== "Introuvable" && msg !== "Non autorisé" ? msg : null;
+}
+
+// Suppression différée (annulable) : la tuile a déjà quitté la grille, le
+// DELETE serveur part à l'expiration du délai.
+// File de sauvegarde d'une note (cf. persistText).
+type NoteWaiter = { resolve: () => void; reject: (e: unknown) => void };
+interface NoteQueue {
+  running: boolean;
+  pending: { value: string; waiters: NoteWaiter[] } | null;
+}
+
+interface PendingDelete {
+  key: string;
+  tile: BentoTile;
+  /** Position d'origine — l'annulation la remet au même endroit. */
+  index: number;
+  timer: number;
+}
+
 export function VisitJournal({ visitId, initialTiles, authorName, authorImage, visitPlace, visitExhibition, visitDate }: VisitJournalProps) {
   const [tiles, setTiles] = useState<BentoTile[]>(initialTiles);
   const tilesRef = useRef(tiles);
@@ -49,6 +86,15 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
   const [sketchSaving, setSketchSaving] = useState(false);
   // Message d'échec de sauvegarde (bandeau discret) — cf. persistModule.
   const [saveError, setSaveError] = useState<string | null>(null);
+  // Échec quelconque → bandeau. Plus AUCUN échec silencieux dans le carnet
+  // (audit 2026-12-08) : création, enregistrement, envoi de photo, suppression.
+  const reportError = (e: unknown, fallback = SAVE_FAILED_MSG) =>
+    setSaveError(e instanceof Error && e.message ? e.message : fallback);
+  // Suppressions en attente (toast « Tuile supprimée · Annuler »).
+  const pendingDeletesRef = useRef<PendingDelete[]>([]);
+  const [pendingDeletes, setPendingDeletes] = useState<PendingDelete[]>([]);
+  // Séparateur tout juste créé : fermé sans titre, il est retiré (cf. closeSettings).
+  const freshSeparatorIdRef = useRef<string | null>(null);
   // Mode LECTURE : parcourir le carnet sans pouvoir le modifier (bascule ci-dessous).
   const [readOnly, setReadOnly] = useState(false);
 
@@ -86,6 +132,10 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
   const mergeServerTiles = (serverTiles: BentoTile[]) => {
     const serverByKey = new Map(serverTiles.map((t) => [tileKey(t), t] as const));
     const localKeys = new Set(tilesRef.current.map(tileKey));
+    // Une tuile en cours de suppression (toast « Annuler ») existe encore en
+    // base : sans ce filtre, un refetch la ferait réapparaître en fin de grille
+    // (filet « contenu absent du layout » de journalItems.ts).
+    for (const p of pendingDeletesRef.current) localKeys.add(p.key);
 
     const kept = tilesRef.current
       .filter((t) => serverByKey.has(tileKey(t)))
@@ -138,12 +188,12 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     return () => window.removeEventListener(VISIT_TILES_DIRTY_EVENT, onDirty);
   }, [visitId]);
 
-  const persistLayout = (list: BentoTile[]) => {
+  // Envoi brut d'un layout. `keepalive` : la requête survit au démontage /
+  // changement de page — sans ça, un réordonnancement suivi d'un clic immédiat
+  // sur une image pouvait être annulé en vol (retour utilisateur 2026-08-05).
+  const sendLayout = (list: BentoTile[]) =>
     fetch(`/api/visits/${visitId}/layout`, {
       method: "PATCH",
-      // `keepalive` : la requête survit au démontage / changement de page — sans
-      // ça, un réordonnancement suivi d'un clic immédiat sur une image pouvait
-      // être annulé en vol (retour utilisateur 2026-08-05).
       keepalive: true,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -153,11 +203,37 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
           ...(t.hideImage ? { hideImage: true } : {}),
           ...(t.hideInfo ? { hideInfo: true } : {}),
           ...(t.hideParagraph ? { hideParagraph: true } : {}),
-          ...(t.type === "separator" ? { label: t.content.type === "separator" ? t.content.label : (t.label ?? "") } : {}),
+          // Tronqué ici aussi : le serveur REJETAIT tout le layout au-delà de
+          // 120 caractères (il tronque désormais — audit 2026-12-08).
+          ...(t.type === "separator"
+            ? { label: (t.content.type === "separator" ? t.content.label : (t.label ?? "")).slice(0, SEPARATOR_MAX_CHARS) }
+            : {}),
           ...(t.fitContain ? { fitContain: true } : {}),
         })),
       }),
-    }).catch(() => {});
+    });
+
+  // File SÉRIALISÉE « une requête en vol, la plus récente gagne » : chaque
+  // PATCH remplace TOUT le layout, et deux PATCH concurrents peuvent arriver
+  // dans le désordre — un état ancien arrivé en dernier écrasait le plus récent
+  // (audit 2026-12-08). Pendant qu'une requête est en vol, on ne retient que le
+  // DERNIER état demandé, envoyé dès la fin de la précédente.
+  const layoutInFlightRef = useRef(false);
+  const layoutQueuedRef = useRef<BentoTile[] | null>(null);
+  const persistLayout = (list: BentoTile[]) => {
+    if (layoutInFlightRef.current) { layoutQueuedRef.current = list; return; }
+    layoutInFlightRef.current = true;
+    sendLayout(list)
+      .then((res) => { if (!res.ok) throw new Error(String(res.status)); })
+      // Auparavant `.catch(() => {})` : un rejet laissait la grille entière
+      // sans sauvegarde, en silence.
+      .catch(() => setSaveError("La disposition du carnet n'a pas été enregistrée. Vérifiez votre connexion, puis réessayez."))
+      .finally(() => {
+        layoutInFlightRef.current = false;
+        const queued = layoutQueuedRef.current;
+        layoutQueuedRef.current = null;
+        if (queued) persistLayout(queued);
+      });
   };
 
   // Écriture d'un module du carnet (avis, checklist, frise, cartel, billet,
@@ -204,17 +280,28 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     onDrop: () => persistLayout(tilesRef.current),
   });
 
+  // Création d'un contenu : lève une Error au message LISIBLE en cas d'échec
+  // (réseau, refus serveur) — auparavant `if (!res?.ok) return;`, le bouton
+  // ne faisait simplement rien (audit 2026-12-08).
+  const postCreate = async (path: string, body: unknown, failMsg?: string): Promise<Response> => {
+    const res = await fetch(`/api/visits/${visitId}/${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).catch(() => null);
+    if (!res) throw new Error("Serveur injoignable. Vérifiez votre connexion, puis réessayez.");
+    if (res.status === 401) throw new Error("Session expirée : reconnectez-vous, puis réessayez.");
+    if (!res.ok) throw new Error((await serverMessage(res)) ?? failMsg ?? "L'ajout a échoué. Réessayez dans un instant.");
+    return res;
+  };
+
   // ── Création ──────────────────────────────────────────────────────────────
 
   const addText = async () => {
     setPickerOpen(false);
-    const res = await fetch(`/api/visits/${visitId}/notes`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content: "" }),
-    }).catch(() => null);
-    if (!res?.ok) return;
-    const created = await res.json();
+    let created;
+    try { created = await (await postCreate("notes", { content: "" })).json(); }
+    catch (e) { reportError(e); return; }
     const span = DEFAULT_SPAN.note;
     const tile: BentoTile = { type: "note", id: created.id, w: span.w, h: span.h, content: { type: "note", id: created.id, content: "" } };
     const next = [...tilesRef.current, tile];
@@ -238,15 +325,11 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     commitLayout(next);
   };
 
+  // Lien / YouTube / carte / fiche wiki : la pop-up ne se ferme qu'APRÈS
+  // succès ; un échec REJETTE et BlockTypeModal l'affiche inline, la saisie
+  // restant intacte (audit 2026-12-08).
   const handleSelectEmbed = async (kind: "LINK" | "YOUTUBE", url: string) => {
-    setPickerOpen(false);
-    const res = await fetch(`/api/visits/${visitId}/embeds`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind, url }),
-    }).catch(() => null);
-    if (!res?.ok) return;
-    const created = await res.json();
+    const created = await (await postCreate("embeds", { kind, url }, "Impossible d'ajouter ce lien. Vérifiez l'adresse, puis réessayez.")).json();
     const span = DEFAULT_SPAN.embed;
     const tile: BentoTile = {
       type: "embed",
@@ -257,20 +340,11 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     };
     const next = [...tilesRef.current, tile];
     commitLayout(next);
+    setPickerOpen(false);
   };
 
   const handleSelectArtist = async (payload: { title?: string; name?: string }) => {
-    const res = await fetch(`/api/visits/${visitId}/artist`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }).catch(() => null);
-    setPickerOpen(false);
-    if (!res?.ok) {
-      alert("Page introuvable sur Wikipédia. Vérifie l'orthographe.");
-      return;
-    }
-    const c = await res.json();
+    const c = await (await postCreate("artist", payload, "Page introuvable sur Wikipédia. Vérifie l'orthographe.")).json();
     const span = DEFAULT_SPAN.embed;
     const tile: BentoTile = {
       type: "embed", id: c.id, w: span.w, h: span.h,
@@ -278,17 +352,11 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     };
     const next = [...tilesRef.current, tile];
     commitLayout(next);
+    setPickerOpen(false);
   };
 
   const handleSelectMap = async (locationName: string, latitude: number, longitude: number) => {
-    setPickerOpen(false);
-    const res = await fetch(`/api/visits/${visitId}/map`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ locationName, latitude, longitude }),
-    }).catch(() => null);
-    if (!res?.ok) return;
-    const created = await res.json();
+    const created = await (await postCreate("map", { locationName, latitude, longitude })).json();
     const span = DEFAULT_SPAN.map;
     const tile: BentoTile = {
       type: "map",
@@ -299,6 +367,7 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     };
     const next = [...tilesRef.current, tile];
     commitLayout(next);
+    setPickerOpen(false);
   };
 
   // Séparateur : pas de table dédiée — le texte vit dans le layout (tile.label).
@@ -312,10 +381,12 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
       content: { type: "separator", id, label: "" },
     };
     commitLayout([...tilesRef.current, tile]);
+    freshSeparatorIdRef.current = id;
     setSettingsKey(tileKey(tile)); // ouvre aussitôt pour saisir le titre
   };
 
-  const saveSeparator = (id: string, label: string) => {
+  const saveSeparator = (id: string, rawLabel: string) => {
+    const label = rawLabel.slice(0, SEPARATOR_MAX_CHARS);
     const next = tilesRef.current.map((t) =>
       t.id === id && t.type === "separator"
         ? { ...t, label, content: { ...t.content, label } as BentoTile["content"] }
@@ -326,13 +397,9 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
 
   const addHighlight = async () => {
     setPickerOpen(false);
-    const res = await fetch(`/api/visits/${visitId}/highlight`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    }).catch(() => null);
-    if (!res?.ok) return;
-    const created = await res.json();
+    let created;
+    try { created = await (await postCreate("highlight", {})).json(); }
+    catch (e) { reportError(e); return; }
     const span = DEFAULT_SPAN.highlight;
     const tile: BentoTile = {
       type: "highlight", id: created.id, w: span.w, h: span.h,
@@ -346,13 +413,9 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
 
   const addChecklist = async () => {
     setPickerOpen(false);
-    const res = await fetch(`/api/visits/${visitId}/checklist`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    }).catch(() => null);
-    if (!res?.ok) return;
-    const created = await res.json();
+    let created;
+    try { created = await (await postCreate("checklist", {})).json(); }
+    catch (e) { reportError(e); return; }
     const span = DEFAULT_SPAN.checklist;
     const tile: BentoTile = {
       type: "checklist", id: created.id, w: span.w, h: span.h,
@@ -365,13 +428,9 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
 
   const addTimeline = async () => {
     setPickerOpen(false);
-    const res = await fetch(`/api/visits/${visitId}/timeline`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    }).catch(() => null);
-    if (!res?.ok) return;
-    const created = await res.json();
+    let created;
+    try { created = await (await postCreate("timeline", {})).json(); }
+    catch (e) { reportError(e); return; }
     const span = DEFAULT_SPAN.timeline;
     const tile: BentoTile = {
       type: "timeline", id: created.id, w: span.w, h: span.h,
@@ -384,13 +443,9 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
 
   const addCartel = async () => {
     setPickerOpen(false);
-    const res = await fetch(`/api/visits/${visitId}/cartel`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    }).catch(() => null);
-    if (!res?.ok) return;
-    const c = await res.json();
+    let c;
+    try { c = await (await postCreate("cartel", {})).json(); }
+    catch (e) { reportError(e); return; }
     const span = DEFAULT_SPAN.cartel;
     const tile: BentoTile = {
       type: "cartel", id: c.id, w: span.w, h: span.h,
@@ -412,13 +467,9 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
         ? new Date(visitDate).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" })
         : undefined,
     };
-    const res = await fetch(`/api/visits/${visitId}/ticket`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(prefill),
-    }).catch(() => null);
-    if (!res?.ok) return;
-    const c = await res.json();
+    let c;
+    try { c = await (await postCreate("ticket", prefill)).json(); }
+    catch (e) { reportError(e); return; }
     const span = DEFAULT_SPAN.ticket;
     const tile: BentoTile = {
       type: "ticket", id: c.id, w: span.w, h: span.h,
@@ -431,13 +482,9 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
 
   const addPalette = async () => {
     setPickerOpen(false);
-    const res = await fetch(`/api/visits/${visitId}/palette`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    }).catch(() => null);
-    if (!res?.ok) return;
-    const c = await res.json();
+    let c;
+    try { c = await (await postCreate("palette", {})).json(); }
+    catch (e) { reportError(e); return; }
     const span = DEFAULT_SPAN.palette;
     const tile: BentoTile = {
       type: "palette", id: c.id, w: span.w, h: span.h,
@@ -459,7 +506,8 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
       : `/api/visits/${visitId}/sketch`;
     const res = await fetch(url, { method: "POST", body: fd }).catch(() => null);
     setSketchSaving(false);
-    if (!res?.ok) { alert("Échec de l'enregistrement du croquis."); return; }
+    // Bandeau au lieu d'alert() ; le carnet de croquis reste ouvert pour réessayer.
+    if (!res?.ok) { setSaveError("Le croquis n'a pas été enregistré. Vérifiez votre connexion, puis réessayez."); return; }
     const c = await res.json();
     if (sketchReplaceId) {
       patchTileContent(sketchReplaceId, { storageKey: c.storageKey, thumbnailKey: c.thumbnailKey, width: c.width, height: c.height });
@@ -469,9 +517,9 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
         type: "sketch", id: c.id, w: span.w, h: span.h,
         content: { type: "sketch", id: c.id, storageKey: c.storageKey, thumbnailKey: c.thumbnailKey, width: c.width, height: c.height },
       };
-      const next = [...tiles, tile];
-      setTiles(next);
-      persistLayout(next);
+      // tilesRef (et non `tiles`, capturé AVANT l'envoi) : une modification
+      // faite pendant l'upload était sinon écrasée (audit 2026-12-08).
+      commitLayout([...tilesRef.current, tile]);
     }
     setSketchPadOpen(false);
     setSketchReplaceId(null);
@@ -495,17 +543,83 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     timeline: "timeline",
   };
 
-  const handleDelete = async (tile: BentoTile) => {
-    const next = tilesRef.current.filter((t) => tileKey(t) !== tileKey(tile));
+  // Le séparateur n'a pas de table : sa suppression se limite au layout.
+  const deleteUrl = (tile: BentoTile): string | null =>
+    tile.type === "image"
+      ? `/api/visits/${visitId}/inspirations/${tile.id}`
+      : tile.type === "separator"
+        ? null
+        : `/api/visits/${visitId}/${DELETE_ROUTE[tile.type]}/${tile.id}`;
+
+  // Remet une tuile à sa position d'origine (annulation, ou DELETE refusé).
+  const restoreTile = (p: PendingDelete) => {
+    if (tilesRef.current.some((t) => tileKey(t) === p.key)) return;
+    const next = [...tilesRef.current];
+    next.splice(Math.min(p.index, next.length), 0, p.tile);
     commitLayout(next);
-    if (settingsKey === tileKey(tile)) setSettingsKey(null);
-    if (editingContentKey === tileKey(tile)) setEditingContentKey(null);
-    if (tile.type === "image") {
-      await fetch(`/api/visits/${visitId}/inspirations/${tile.id}`, { method: "DELETE" }).catch(() => {});
-    } else if (tile.type !== "separator") {
-      // Le séparateur n'a pas de table : sa suppression se limite au layout.
-      await fetch(`/api/visits/${visitId}/${DELETE_ROUTE[tile.type]}/${tile.id}`, { method: "DELETE" }).catch(() => {});
+  };
+
+  const takePending = (key: string): PendingDelete | null => {
+    const p = pendingDeletesRef.current.find((x) => x.key === key) ?? null;
+    if (!p) return null;
+    window.clearTimeout(p.timer);
+    pendingDeletesRef.current = pendingDeletesRef.current.filter((x) => x.key !== key);
+    setPendingDeletes(pendingDeletesRef.current);
+    return p;
+  };
+
+  // DELETE serveur effectif (fin du délai, ou départ de la page). `keepalive`
+  // pour survivre à la fermeture de l'onglet. Échec → la tuile revient.
+  const executeDelete = (key: string) => {
+    const p = takePending(key);
+    if (!p) return;
+    const url = deleteUrl(p.tile);
+    if (!url) return;
+    fetch(url, { method: "DELETE", keepalive: true })
+      .then((res) => { if (!res.ok && res.status !== 404) throw new Error(String(res.status)); })
+      .catch(() => {
+        restoreTile(p);
+        setSaveError("La suppression a échoué : la tuile a été remise en place. Réessayez.");
+      });
+  };
+  // Le minuteur d'une suppression appelle la version À JOUR (closures fraîches).
+  const executeDeleteRef = useRef(executeDelete);
+  useEffect(() => { executeDeleteRef.current = executeDelete; });
+
+  const undoDelete = (key: string) => {
+    const p = takePending(key);
+    if (p) restoreTile(p);
+  };
+
+  // Suppression ANNULABLE (audit 2026-12-08) : la tuile quitte la grille tout
+  // de suite, mais le DELETE serveur est différé de quelques secondes avec un
+  // toast « Annuler ». Une note vidée puis quittée passe aussi par ici.
+  const handleDelete = (tile: BentoTile) => {
+    const key = tileKey(tile);
+    const index = tilesRef.current.findIndex((t) => tileKey(t) === key);
+    if (index === -1) return;
+    const original = tilesRef.current[index];
+    commitLayout(tilesRef.current.filter((t) => tileKey(t) !== key));
+    setSettingsKey((k) => (k === key ? null : k));
+    setEditingContentKey((k) => (k === key ? null : k));
+    const timer = window.setTimeout(() => executeDeleteRef.current(key), UNDO_DELAY_MS);
+    pendingDeletesRef.current = [...pendingDeletesRef.current, { key, tile: original, index, timer }];
+    setPendingDeletes(pendingDeletesRef.current);
+  };
+
+  // Fermeture des réglages : un séparateur tout juste créé et laissé SANS
+  // titre est retiré (sans toast) — il restait une bande « Section » vide que
+  // l'utilisateur n'avait pas voulue (audit 2026-12-08).
+  const closeSettings = () => {
+    const fresh = freshSeparatorIdRef.current;
+    freshSeparatorIdRef.current = null;
+    if (fresh) {
+      const sep = tilesRef.current.find((t) => t.type === "separator" && t.id === fresh);
+      if (sep && sep.content.type === "separator" && !sep.content.label.trim()) {
+        commitLayout(tilesRef.current.filter((t) => t !== sep));
+      }
     }
+    setSettingsKey(null);
   };
 
   // ── Format & auto-hauteur ──────────────────────────────────────────────────
@@ -519,10 +633,22 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     commitLayout(next);
   };
 
+  // Hauteur mesurée d'une tuile auto-hauteur. Deux garde-fous (audit
+  // 2026-12-08) : rien en mode LECTURE (le rendu diffère, la mesure n'a pas à
+  // réécrire le layout de l'auteur) ; et persistance REGROUPÉE (debounce) —
+  // au chargement, chaque tuile mesurée déclenchait son propre PATCH.
+  const autoRowsTimerRef = useRef<number | null>(null);
   const setAutoRows = (tile: BentoTile, rows: number) => {
-    if (tile.h === rows) return;
-    const next = tilesRef.current.map((t) => (tileKey(t) === tileKey(tile) ? { ...t, h: rows } : t));
-    commitLayout(next);
+    if (readOnly) return;
+    const key = tileKey(tile);
+    const cur = tilesRef.current.find((t) => tileKey(t) === key);
+    if (!cur || cur.h === rows) return;
+    commitLayout(tilesRef.current.map((t) => (tileKey(t) === key ? { ...t, h: rows } : t)), false);
+    if (autoRowsTimerRef.current) window.clearTimeout(autoRowsTimerRef.current);
+    autoRowsTimerRef.current = window.setTimeout(() => {
+      autoRowsTimerRef.current = null;
+      persistLayout(tilesRef.current);
+    }, 700);
   };
 
   // ── Édition de texte ───────────────────────────────────────────────────────
@@ -541,20 +667,53 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     setTiles(next);
   };
 
-  const persistText = (tile: BentoTile, value: string): Promise<void> => {
-    if (!isNoteType(tile.type)) return Promise.resolve();
-    patchTileContent(tile.id, { content: value });
-    return fetch(`/api/visits/${visitId}/notes/${tile.id}`, {
+  // Sauvegardes de note SÉRIALISÉES par note : une requête en vol à la fois,
+  // la plus récente gagne. Auto-save, blur-save et flush pouvaient partir en
+  // parallèle et arriver dans le désordre → un texte plus ancien écrasait le
+  // dernier en base (audit 2026-12-08).
+  const noteQueuesRef = useRef(new Map<string, NoteQueue>());
+  const sendNote = (id: string, value: string) =>
+    fetch(`/api/visits/${visitId}/notes/${id}`, {
       method: "PATCH",
       keepalive: true, // survit au démontage : flush de l'auto-save (NoteEditor)
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ content: value }),
-    }).then((r) => { if (!r.ok) throw new Error("save failed"); });
+    }).then((r) => { if (!r.ok) throw new Error(SAVE_FAILED_MSG); });
+  const runNoteQueue = (id: string) => {
+    const q = noteQueuesRef.current.get(id);
+    if (!q || q.running || !q.pending) return;
+    const { value, waiters } = q.pending;
+    q.pending = null;
+    q.running = true;
+    sendNote(id, value)
+      .then(() => waiters.forEach((w) => w.resolve()), (e) => waiters.forEach((w) => w.reject(e)))
+      .finally(() => {
+        q.running = false;
+        if (q.pending) runNoteQueue(id);
+        else noteQueuesRef.current.delete(id);
+      });
+  };
+
+  const persistText = (tile: BentoTile, value: string): Promise<void> => {
+    if (!isNoteType(tile.type)) return Promise.resolve();
+    patchTileContent(tile.id, { content: value });
+    if (value.length > NOTE_MAX_CHARS) {
+      setSaveError(NOTE_TOO_LONG_MSG);
+      return Promise.reject(new Error(NOTE_TOO_LONG_MSG));
+    }
+    return new Promise<void>((resolve, reject) => {
+      let q = noteQueuesRef.current.get(tile.id);
+      if (!q) { q = { running: false, pending: null }; noteQueuesRef.current.set(tile.id, q); }
+      if (q.pending) { q.pending.value = value; q.pending.waiters.push({ resolve, reject }); }
+      else q.pending = { value, waiters: [{ resolve, reject }] };
+      runNoteQueue(tile.id);
+    });
   };
 
   const saveText = (tile: BentoTile, value: string) => {
     if (isEmptyHtml(value)) { handleDelete(tile); return; }
-    persistText(tile, value).catch(() => {});
+    // Échec du blur-save → bandeau (auparavant `.catch(() => {})`, silencieux).
+    persistText(tile, value).catch((e) => reportError(e));
   };
 
   const persistAudioTranscript = async (audioId: string, transcript: string) => {
@@ -569,10 +728,13 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     const trimmedTitle = title.trim() || "Sans titre";
     const y = year ? parseInt(year, 10) : null;
     patchTileContent(id, { title: trimmedTitle, author: author.trim() || null, year: y });
-    const body: Record<string, unknown> = { title: trimmedTitle };
-    if (author.trim()) body.author = author.trim();
-    if (y) body.year = y;
-    fetch(`/api/inspirations/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
+    // Auteur vidé → chaîne vide (acceptée par updateInspirationSchema) ;
+    // année vidée → `null` (accepté depuis l'audit 2026-12-08) : les deux sont
+    // bien effacés en base au lieu de revenir au rechargement.
+    const body: Record<string, unknown> = { title: trimmedTitle, author: author.trim(), year: y && !Number.isNaN(y) ? y : null };
+    fetch(`/api/inspirations/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+      .then((res) => { if (!res.ok) throw new Error(String(res.status)); })
+      .catch(() => setSaveError(SAVE_FAILED_MSG));
   };
 
   // Affichage du cartel (titre/auteur/année) sur la tuile image — flag porté par
@@ -597,12 +759,12 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
 
   const saveEmbed = (id: string, title: string, description: string) => {
     patchTileContent(id, { title: title.trim() || null, description: description.trim() || null });
-    fetch(`/api/visits/${visitId}/embeds/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: title.trim() || null, description: description.trim() || null }) }).catch(() => {});
+    persistModule(`embeds/${id}`, { title: title.trim() || null, description: description.trim() || null });
   };
 
   const saveMap = (id: string, locationName: string, latitude: number, longitude: number) => {
     patchTileContent(id, { locationName, latitude, longitude });
-    fetch(`/api/visits/${visitId}/map/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ locationName, latitude, longitude }) }).catch(() => {});
+    persistModule(`map/${id}`, { locationName, latitude, longitude });
   };
 
   const saveHighlight = (id: string, title: string, rating: number, note: string) => {
@@ -650,7 +812,7 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     const fd = new FormData();
     fd.append("file", file);
     const res = await fetch(`/api/visits/${visitId}/ticket/${id}/photo`, { method: "POST", body: fd }).catch(() => null);
-    if (!res?.ok) return;
+    if (!res?.ok) { setSaveError("La photo du billet n'a pas été envoyée. Vérifiez votre connexion, puis réessayez."); return; }
     const updated = await res.json();
     patchTileContent(id, { storageKey: updated.storageKey, thumbnailKey: updated.thumbnailKey, width: updated.width, height: updated.height });
   };
@@ -664,38 +826,99 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     const fd = new FormData();
     fd.append("file", file);
     const res = await fetch(`/api/visits/${visitId}/palette/${id}/photo`, { method: "POST", body: fd }).catch(() => null);
-    if (!res?.ok) return;
+    if (!res?.ok) { setSaveError("La photo source de la palette n'a pas été envoyée (les couleurs, elles, sont gardées)."); return; }
     const updated = await res.json();
     patchTileContent(id, { sourceKey: updated.sourceKey });
   };
+
+  // Départ de la page (fermeture d'onglet, passage en arrière-plan sur
+  // mobile) ou démontage : on envoie TOUT ce qui attend encore — suppressions
+  // différées, hauteurs auto en attente de debounce, layout et notes en file —
+  // en `keepalive` (audit 2026-12-08).
+  const flushAllRef = useRef<() => void>(() => {});
+  const flushAll = () => {
+    for (const p of [...pendingDeletesRef.current]) executeDelete(p.key);
+    if (autoRowsTimerRef.current) {
+      window.clearTimeout(autoRowsTimerRef.current);
+      autoRowsTimerRef.current = null;
+      persistLayout(tilesRef.current);
+    }
+    // Requête en vol + état en file : la file n'aurait pas le temps de se
+    // vider avant le déchargement → envoi direct du dernier état.
+    const queuedLayout = layoutQueuedRef.current;
+    if (queuedLayout) { layoutQueuedRef.current = null; void sendLayout(queuedLayout).catch(() => {}); }
+    for (const [id, q] of noteQueuesRef.current) {
+      if (!q.pending) continue;
+      const { value, waiters } = q.pending;
+      q.pending = null;
+      sendNote(id, value).then(() => waiters.forEach((w) => w.resolve()), (e) => waiters.forEach((w) => w.reject(e)));
+    }
+  };
+  useEffect(() => { flushAllRef.current = flushAll; });
+  useEffect(() => {
+    const onHide = () => flushAllRef.current();
+    const onVis = () => { if (document.visibilityState === "hidden") onHide(); };
+    window.addEventListener("pagehide", onHide);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      document.removeEventListener("visibilitychange", onVis);
+      onHide(); // démontage (navigation interne) : rien ne doit rester en attente
+    };
+  }, []);
 
   const toggleChecklistItem = (checklistId: string, itemId: string) => {
     const tile = tilesRef.current.find((t) => t.id === checklistId && t.content.type === "checklist");
     if (!tile || tile.content.type !== "checklist") return;
     const items = tile.content.items.map((it) => (it.id === itemId ? { ...it, done: !it.done } : it));
     patchTileContent(checklistId, { items });
-    fetch(`/api/visits/${visitId}/checklist/${checklistId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items }) }).catch(() => {});
+    persistModule(`checklist/${checklistId}`, { items });
   };
 
   return (
     <JournalAuthorProvider value={{ name: authorName ?? null, image: authorImage ?? null }}>
-      {/* Bandeau d'échec de sauvegarde — un rejet serveur n'est plus silencieux. */}
-      {saveError && (
-        <div
-          role="alert"
-          className="fixed left-1/2 -translate-x-1/2 z-[70] bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-6 max-w-[92vw] flex items-center gap-2 px-3.5 py-2 rounded-lg border border-red-500/40 bg-[var(--bg-elevated)] shadow-lg"
-        >
-          <TriangleAlert size={14} strokeWidth={2} className="text-red-400 shrink-0" />
-          <span className="text-xs text-[var(--text-primary)]">{saveError}</span>
-          <button
-            onClick={() => setSaveError(null)}
-            className="ml-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
-            aria-label="Fermer"
+      {/* Bandeau d'échec + toasts de suppression annulable. Placés AU-DESSUS
+          du FAB de capture mobile (centré en bas, ~4.5rem + safe-area) qui les
+          masquait, et au-dessus des pop-ups (z) pour rester lisibles quand
+          l'échec survient depuis l'une d'elles (audit 2026-12-08). */}
+      <div className="fixed left-1/2 -translate-x-1/2 z-[96] bottom-[calc(8.5rem+env(safe-area-inset-bottom))] md:bottom-6 max-w-[92vw] flex flex-col items-center gap-2 pointer-events-none">
+        {/* Bandeau d'échec de sauvegarde — un rejet serveur n'est plus silencieux. */}
+        {saveError && (
+          <div
+            role="alert"
+            className="pointer-events-auto flex items-center gap-2 px-3.5 py-2 rounded-lg border border-red-500/40 bg-[var(--bg-elevated)] shadow-lg"
           >
-            <X size={13} strokeWidth={2} />
-          </button>
-        </div>
-      )}
+            <TriangleAlert size={14} strokeWidth={2} className="text-red-400 shrink-0" />
+            <span className="text-xs text-[var(--text-primary)]">{saveError}</span>
+            <button
+              onClick={() => setSaveError(null)}
+              className="ml-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
+              aria-label="Fermer"
+            >
+              <X size={13} strokeWidth={2} />
+            </button>
+          </div>
+        )}
+        {/* Une ligne par suppression en attente (les 3 plus récentes). */}
+        {pendingDeletes.slice(-3).map((p) => (
+          <div
+            key={p.key}
+            role="status"
+            className="pointer-events-auto flex items-center gap-3 pl-3.5 pr-1.5 py-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-elevated)] shadow-lg"
+          >
+            <span className="text-xs text-[var(--text-primary)]">
+              {p.tile.type === "image" ? "Image retirée du carnet" : "Tuile supprimée"}
+            </span>
+            <button
+              type="button"
+              onClick={() => undoDelete(p.key)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 min-h-9 rounded-md text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+            >
+              <Undo2 size={13} strokeWidth={2} /> Annuler
+            </button>
+          </div>
+        ))}
+      </div>
       {/* Bascule lecture / édition — permet de PARCOURIR le carnet sans risque
           de déplacer une tuile ou d'ouvrir une édition par mégarde (demande
           utilisateur 2026-08-05). Le mode lecture réutilise la même grille avec
@@ -765,7 +988,7 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
       <TileSettingsModal
         tile={settingsTile}
         isMobile={isMobile}
-        onClose={() => setSettingsKey(null)}
+        onClose={closeSettings}
         onSetFormat={setFormat}
         onDelete={handleDelete}
         onSaveText={saveText}

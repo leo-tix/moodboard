@@ -98,6 +98,11 @@ const BODY_EDITS = new Set<BentoTileData["type"]>([
   "separator",
 ]);
 
+const TYPE_LABELS: Partial<Record<BentoTileData["type"], string>> = {
+  note: "texte", map: "carte", highlight: "coup de cœur", cartel: "cartel", ticket: "billet",
+  checklist: "checklist", timeline: "frise", palette: "palette", sketch: "croquis", separator: "séparateur",
+};
+
 // "Widget Wrapper" (spec §3.1). Chrome commun : coins arrondis, hover public,
 // drag, icônes de format au survol, bouton réglages. Contenu délégué à
 // TileContent, sauf pour un bloc texte en édition inline (éditeur rendu ici).
@@ -150,6 +155,22 @@ export function BentoTile({
     else onOpenSettings?.(tile); // note mobile, ou autre module → pop-up central
   };
 
+  // Corps éditable atteignable au CLAVIER (Tab, puis Entrée/Espace) — il
+  // n'était cliquable qu'à la souris/au doigt (audit 2026-12-08). On ne réagit
+  // qu'aux touches visant la tuile elle-même, pas un bouton interne (checklist).
+  const focusableBody = bodyEdits && !editingInline && !isDragging;
+  const bodyA11y = focusableBody
+    ? {
+        tabIndex: 0,
+        role: "button" as const,
+        "aria-label": `Modifier la tuile ${TYPE_LABELS[tile.type] ?? ""}`.trim(),
+        onKeyDown: (e: React.KeyboardEvent) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); handleBodyClick(); }
+        },
+      }
+    : {};
+
   return (
     <motion.div
       // Pas d'animation `layout` sur le texte : elle traduit un changement de
@@ -161,6 +182,7 @@ export function BentoTile({
       ref={tileRef}
       id={separator ? `sep-${tile.id}` : undefined}
       {...sortableProps}
+      {...bodyA11y}
       style={separator ? { gridColumn: "1 / -1", gridRow: "span 1" } : spanStyle(tile.w, effectiveH)}
       className={cn(
         "group/tile relative rounded-[20px] overflow-hidden",
@@ -170,7 +192,8 @@ export function BentoTile({
         note && "note-paper shadow-[0_6px_22px_-6px_rgba(0,0,0,0.55)]",
         editable && !editingInline && "cursor-grab active:cursor-grabbing",
         !editable && !separator && "transition-transform duration-300 ease-out hover:-translate-y-0.5 hover:scale-[1.02]",
-        selected && "ring-2 ring-[var(--text-primary)] ring-offset-2 ring-offset-[var(--bg-base)]"
+        selected && "ring-2 ring-[var(--text-primary)] ring-offset-2 ring-offset-[var(--bg-base)]",
+        focusableBody && "outline-none focus-visible:ring-2 focus-visible:ring-[var(--text-primary)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-base)]"
       )}
       onClickCapture={(e) => {
         if (sortable?.wasDragging()) {
@@ -257,13 +280,18 @@ export function BentoTile({
         />
       )}
 
-      {editable && !isDragging && !editingInline && (
-        <>
+      {/* Les contrôles restent MONTÉS pendant le drag (simplement rendus
+          invisibles) : la poignée était démontée au début d'un drag tactile,
+          alors qu'elle porte le pointeur en cours — sous WebKit le drag pouvait
+          rester figé (audit 2026-12-08). */}
+      {editable && !editingInline && (
+        <div className={cn("contents", isDragging && "[&>*]:opacity-0")} aria-hidden={isDragging || undefined}>
           {/* Icônes de format AU SURVOL (desktop) : clic = format appliqué
               directement. Masqué au tactile (pas de survol) où le pop-up
-              central via le bouton réglages fait le même travail. */}
-          {onSetFormat && !separator && (
-            <div className="absolute top-2 left-2 z-20 opacity-0 group-hover/tile:opacity-100 transition-opacity hidden sm:[@media(hover:hover)]:block">
+              central via le bouton réglages fait le même travail. Visibles
+              aussi au focus clavier (focus-within). */}
+          {onSetFormat && !separator && !isDragging && (
+            <div className="absolute top-2 left-2 z-20 opacity-0 group-hover/tile:opacity-100 focus-within:opacity-100 transition-opacity hidden sm:[@media(hover:hover)]:block">
               <FormatQuickBar
                 type={tile.type}
                 w={tile.w}
@@ -285,14 +313,14 @@ export function BentoTile({
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onOpenSettings?.(tile); }}
-              className="w-8 h-8 rounded-full bg-black/60 backdrop-blur-sm text-white/90 flex items-center justify-center opacity-0 group-hover/tile:opacity-100 pointer-coarse:opacity-100 focus-visible:opacity-100 transition-opacity"
+              className="w-8 h-8 pointer-coarse:w-11 pointer-coarse:h-11 rounded-full bg-black/60 backdrop-blur-sm text-white/90 flex items-center justify-center opacity-0 group-hover/tile:opacity-100 pointer-coarse:opacity-100 focus-visible:opacity-100 transition-opacity"
               title="Réglages de la tuile"
               aria-label="Réglages de la tuile"
             >
               <SlidersHorizontal size={14} strokeWidth={2} />
             </button>
           </div>
-        </>
+        </div>
       )}
     </motion.div>
   );
