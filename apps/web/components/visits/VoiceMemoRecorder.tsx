@@ -2,7 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Loader2 } from "lucide-react";
+import { Loader2, Square } from "lucide-react";
+import { useBackToClose } from "@/hooks/useBackToClose";
 import {
   pickSupportedAudioMimeType,
   requestMicrophone,
@@ -159,7 +160,18 @@ export function VoiceMemoRecorder({ onRecorded, uploadUrl, offlineQueue, open, o
     return () => window.clearInterval(t);
   }, [memo.step]);
 
-  useEffect(() => () => { streamRef.current?.getTracks().forEach((t) => t.stop()); }, []);
+  // DÉMONTAGE en plein enregistrement (navigation, fermeture du carnet) :
+  // arrêter PROPREMENT l'enregistreur plutôt que couper seulement le micro.
+  // `stop()` livre le dernier morceau puis déclenche `onstop`, qui remonte le
+  // clip en mode tâche de fond — le mémo est gardé au lieu d'être perdu
+  // (audit 2026-12-08).
+  useEffect(() => () => {
+    const r = recorderRef.current;
+    if (r && r.state !== "inactive") {
+      try { r.stop(); } catch { /* déjà arrêté */ }
+    }
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+  }, []);
 
   useEffect(() => {
     const onVisibility = () => {
@@ -437,6 +449,43 @@ export function VoiceMemoRecorder({ onRecorded, uploadUrl, offlineQueue, open, o
 
   const fmt = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 
+  // Jeter l'enregistrement EN COURS. Au-delà de quelques secondes, on
+  // demande confirmation : un mémo de deux minutes ne doit pas partir sur un
+  // tap malheureux (audit 2026-12-08).
+  const jeterEnregistrement = () => {
+    if (elapsed > 3 && !window.confirm(`Jeter ce mémo de ${fmt(elapsed)} ? Il ne sera pas enregistré.`)) return;
+    cancelMemo();
+  };
+
+  // BOUTON RETOUR du téléphone (useBackToClose) — il ne doit JAMAIS faire
+  // perdre un mémo :
+  //  · pendant l'enregistrement → on ARRÊTE et on GARDE, comme au passage en
+  //    arrière-plan (mode fond : le clip part aussitôt ; mode aperçu : on
+  //    passe à l'aperçu) ;
+  //  · aperçu / envoi / transcription → la feuille reste ouverte (on n'en sort
+  //    que par « Annuler », même règle que le tap à côté) ;
+  //  · sinon → fermeture simple.
+  // Quand la feuille reste ouverte, l'entrée d'historique consommée par le
+  // retour est REPOSÉE (bascule `reArme`), pour qu'un second retour soit
+  // intercepté lui aussi.
+  const [reArme, setReArme] = useState(false);
+  const reposerEntree = () => {
+    setReArme(true);
+    window.setTimeout(() => setReArme(false), 0);
+  };
+  useBackToClose(open && !reArme, () => {
+    if (memo.step === "recording") {
+      stopMemo();
+      if (!backgroundMode) reposerEntree();
+      return;
+    }
+    if (memo.step === "preview" || memo.step === "saving" || transcribing !== null) {
+      reposerEntree();
+      return;
+    }
+    cancelMemo();
+  });
+
   const previewBlob = memo.step === "preview" ? memo.blob : null;
   const previewDurationSec = memo.step === "preview" ? memo.durationSec : null;
   const previewUrl = useMemo(() => (previewBlob ? URL.createObjectURL(previewBlob) : null), [previewBlob]);
@@ -464,7 +513,7 @@ export function VoiceMemoRecorder({ onRecorded, uploadUrl, offlineQueue, open, o
             onClick={hasUnsaved ? undefined : cancelMemo}
           />
           <div
-            className="fixed inset-x-0 bottom-0 z-[71] bg-[var(--bg-elevated)] border-t border-[var(--border-default)] rounded-t-2xl p-5 md:max-w-md md:mx-auto md:rounded-2xl md:bottom-6"
+            className="fixed inset-x-0 bottom-0 z-[71] bg-[var(--bg-elevated)] border-t border-[var(--border-default)] rounded-t-2xl p-5 md:max-w-md md:mx-auto md:rounded-2xl md:bottom-[calc(1.5rem+env(safe-area-inset-bottom))]"
             style={{ paddingBottom: "calc(1.25rem + env(safe-area-inset-bottom))" }}
           >
             {/* Échec avant même le début de l'enregistrement (permission
@@ -535,12 +584,20 @@ export function VoiceMemoRecorder({ onRecorded, uploadUrl, offlineQueue, open, o
                     ? "À « Terminer », le mémo se transcrit et s'ajoute tout seul — tu peux continuer à utiliser le carnet pendant ce temps."
                     : "La transcription se fait automatiquement à la fin de l'enregistrement."}
                 </p>
-                <button
-                  onClick={stopMemo}
-                  className="w-full py-3 rounded-lg text-sm font-medium bg-red-500/15 text-red-400 border border-red-500/30"
-                >
-                  ⏹ Terminer le mémo
-                </button>
+                <div className="flex gap-2">
+                  <button
+                    onClick={jeterEnregistrement}
+                    className="py-3 px-4 rounded-lg text-sm text-[var(--text-secondary)] border border-[var(--border-default)]"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    onClick={stopMemo}
+                    className="flex-1 flex items-center justify-center gap-2 py-3 rounded-lg text-sm font-medium bg-red-500/15 text-red-400 border border-red-500/30"
+                  >
+                    <Square size={13} strokeWidth={2.4} fill="currentColor" /> Terminer le mémo
+                  </button>
+                </div>
               </div>
             )}
 

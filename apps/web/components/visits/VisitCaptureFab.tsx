@@ -7,6 +7,8 @@ import { Image as ImageIcon, Mic, Camera, X, Plus } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { compressImageForUpload } from "@/lib/image/clientResize";
 import { enqueueCapture, OUTBOX_SYNCED_EVENT } from "@/lib/offline/outbox";
+import { fetchAvecDelai } from "@/lib/offline/http";
+import { serverReachable } from "@/lib/offline/useServerReachable";
 import { VideoTrimModal } from "@/components/upload/VideoTrimModal";
 import { notifyVisitTilesDirty } from "@/lib/visits/events";
 import { VoiceMemoRecorder } from "@/components/visits/VoiceMemoRecorder";
@@ -143,59 +145,66 @@ export function VisitCaptureFab({ visitId, visitTitle }: { visitId: string; visi
   const traiterPhotos = async (liste: File[]) => {
     setEnVol((n) => n + liste.length);
     setError(null);
-    const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    const titre = visitTitle?.trim() || undefined;
+    // Sonde EFFECTIVE une seule fois pour le lot (≤ 3 s) : sur un wifi captif,
+    // `navigator.onLine` dit « en ligne » et chaque photo attendait le délai
+    // maximal de sa requête avant de partir en file (audit 2026-12-08).
+    const offline = !(await serverReachable());
+    const ids: string[] = [];
+    // Motifs de REFUS renvoyés par le serveur (format, quota…), à afficher tels
+    // quels. Auparavant un `catch` unique confondait refus serveur et incident
+    // réseau : le motif exact était perdu, l'utilisateur voyait « réseau
+    // instable », et la photo partait dans la file de rejeu où elle échouait
+    // indéfiniment pour la même raison (retour utilisateur 2026-08-05).
+    const rejected: string[] = [];
+    let enFile = 0;
+    let restant = liste.length;
     try {
-      // Une photo caméra brute dépasse souvent la limite serveur (10 Mo) —
-      // compression/ré-encodage local AVANT tout (aussi bien pour l'envoi direct
-      // que pour la mise en file, où l'on stocke déjà le blob compressé).
-      const compressed = await Promise.all(liste.map((f) => compressImageForUpload(f)));
+      // UNE PHOTO À LA FOIS, de la compression à l'envoi. Compresser tout le
+      // lot en parallèle (Promise.all) décodait N photos de 12 Mpx en même
+      // temps : sur iPhone, au-delà de quelques photos, Safari tuait l'onglet
+      // faute de mémoire — et le lot entier était perdu (audit 2026-12-08).
+      for (const [i, f] of liste.entries()) {
+        // Une photo caméra brute dépasse souvent la limite serveur (10 Mo) —
+        // compression/ré-encodage local AVANT tout (aussi bien pour l'envoi
+        // direct que pour la mise en file, où l'on stocke le blob compressé).
+        const uploadFile = await compressImageForUpload(f);
+        const mettreEnFile = () => enqueueCapture({
+          kind: "photo",
+          visitId,
+          blob: uploadFile,
+          filename: `photo-${Date.now()}-${i}.jpg`,
+          title: titre,
+        });
 
-      // Hors ligne : mettre en file, ne rien perdre. Le rejeu se fera au retour
-      // du réseau (voir lib/offline/outbox.ts).
-      if (offline) {
-        for (const [i, blob] of compressed.entries()) {
-          await enqueueCapture({
-            kind: "photo",
-            visitId,
-            blob,
-            filename: `photo-${Date.now()}-${i}.jpg`,
-            title: visitTitle?.trim() || undefined,
-          });
+        // Hors ligne : mettre en file, ne rien perdre. Le rejeu se fera au
+        // retour du réseau (voir lib/offline/outbox.ts).
+        if (offline) {
+          await mettreEnFile();
+          enFile++;
+          restant--;
+          setEnVol((n) => Math.max(0, n - 1));
+          continue;
         }
-        setInfo(
-          `${compressed.length} photo${compressed.length > 1 ? "s" : ""} en attente de connexion — envoi automatique au retour du réseau.`,
-        );
-        return;
-      }
 
-      const ids: string[] = [];
-      // Motifs de REFUS renvoyés par le serveur (format, quota…), à afficher tels
-      // quels. Auparavant un `catch` unique confondait refus serveur et incident
-      // réseau : le motif exact était perdu, l'utilisateur voyait « réseau
-      // instable », et la photo partait dans la file de rejeu où elle échouait
-      // indéfiniment pour la même raison (retour utilisateur 2026-08-05).
-      const rejected: string[] = [];
-      for (const [i, uploadFile] of compressed.entries()) {
         let res: Response;
         try {
           const fd = new FormData();
           fd.append("file", uploadFile);
           // Titre par défaut = nom de la visite (demande utilisateur 2026-07-19).
-          if (visitTitle?.trim()) fd.append("title", visitTitle.trim());
-          res = await fetch("/api/upload/image", { method: "POST", body: fd });
+          if (titre) fd.append("title", titre);
+          res = await fetchAvecDelai("/api/upload/image", { method: "POST", body: fd });
         } catch {
           // Pas de réponse du tout = incident RÉSEAU : le rejeu a du sens.
-          await enqueueCapture({
-            kind: "photo",
-            visitId,
-            blob: uploadFile,
-            filename: `photo-${Date.now()}-${i}.jpg`,
-            title: visitTitle?.trim() || undefined,
-          });
-          setInfo("Réseau instable — photo mise en file, envoi automatique dès que possible.");
+          await mettreEnFile();
+          enFile++;
+          restant--;
+          setEnVol((n) => Math.max(0, n - 1));
           continue;
         }
         const data = (await res.json().catch(() => ({}))) as { inspirationId?: string; error?: string };
+        restant--;
+        setEnVol((n) => Math.max(0, n - 1));
         // ⚠ l'API renvoie `inspirationId`, pas `id` — lire le mauvais champ
         // affichait "Échec de l'upload" alors que l'image était bien créée
         // (retrouvée en triage), et le rattachement ne partait jamais.
@@ -204,46 +213,74 @@ export function VisitCaptureFab({ visitId, visitTitle }: { visitId: string; visi
         // ne met donc pas en file et on remonte le motif exact.
         rejected.push(data.error || `Échec de l'envoi (erreur ${res.status}).`);
       }
-
-      if (rejected.length > 0) {
-        const uniques = Array.from(new Set(rejected));
-        setError(
-          rejected.length === 1
-            ? uniques[0]
-            : `${rejected.length} photos refusées — ${uniques.join(" · ")}`
-        );
-      }
-      if (ids.length > 0) {
-        // L'image est déjà créée (visible en triage) à ce stade — sans
-        // vérifier cette réponse, un échec réseau (fréquent en wifi musée)
-        // laissait l'image orpheline : uploadée mais jamais rattachée à la
-        // visite, invisible dans le carnet, seulement retrouvable en triage.
-        // Un essai de secours avant d'abandonner (le premier échec est
-        // souvent un simple blip réseau).
-        const attach = () =>
-          fetch(`/api/visits/${visitId}`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ addInspirationIds: ids }),
-          });
-        let res = await enSerie(attach);
-        if (!res.ok) res = await enSerie(attach);
-        if (!res.ok) {
-          setError(
-            `${ids.length > 1 ? "Photos envoyées" : "Photo envoyée"} mais pas rattachée à la visite (réseau instable ?) — elle${ids.length > 1 ? "s restent" : " reste"} disponible${ids.length > 1 ? "s" : ""} en triage.`
-          );
-        } else {
-          // `router.refresh()` peut rejouer un payload RSC mis en cache
-          // jusqu'à 30s (staleTimes.dynamic) — la nouvelle tuile restait
-          // invisible malgré un upload réussi (retour utilisateur
-          // 2026-10-16). L'événement déclenche en plus une resynchronisation
-          // par `fetch` direct côté VisitJournal, jamais soumis à ce cache.
-          router.refresh();
-          notifyVisitTilesDirty(visitId);
-        }
-      }
+    } catch (err) {
+      // Échec LOCAL (compression impossible, stockage plein pour la file) :
+      // le dire — sinon la photo semblait prise alors qu'elle n'existe nulle
+      // part.
+      rejected.push(err instanceof Error ? err.message : "Photo non enregistrée.");
     } finally {
-      setEnVol((n) => Math.max(0, n - liste.length));
+      setEnVol((n) => Math.max(0, n - restant));
+    }
+
+    if (enFile > 0) {
+      setInfo(
+        offline
+          ? `${enFile} photo${enFile > 1 ? "s" : ""} en attente de connexion — envoi automatique au retour du réseau.`
+          : "Réseau instable — photo mise en file, envoi automatique dès que possible.",
+      );
+    }
+    if (rejected.length > 0) {
+      const uniques = Array.from(new Set(rejected));
+      setError(
+        rejected.length === 1
+          ? uniques[0]
+          : `${rejected.length} photos refusées — ${uniques.join(" · ")}`
+      );
+    }
+    if (ids.length === 0) return;
+
+    // L'image est déjà créée (visible en triage) à ce stade — sans vérifier
+    // cette réponse, un échec réseau (fréquent en wifi musée) laissait
+    // l'image orpheline : uploadée mais jamais rattachée à la visite,
+    // invisible dans le carnet, seulement retrouvable en triage. Un essai de
+    // secours avant de passer la main à la file.
+    const attach = () =>
+      fetchAvecDelai(`/api/visits/${visitId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ addInspirationIds: ids }),
+      });
+    let ok = false;
+    for (let essai = 0; essai < 2 && !ok; essai++) {
+      try {
+        ok = (await enSerie(attach)).ok;
+      } catch {
+        // Le PATCH a LEVÉ (coupure) : auparavant il sortait du try/finally
+        // sans catch — photo orpheline, sans le moindre message (audit
+        // 2026-12-08).
+      }
+    }
+    if (ok) {
+      // `router.refresh()` peut rejouer un payload RSC mis en cache jusqu'à
+      // 30s (staleTimes.dynamic) — la nouvelle tuile restait invisible malgré
+      // un upload réussi (retour utilisateur 2026-10-16). L'événement
+      // déclenche en plus une resynchronisation par `fetch` direct côté
+      // VisitJournal, jamais soumis à ce cache.
+      router.refresh();
+      notifyVisitTilesDirty(visitId);
+      return;
+    }
+    // Rattachement en FILE : seul lui sera rejoué (les images sont déjà
+    // envoyées — pas de doublon), automatiquement au retour du réseau.
+    try {
+      await enqueueCapture({ kind: "attach", visitId, inspirationIds: ids });
+      setInfo(
+        `${ids.length > 1 ? "Photos envoyées" : "Photo envoyée"} — rattachement au carnet en attente, il se fera automatiquement.`,
+      );
+    } catch {
+      setError(
+        `${ids.length > 1 ? "Photos envoyées" : "Photo envoyée"} mais pas rattachée à la visite — elle${ids.length > 1 ? "s restent" : " reste"} disponible${ids.length > 1 ? "s" : ""} en triage.`
+      );
     }
   };
 
@@ -275,6 +312,14 @@ export function VisitCaptureFab({ visitId, visitTitle }: { visitId: string; visi
   };
   const onFabPointerLeave = () => {
     if (longPressTimer.current) window.clearTimeout(longPressTimer.current);
+  };
+  // CLAVIER : Entrée / Espace déclenchent un `click` sans aucun événement
+  // pointer — le FAB, piloté uniquement par pointerdown/up, ne réagissait
+  // donc pas (audit 2026-12-08). Un clic clavier a `detail === 0` ; les clics
+  // souris/tactiles (detail ≥ 1) restent gérés par onFabPointerUp.
+  const onFabClick = (e: React.MouseEvent) => {
+    if (e.detail !== 0 || memoOpen) return;
+    setActionMenuOpen((v) => !v);
   };
 
   // ── Actions du menu (galerie / micro / appareil photo) ──
@@ -317,7 +362,7 @@ export function VisitCaptureFab({ visitId, visitTitle }: { visitId: string; visi
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 8, scale: 0.95 }}
             transition={{ type: "tween", duration: 0.15, ease: [0.2, 0, 0, 1] }}
-            className="fixed left-1/2 -translate-x-1/2 z-[66] bottom-[calc(8.75rem+env(safe-area-inset-bottom))] md:bottom-[10.25rem] flex flex-col items-center gap-2.5"
+            className="fixed left-1/2 -translate-x-1/2 z-[66] bottom-[calc(8.75rem+env(safe-area-inset-bottom))] md:bottom-[calc(10.25rem+env(safe-area-inset-bottom))] flex flex-col items-center gap-2.5"
           >
             <div className="flex items-center gap-2.5">
               <button
@@ -368,11 +413,17 @@ export function VisitCaptureFab({ visitId, visitTitle }: { visitId: string; visi
         // ça le timer d'appui long resterait armé et déclencherait un mémo
         // fantôme après coup.
         onPointerCancel={onFabPointerLeave}
+        onClick={onFabClick}
+        aria-haspopup="menu"
+        aria-expanded={actionMenuOpen}
+        aria-label={memoProcessing ? "Traitement du mémo en cours" : "Ajouter une capture (appui long : mémo vocal)"}
         onContextMenu={(e) => e.preventDefault()}
         className={cn(
           "fixed left-1/2 -translate-x-1/2 z-[65] w-14 h-14 rounded-full flex items-center justify-center",
           // Mobile : au-dessus de la BottomNav (h-14) + safe area ; desktop : bas-centre
-          "bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-6",
+          // (safe area aussi sur desktop/iPad : la barre d'accueil d'un iPad
+          // en paysage passe sous un `bottom-6` nu — audit 2026-12-08)
+          "bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-[calc(1.5rem+env(safe-area-inset-bottom))]",
           "bg-[var(--text-primary)] text-[var(--bg-base)] shadow-2xl shadow-black/50",
           "active:scale-95 transition-transform select-none touch-none",
           memoProcessing && "opacity-70 pointer-events-none"
@@ -398,20 +449,22 @@ export function VisitCaptureFab({ visitId, visitTitle }: { visitId: string; visi
         )}
       </button>
 
-      {(error || bg?.error) && !memoOpen && (
+      {/* Messages masqués tant que le menu du FAB est ouvert : ils occupent la
+          même zone et le recouvraient à 375 px (audit 2026-12-08). */}
+      {(error || bg?.error) && !memoOpen && !actionMenuOpen && (
         <div className="fixed inset-x-4 z-[65] md:left-auto md:right-6 md:w-72" style={{ bottom: "calc(11rem + env(safe-area-inset-bottom))" }}>
           <div className="rounded-lg bg-[var(--bg-elevated)] border border-red-500/30 px-3 py-2 text-xs text-red-400 shadow-xl flex items-start gap-2">
             <span className="flex-1">{error ?? bg?.error}</span>
-            <button onClick={() => { setError(null); bg?.clearError(); }} className="text-[var(--text-tertiary)]">✕</button>
+            <button onClick={() => { setError(null); bg?.clearError(); }} aria-label="Fermer le message" className="text-[var(--text-tertiary)]"><X size={13} strokeWidth={2} /></button>
           </div>
         </div>
       )}
 
-      {info && !memoOpen && (
+      {info && !memoOpen && !actionMenuOpen && (
         <div className="fixed inset-x-4 z-[65] md:left-auto md:right-6 md:w-72" style={{ bottom: "calc(11rem + env(safe-area-inset-bottom))" }}>
           <div className="rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-default)] px-3 py-2 text-xs text-[var(--text-secondary)] shadow-xl flex items-start gap-2">
             <span className="flex-1">{info}</span>
-            <button onClick={() => setInfo(null)} className="text-[var(--text-tertiary)]">✕</button>
+            <button onClick={() => setInfo(null)} aria-label="Fermer le message" className="text-[var(--text-tertiary)]"><X size={13} strokeWidth={2} /></button>
           </div>
         </div>
       )}

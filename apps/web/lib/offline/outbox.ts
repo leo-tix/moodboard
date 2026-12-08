@@ -12,14 +12,21 @@
 // déclencheurs fonctionnent partout, iOS compris. On ne délègue rien au Service
 // Worker (qui devrait de toute façon dupliquer la logique upload+rattachement).
 
-export type OutboxKind = "photo" | "memo";
+/**
+ * · photo  — image à envoyer puis rattacher à la visite ;
+ * · memo   — mémo vocal à envoyer ;
+ * · attach — images DÉJÀ envoyées dont seul le rattachement a échoué (le
+ *   rejouer ne ré-envoie rien : pas de doublon en bibliothèque).
+ */
+export type OutboxKind = "photo" | "memo" | "attach";
 
 export interface OutboxItem {
   id: string;
   kind: OutboxKind;
   visitId: string;
-  blob: Blob;
-  filename: string;
+  /** photo / memo — absent pour un simple rattachement. */
+  blob?: Blob;
+  filename?: string;
   /** Photo : titre par défaut de l'image (= nom de la visite). */
   title?: string;
   /** Mémo : durée en secondes (champ natif de VisitAudio). */
@@ -28,18 +35,41 @@ export interface OutboxItem {
   transcript?: string;
   /** Mémo : timings par mot (Whisper) pour le karaoke synchronisé, optionnels. */
   wordTimings?: { word: string; start: number; end: number }[];
+  /** Photo : identifiant de l'image une fois ENVOYÉE, persisté avant le
+   *  rattachement — une reprise ne rejoue que celui-ci (audit 2026-12-08).
+   *  attach : images à rattacher. */
+  inspirationIds?: string[];
   createdAt: number;
+  /** Nombre de REFUS définitifs du serveur (4xx hors 408/429). Une coupure
+   *  réseau ne compte pas : elle n'apprend rien sur la capture elle-même. */
   attempts: number;
+  /** Échecs passagers consécutifs (5xx…) — servent au délai d'attente. */
+  retries?: number;
+  /** Pas de nouvel essai automatique avant cette date (backoff). */
+  nextAttemptAt?: number;
   lastError?: string;
 }
 
 /** Entrée de mise en file : tout sauf les champs gérés en interne. */
-export type OutboxInput = Omit<OutboxItem, "id" | "createdAt" | "attempts" | "lastError">;
+export type OutboxInput = Omit<
+  OutboxItem,
+  "id" | "createdAt" | "attempts" | "retries" | "nextAttemptAt" | "lastError"
+>;
 
 // L'ouverture de la base est factorisée dans ./db : le mode hors ligne y ajoute
 // un second magasin (`visits`), et deux modules qui ouvriraient IndexedDB avec
 // des numéros de version différents se bloqueraient mutuellement.
 import { openDb, STORE_CAPTURES as STORE } from "./db";
+import {
+  estQuotaDepasse,
+  estRefusDefinitif,
+  fetchAvecDelai,
+  HttpError,
+  MESSAGE_STOCKAGE_PLEIN,
+  OCCUPE,
+  sousVerrou,
+} from "./http";
+import { serverReachable } from "./useServerReachable";
 
 export const OUTBOX_SYNCED_EVENT = "moodboard-outbox-synced";
 
@@ -51,6 +81,7 @@ async function putItem(item: OutboxItem): Promise<void> {
       tx.objectStore(STORE).put(item);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
   } finally {
     db.close();
@@ -107,6 +138,11 @@ function notify() {
   });
 }
 
+/**
+ * Met une capture en file. Lève une erreur au message lisible si le stockage
+ * de l'appareil est plein — l'appelant doit l'afficher : c'est précisément le
+ * cas où la capture n'existe plus nulle part (audit 2026-12-08).
+ */
 export async function enqueueCapture(input: OutboxInput): Promise<OutboxItem> {
   const item: OutboxItem = {
     ...input,
@@ -114,14 +150,17 @@ export async function enqueueCapture(input: OutboxInput): Promise<OutboxItem> {
     createdAt: Date.now(),
     attempts: 0,
   };
-  await putItem(item);
-  notify();
-  // Si on est en ligne au moment de la mise en file (ex. échec ponctuel plutôt
-  // que hors ligne franc), tenter tout de suite — sinon le prochain déclencheur
-  // (online / retour au premier plan) s'en chargera.
-  if (typeof navigator === "undefined" || navigator.onLine !== false) {
-    void flushOutbox();
+  try {
+    await putItem(item);
+  } catch (err) {
+    if (estQuotaDepasse(err)) throw new Error(MESSAGE_STOCKAGE_PLEIN);
+    throw err;
   }
+  notify();
+  // Tenter tout de suite (échec ponctuel plutôt que hors ligne franc) — la
+  // sonde de `flushOutbox` décide ; sinon le prochain déclencheur (online /
+  // retour au premier plan) s'en chargera.
+  void flushOutbox();
   return item;
 }
 
@@ -134,87 +173,153 @@ export async function countPending(visitId?: string): Promise<number> {
   return (await listPending(visitId)).length;
 }
 
-// ── Rejeu d'une capture contre les mêmes API que le chemin en ligne ──
-async function syncItem(item: OutboxItem): Promise<void> {
-  if (item.kind === "photo") {
-    const fd = new FormData();
-    fd.append("file", item.blob, item.filename);
-    if (item.title) fd.append("title", item.title);
-    const up = await fetch("/api/upload/image", { method: "POST", body: fd });
-    const data = (await up.json().catch(() => ({}))) as { inspirationId?: string; error?: string };
-    if (!up.ok || !data.inspirationId) {
-      throw new Error(data.error ?? `upload ${up.status}`);
-    }
-    const attach = await fetch(`/api/visits/${item.visitId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ addInspirationIds: [data.inspirationId] }),
-    });
-    if (!attach.ok) throw new Error(`attach ${attach.status}`);
-  } else {
-    const fd = new FormData();
-    fd.append("file", item.blob, item.filename);
-    fd.append("durationSec", String(item.durationSec ?? 1));
-    if (item.transcript) fd.append("transcript", item.transcript);
-    if (item.wordTimings?.length) fd.append("wordTimings", JSON.stringify(item.wordTimings));
-    const res = await fetch(`/api/visits/${item.visitId}/audio`, { method: "POST", body: fd });
-    if (!res.ok) {
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(data.error ?? `audio ${res.status}`);
-    }
-  }
+/** Message d'erreur d'une réponse, en gardant le code (refus définitif ?). */
+async function echec(res: Response, quoi: string): Promise<never> {
+  const data = (await res.json().catch(() => ({}))) as { error?: unknown };
+  const motif = typeof data.error === "string" ? data.error : `${quoi} ${res.status}`;
+  throw new HttpError(motif, res.status);
 }
 
-// Nombre d'essais au-delà duquel on considère l'échec définitif (cf. boucle
-// de `flushOutbox`).
-const MAX_ATTEMPTS = 5;
+async function rattacher(visitId: string, ids: string[]): Promise<void> {
+  const attach = await fetchAvecDelai(`/api/visits/${visitId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ addInspirationIds: ids }),
+  });
+  if (!attach.ok) await echec(attach, "rattachement");
+}
 
-// Garde-fou de réentrance : plusieurs déclencheurs (online + visibilitychange +
-// enqueue) peuvent se chevaucher, on ne veut pas rejouer deux fois le même item.
-let flushing = false;
-
-export async function flushOutbox(): Promise<{ synced: number; failed: number }> {
-  if (flushing) return { synced: 0, failed: 0 };
-  if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    return { synced: 0, failed: 0 };
+// ── Rejeu d'une capture contre les mêmes API que le chemin en ligne ──
+async function syncItem(item: OutboxItem): Promise<void> {
+  if (item.kind === "attach") {
+    if (item.inspirationIds?.length) await rattacher(item.visitId, item.inspirationIds);
+    return;
   }
-  flushing = true;
+  if (item.kind === "photo") {
+    let ids = item.inspirationIds;
+    if (!ids?.length) {
+      if (!item.blob) throw new HttpError("Fichier introuvable sur l'appareil", 410);
+      const fd = new FormData();
+      fd.append("file", item.blob, item.filename ?? "photo.jpg");
+      if (item.title) fd.append("title", item.title);
+      const up = await fetchAvecDelai("/api/upload/image", { method: "POST", body: fd });
+      if (!up.ok) await echec(up, "upload");
+      const data = (await up.json().catch(() => ({}))) as { inspirationId?: string };
+      if (!data.inspirationId) throw new Error("upload sans identifiant");
+      ids = [data.inspirationId];
+      // Persisté AVANT le rattachement : si celui-ci échoue, le rejeu ne
+      // renverra pas l'image une seconde fois (doublon en bibliothèque) — il
+      // ne rejouera que le rattachement. Le blob n'a plus d'utilité.
+      item.inspirationIds = ids;
+      item.blob = undefined;
+      await putItem(item);
+    }
+    await rattacher(item.visitId, ids);
+    return;
+  }
+  if (!item.blob) throw new HttpError("Fichier introuvable sur l'appareil", 410);
+  const fd = new FormData();
+  fd.append("file", item.blob, item.filename ?? "memo.webm");
+  fd.append("durationSec", String(item.durationSec ?? 1));
+  if (item.transcript) fd.append("transcript", item.transcript);
+  if (item.wordTimings?.length) fd.append("wordTimings", JSON.stringify(item.wordTimings));
+  const res = await fetchAvecDelai(`/api/visits/${item.visitId}/audio`, { method: "POST", body: fd });
+  if (!res.ok) await echec(res, "audio");
+}
+
+// Délais d'attente entre deux essais automatiques — au lieu de l'ancien
+// plafond dur de 5 essais, au-delà duquel l'item n'était PLUS JAMAIS rejoué,
+// même par le bouton « réessayer » qui ne faisait alors rien (audit
+// 2026-12-08). Un refus définitif (quota plein, format) peut cesser de l'être
+// (place libérée) : on espace les essais sans jamais renoncer seul.
+const BASE_REFUS_MS = 60_000;          // 1 min, 2, 4… plafonné à 6 h
+const MAX_REFUS_MS = 6 * 60 * 60_000;
+const BASE_PASSAGER_MS = 15_000;       // 15 s, 30, 60… plafonné à 15 min
+const MAX_PASSAGER_MS = 15 * 60_000;
+
+const backoff = (base: number, max: number, n: number) => Math.min(max, base * 2 ** Math.max(0, n - 1));
+
+/** Item bloqué par un refus du serveur — affiché comme tel, abandonnable. */
+export const estBloque = (i: OutboxItem) => i.attempts > 0;
+
+/**
+ * Rejoue la file. `force` (relance manuelle) ignore les délais d'attente.
+ */
+export async function flushOutbox({ force = false }: { force?: boolean } = {}): Promise<{ synced: number; failed: number }> {
+  // Sonde EFFECTIVE plutôt que `navigator.onLine`, qui vaut `true` sur un
+  // wifi de musée sans accès réel : chaque passage aurait alors échoué.
+  if (!(await serverReachable())) return { synced: 0, failed: 0 };
+  // Verrou INTER-ONGLETS : deux onglets de la PWA ouverts au retour du réseau
+  // rejouaient la même file en parallèle, chaque photo partant deux fois.
+  const r = await sousVerrou("moodboard-outbox", () => flushSousVerrou(force));
+  return r === OCCUPE ? { synced: 0, failed: 0 } : r;
+}
+
+async function flushSousVerrou(force: boolean): Promise<{ synced: number; failed: number }> {
   let synced = 0;
   let failed = 0;
-  try {
-    const items = await getAllItems();
-    for (const item of items) {
-      // Un item peut échouer pour une raison DÉFINITIVE (format refusé, quota
-      // dépassé) : le rejouer ne changera rien. Sans plafond il repartait à
-      // chaque passage de la file, indéfiniment et en silence. Au-delà du
-      // plafond on cesse de réessayer — l'item reste stocké avec son motif
-      // d'échec (`lastError`) au lieu de tourner en boucle (retour 2026-08-05).
-      if (item.attempts >= MAX_ATTEMPTS) continue;
-      try {
-        await syncItem(item);
-        await deleteItem(item.id);
-        synced++;
-        notify();
-        if (typeof window !== "undefined") {
-          window.dispatchEvent(
-            new CustomEvent(OUTBOX_SYNCED_EVENT, { detail: { visitId: item.visitId } }),
-          );
-        }
-      } catch (err) {
-        failed++;
-        item.attempts += 1;
-        item.lastError = err instanceof Error ? err.message.slice(0, 140) : String(err);
-        await putItem(item);
-        notify();
-        // Coupure réseau en plein rejeu : inutile d'insister sur les suivants,
-        // le prochain `online` relancera tout.
-        if (typeof navigator !== "undefined" && navigator.onLine === false) break;
+  const items = await getAllItems();
+  for (const item of items) {
+    if (!force && item.nextAttemptAt && item.nextAttemptAt > Date.now()) continue;
+    try {
+      await syncItem(item);
+      await deleteItem(item.id);
+      synced++;
+      notify();
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent(OUTBOX_SYNCED_EVENT, { detail: { visitId: item.visitId } }),
+        );
       }
+    } catch (err) {
+      failed++;
+      item.lastError = err instanceof Error ? err.message.slice(0, 140) : String(err);
+      if (estRefusDefinitif(err)) {
+        // Refus du serveur : seul cas compté comme un ESSAI.
+        item.attempts += 1;
+        item.nextAttemptAt = Date.now() + backoff(BASE_REFUS_MS, MAX_REFUS_MS, item.attempts);
+      } else if (err instanceof HttpError) {
+        // 5xx / 408 / 429 / 401 : passager, on espace sans le compter.
+        item.retries = (item.retries ?? 0) + 1;
+        item.nextAttemptAt = Date.now() + backoff(BASE_PASSAGER_MS, MAX_PASSAGER_MS, item.retries);
+      } else {
+        // Pas de réponse du tout (coupure, délai dépassé) : rien n'est compté,
+        // et inutile d'insister sur les suivants — le prochain `online` ou
+        // retour au premier plan relancera tout.
+        await putItem(item).catch(() => {});
+        notify();
+        break;
+      }
+      await putItem(item).catch(() => {});
+      notify();
     }
-  } finally {
-    flushing = false;
   }
   return { synced, failed };
+}
+
+/**
+ * Relance MANUELLE (bouton « réessayer ») : remet les compteurs à zéro et
+ * rejoue immédiatement, délais d'attente compris.
+ */
+export async function retryOutbox(visitId?: string): Promise<{ synced: number; failed: number }> {
+  for (const item of await listPending(visitId)) {
+    item.attempts = 0;
+    item.retries = 0;
+    item.nextAttemptAt = undefined;
+    await putItem(item).catch(() => {});
+  }
+  notify();
+  return flushOutbox({ force: true });
+}
+
+/**
+ * Abandon VOLONTAIRE d'une capture bloquée — sur confirmation de
+ * l'utilisateur uniquement (OutboxIndicator). Jamais automatique : la règle
+ * reste de ne rien effacer que le serveur n'ait confirmé.
+ */
+export async function discardOutboxItem(id: string): Promise<void> {
+  await deleteItem(id);
+  notify();
 }
 
 // Installe une seule fois les déclencheurs de resync (idempotent). Appelé au
@@ -228,6 +333,18 @@ export function ensureAutoFlush(): void {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void flushOutbox();
   });
+  // Échéance des délais d'attente : sans ce réveil, un item mis en attente
+  // n'était repris qu'au prochain `online` / retour au premier plan — qui peut
+  // ne jamais venir si l'on reste sur la page. Ne sonde le réseau que s'il y a
+  // effectivement quelque chose d'échu à envoyer.
+  window.setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    void getAllItems()
+      .then((items) => {
+        if (items.some((i) => !i.nextAttemptAt || i.nextAttemptAt <= Date.now())) void flushOutbox();
+      })
+      .catch(() => {});
+  }, 60_000);
   // Au chargement : rattraper ce qui n'aurait pas été synchronisé lors d'une
   // session précédente fermée hors ligne.
   void flushOutbox();
