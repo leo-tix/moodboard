@@ -20,12 +20,18 @@ import {
 // jeton n'est lié à aucune URL/plage précise, c'est le worker qui revalide
 // tout réellement).
 const TICKET_TTL_S = 300;
+const META_FETCH_TIMEOUT_MS = 45_000;
+
+// Appel /meta-url (jusqu'à 45s) + auth + quota : au-delà des 10-15s par
+// défaut d'une fonction Vercel.
+export const maxDuration = 60;
 
 interface YtDlpMeta {
   title?: string | null;
   durationS?: number;
   error?: string;
   message?: string;
+  detail?: string;
 }
 
 export async function POST(req: NextRequest) {
@@ -95,24 +101,38 @@ export async function POST(req: NextRequest) {
       method: "POST",
       headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
       body: JSON.stringify({ url: rawUrl }),
-      signal: AbortSignal.timeout(25_000),
+      // 45s : le worker s'autorise 30s (META_TIMEOUT) + une file d'attente
+      // dédiée ; couper à 25s comme avant faisait échouer des métadonnées
+      // qui seraient arrivées, avec un "service indisponible" trompeur.
+      signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS),
     });
-    meta = await metaRes.json().catch(() => ({}) as YtDlpMeta);
+    meta = ((await metaRes.json().catch(() => null)) ?? {}) as YtDlpMeta;
     if (!metaRes.ok) {
+      // Le worker classe désormais l'erreur (login_required, private,
+      // geo_blocked…) avec un message français destiné à l'utilisateur :
+      // on le relaie tel quel à TOUS, au lieu d'un message générique qui
+      // laissait croire à un lien cassé. `detail` (ligne yt-dlp brute)
+      // reste réservé aux admins.
       const friendly =
+        meta.message ||
         "Impossible de lire cette vidéo (lien invalide, privée, géo-bloquée, ou indisponible).";
+      const status = metaRes.status >= 400 && metaRes.status < 600 ? metaRes.status : 422;
       return NextResponse.json(
-        { error: friendly, ...(isAdmin && meta.message ? { detail: meta.message } : {}) },
-        { status: 422 },
+        { error: friendly, code: meta.error ?? null, ...(isAdmin && meta.detail ? { detail: meta.detail } : {}) },
+        { status },
       );
     }
   } catch (err) {
+    const timedOut = (err as Error)?.name === "TimeoutError" || (err as Error)?.name === "AbortError";
     return NextResponse.json(
       {
-        error: "Service de téléchargement vidéo indisponible. Réessaie plus tard.",
+        error: timedOut
+          ? "La plateforme met trop de temps à répondre. Réessaie dans un instant."
+          : "Service de téléchargement vidéo injoignable. Réessaie plus tard.",
+        code: timedOut ? "timeout" : "network",
         ...(isAdmin ? { detail: String((err as Error)?.message || err) } : {}),
       },
-      { status: 503 },
+      { status: timedOut ? 504 : 503 },
     );
   }
 

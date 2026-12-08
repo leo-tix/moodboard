@@ -90,6 +90,9 @@ const BOT_WALL_TITLE_RES = [
   /^security check$/i,
   /^one moment, please/i,
   /^please wait/i,
+  // Mur de connexion Instagram (servi aux visiteurs non connectés, donc à
+  // notre serveur) — son titre n'a rien à voir avec la publication.
+  /^(login|connexion)\s*[•·-]\s*instagram$/i,
 ];
 
 function looksLikeBotWall(title: string): boolean {
@@ -171,6 +174,25 @@ export async function fetchLinkPreview(rawUrl: string): Promise<LinkMeta> {
 
 // ── YouTube ─────────────────────────────────────────────────────────────────
 
+/** Hôte YouTube (toutes variantes) — même si l'ID de vidéo n'est pas
+ *  lisible : permet à l'UI d'expliquer "lien YouTube non reconnu" au lieu
+ *  d'envoyer le lien au flux générique, qui le refuse. */
+export function isYouTubeHost(rawUrl: string): boolean {
+  let host: string;
+  try {
+    host = new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return (
+    host === "youtu.be" ||
+    host === "youtube.com" ||
+    host.endsWith(".youtube.com") ||
+    host === "youtube-nocookie.com" ||
+    host.endsWith(".youtube-nocookie.com")
+  );
+}
+
 export function parseYouTubeId(rawUrl: string): string | null {
   let u: URL;
   try {
@@ -182,8 +204,16 @@ export function parseYouTubeId(rawUrl: string): string | null {
   const idOk = (v: string | null): string | null => (v && /^[\w-]{11}$/.test(v) ? v : null);
 
   if (host === "youtu.be") return idOk(u.pathname.slice(1).split("/")[0]);
-  if (host === "youtube.com" || host === "m.youtube.com" || host === "youtube-nocookie.com") {
-    if (u.pathname === "/watch") return idOk(u.searchParams.get("v"));
+  // music.youtube.com (partage depuis l'appli YouTube Music) en plus des
+  // variantes déjà gérées — sinon le lien tombait dans le flux générique,
+  // qui refuse YouTube (400 "sous-flux dédié").
+  if (
+    host === "youtube.com" ||
+    host === "m.youtube.com" ||
+    host === "music.youtube.com" ||
+    host === "youtube-nocookie.com"
+  ) {
+    if (u.pathname === "/watch" || u.pathname === "/watch/") return idOk(u.searchParams.get("v"));
     const seg = u.pathname.split("/").filter(Boolean);
     if (seg[0] === "embed" || seg[0] === "shorts" || seg[0] === "v" || seg[0] === "live") return idOk(seg[1] ?? null);
   }

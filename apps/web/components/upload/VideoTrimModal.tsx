@@ -21,7 +21,181 @@ interface Ticket {
   maxUploadBytes: number;
 }
 
-type Phase = "idle" | "trimming" | "uploading" | "converting" | "error";
+// ─── Appels au worker VPS : erreurs lisibles, délai max, 2e essai ─────────
+// Exportés pour VideoLinkImportClient / YouTubeSectionPicker (même worker,
+// mêmes pièges) — rangés ici parce que c'est le seul module client commun
+// aux trois (lib/video/videoLink importe la base, inutilisable côté
+// navigateur).
+//
+// Avant (bug "import par lien instable") : `await res.json()` sans garde,
+// donc une page HTML Vercel/nginx (504, 413…) faisait planter le parsing et
+// tombait dans le catch générique "Erreur réseau — vérifie ta connexion",
+// alors que la connexion allait très bien. Et aucun délai max : un appel
+// au worker pouvait pendre indéfiniment, bouton bloqué sur "Téléchargement…".
+
+/** Délai max d'un appel navigateur → worker (téléchargement yt-dlp côté
+ *  worker borné à 180s, + marge pour le streaming de la réponse). */
+export const WORKER_FETCH_TIMEOUT_MS = 240_000;
+
+export class RemoteError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly status: number = 0,
+    /** Ligne brute (yt-dlp…) — à n'afficher qu'aux admins. */
+    readonly detail: string | null = null,
+    /** Vaut un 2e essai automatique (aléa réseau / extracteur). */
+    readonly retryable: boolean = false,
+  ) {
+    super(message);
+  }
+}
+
+// Codes du worker (apps/gif-worker/server.mjs, YTDLP_ERROR_RULES) pour
+// lesquels un 2e essai a de vraies chances de passer.
+const RETRYABLE_WORKER_CODES = new Set(["network", "timeout", "unknown", "rate_limited"]);
+
+export async function readJsonSafe<T>(res: Response): Promise<T | null> {
+  return (await res.json().catch(() => null)) as T | null;
+}
+
+/** Message quand la réponse n'a pas de corps JSON exploitable (page HTML
+ *  d'erreur du proxy/de Vercel) — on se fie au seul code HTTP. */
+export function httpFallbackMessage(status: number): string {
+  if (status === 401) return "Session expirée — recharge la page et reconnecte-toi.";
+  if (status === 413) return "Fichier trop lourd pour le serveur.";
+  if (status === 429) return "Trop de requêtes — réessaie dans quelques minutes.";
+  if (status === 504) return "Le serveur a mis trop de temps à répondre. Réessaie.";
+  if (status === 502 || status === 503) return "Service momentanément indisponible. Réessaie dans un instant.";
+  return `Erreur du serveur (HTTP ${status}). Réessaie.`;
+}
+
+interface WorkerErrorBody {
+  error?: string;
+  message?: string;
+  detail?: string;
+}
+
+/** Transforme une réponse d'erreur du worker en RemoteError. Le `message`
+ *  du worker est désormais en français et destiné à l'utilisateur : on le
+ *  préfère à tout le reste ; `detail` (ligne yt-dlp brute) reste à part. */
+export async function workerErrorFromResponse(res: Response): Promise<RemoteError> {
+  const body = await readJsonSafe<WorkerErrorBody>(res);
+  const code = body?.error || `http_${res.status}`;
+  // Certaines réponses historiques mettent la phrase directement dans
+  // `error` (ex. 422 "GIF trop volumineux" de /convert).
+  const sentence = body?.error && /\s/.test(body.error) ? body.error : null;
+  const message = body?.message || sentence || httpFallbackMessage(res.status);
+  // Sans JSON (proxy en 502/504) : aléa d'infrastructure, ça vaut un essai.
+  const retryable = body ? RETRYABLE_WORKER_CODES.has(code) : res.status >= 500;
+  return new RemoteError(message, code, res.status, body?.detail ?? null, retryable);
+}
+
+/** fetch + lecture du corps sous un délai max, annulable (démontage). */
+export async function fetchWorkerBlob(
+  url: string,
+  init: RequestInit,
+  { signal, timeoutMs = WORKER_FETCH_TIMEOUT_MS }: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<{ blob: Blob; contentType: string | null }> {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
+  const onAbort = () => ctrl.abort();
+  if (signal?.aborted) ctrl.abort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    if (!res.ok) throw await workerErrorFromResponse(res);
+    const blob = await res.blob();
+    return { blob, contentType: res.headers.get("content-type") };
+  } catch (e) {
+    if (e instanceof RemoteError) throw e;
+    if (timedOut) {
+      throw new RemoteError(
+        "Le téléchargement a pris trop de temps (plus de 4 min). Réessaie, ou choisis une vidéo plus courte.",
+        "client_timeout",
+      );
+    }
+    if (signal?.aborted) throw new RemoteError("Import annulé.", "aborted");
+    // TypeError de fetch : connexion coupée, worker injoignable, CORS sur
+    // une page d'erreur du proxy… — souvent passager.
+    throw new RemoteError(
+      "Connexion au serveur de téléchargement interrompue. Réessaie dans un instant.",
+      "network",
+      0,
+      null,
+      true,
+    );
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new RemoteError("Import annulé.", "aborted"));
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(t); reject(new RemoteError("Import annulé.", "aborted")); }, { once: true });
+  });
+}
+
+export interface WorkerTicketLike {
+  url: string;
+  token: string;
+  expiresAt?: number;
+}
+
+/** Appel /fetch-url ou /fetch-url-section avec UN 2e essai automatique si
+ *  le worker répond network/timeout/unknown/rate_limited (ou si la
+ *  connexion casse) — ces échecs sont souvent intermittents côté
+ *  plateforme. Ticket redemandé s'il expire bientôt (TTL 5 min). */
+export async function fetchVideoWithRetry<T extends WorkerTicketLike>(
+  getTicket: () => Promise<T>,
+  buildBody: (ticket: T) => unknown,
+  signal?: AbortSignal,
+): Promise<{ ticket: T; blob: Blob; contentType: string | null }> {
+  let ticket = await getTicket();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const out = await fetchWorkerBlob(
+        ticket.url,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${ticket.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify(buildBody(ticket)),
+        },
+        { signal },
+      );
+      return { ticket, ...out };
+    } catch (e) {
+      if (attempt > 0 || !(e instanceof RemoteError) || !e.retryable) throw e;
+      // Limitation de débit : on laisse un peu plus d'air avant de retenter.
+      await sleep(e.code === "rate_limited" ? 5000 : 1500, signal);
+      if (!ticket.expiresAt || ticket.expiresAt * 1000 - Date.now() < 60_000) ticket = await getTicket();
+    }
+  }
+}
+
+// Codes d'erreur de /convert (apps/gif-worker) → message utilisateur. Ici
+// on NE préfère PAS `message` : pour conversion_failed/upload c'est la
+// sortie brute ffmpeg/multer, en anglais.
+function convertErrorMessage(status: number, body: WorkerErrorBody | null, maxDurationS: number): string {
+  switch (body?.error) {
+    case "too_long": return `Intervalle trop long (max ${maxDurationS}s).`;
+    case "bad_end":
+    case "bad_start": return "Passage invalide — vérifie le début et la fin.";
+    case "conversion_failed": return "La conversion a échoué sur le serveur (vidéo illisible ou format exotique ?). Essaie un autre passage.";
+    case "upload": return "L'envoi de la vidéo a été refusé ou interrompu (fichier trop lourd ?).";
+    case "no_file": return "Le serveur n'a reçu aucune vidéo. Réessaie.";
+    case "unauthorized": return "Autorisation expirée — relance la conversion.";
+  }
+  if (body?.message) return body.message;
+  if (body?.error && /\s/.test(body.error)) return body.error; // 422 "GIF trop volumineux…"
+  return httpFallbackMessage(status);
+}
+
+type Phase = "idle" | "starting" | "trimming" | "uploading" | "converting" | "error";
 
 // Au-delà de ce poids, ça vaut le coup de recadrer EN LOCAL avant d'envoyer
 // (retour utilisateur 2026-10-16 : "n'envoyer sur le serveur que le segment
@@ -99,9 +273,14 @@ async function recordSegmentClientSide(
     return null;
   }
 
+  // Garde-fou : si la lecture cale (onglet passé en arrière-plan sur
+  // mobile → rAF suspendu, flux qui ne charge plus), on n'attend pas
+  // indéfiniment — on arrête l'enregistrement avec ce qu'on a.
+  const deadline = Date.now() + (end - start) * 1000 + 5000;
   await new Promise<void>((resolve) => {
+    const safety = setTimeout(resolve, deadline - Date.now());
     const tick = () => {
-      if (video.currentTime >= end || video.ended) { resolve(); return; }
+      if (video.currentTime >= end || video.ended || Date.now() > deadline) { clearTimeout(safety); resolve(); return; }
       onProgress(Math.max(0, Math.min(100, Math.round(((video.currentTime - start) / (end - start)) * 100))));
       requestAnimationFrame(tick);
     };
@@ -118,6 +297,13 @@ async function recordSegmentClientSide(
 // de 100% d'envoi, plus aucun octet ne transite : la conversion ffmpeg
 // tourne côté serveur sans retour chiffrable, d'où la phase "converting"
 // (indéterminée) plutôt qu'un pourcentage inventé.
+// Délai max de la CONVERSION une fois la vidéo envoyée (ffmpeg borné à 90s
+// côté worker, + file d'attente) — sans lui, une réponse perdue laissait le
+// bouton sur "Conversion…" indéfiniment. L'envoi lui-même n'est pas borné :
+// sur une connexion mobile lente, une grosse vidéo peut légitimement
+// prendre plusieurs minutes.
+const CONVERT_TIMEOUT_MS = 180_000;
+
 function uploadWithProgress(
   ticket: Ticket,
   file: File,
@@ -125,6 +311,7 @@ function uploadWithProgress(
   end: number,
   onProgress: (pct: number) => void,
   onUploaded: () => void,
+  xhrRef: { current: XMLHttpRequest | null },
 ): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const fd = new FormData();
@@ -133,30 +320,59 @@ function uploadWithProgress(
     fd.append("end", String(end));
 
     const xhr = new XMLHttpRequest();
+    xhrRef.current = xhr;
+    const t0 = Date.now();
     xhr.open("POST", ticket.url);
     xhr.setRequestHeader("Authorization", `Bearer ${ticket.token}`);
     xhr.responseType = "blob";
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
     };
-    xhr.upload.onload = () => { onProgress(100); onUploaded(); };
+    xhr.upload.onload = () => {
+      onProgress(100);
+      onUploaded();
+      // xhr.timeout est modifiable après send() et se mesure depuis le
+      // début de la requête : on n'arme le délai qu'à partir de la fin de
+      // l'envoi, pour ne borner que la conversion.
+      xhr.timeout = Date.now() - t0 + CONVERT_TIMEOUT_MS;
+    };
     xhr.onload = async () => {
+      xhrRef.current = null;
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(xhr.response as Blob);
         return;
       }
-      let message = "Échec de la conversion.";
+      let body: WorkerErrorBody | null = null;
       try {
-        const body = JSON.parse(await (xhr.response as Blob).text());
-        if (body.error === "too_long") message = `Intervalle trop long (max ${ticket.maxDurationS}s).`;
-        else if (body.error) message = body.error;
-      } catch { /* corps non-JSON — message générique */ }
-      reject(new Error(message));
+        body = JSON.parse(await (xhr.response as Blob).text());
+      } catch { /* page HTML du proxy (413, 504…) — on se fie au code HTTP */ }
+      reject(new Error(convertErrorMessage(xhr.status, body, ticket.maxDurationS)));
     };
-    xhr.onerror = () => reject(new Error("Erreur réseau."));
+    xhr.ontimeout = () => {
+      xhrRef.current = null;
+      reject(new Error("La conversion a pris trop de temps. Réessaie avec un passage plus court."));
+    };
+    xhr.onabort = () => { xhrRef.current = null; reject(new Error("Conversion annulée.")); };
+    xhr.onerror = () => {
+      xhrRef.current = null;
+      reject(new Error("Connexion au serveur de conversion interrompue. Vérifie ta connexion et réessaie."));
+    };
     xhr.send(fd);
   });
 }
+
+// Détection de capacité (pas de reniflage d'UA) : Safari iOS n'a pas
+// HTMLMediaElement.captureStream → recadrage local impossible, on envoie
+// le fichier entier et c'est le worker qui recadre.
+function canTrimLocally(): boolean {
+  if (typeof document === "undefined" || typeof MediaRecorder === "undefined") return false;
+  const v = document.createElement("video") as VideoElementWithCapture;
+  return typeof v.captureStream === "function";
+}
+
+// Au-delà, prévenir : sur téléphone, garder une vidéo de cette taille en
+// mémoire puis l'envoyer est lent et peut échouer faute de mémoire.
+const HUGE_FILE_WARN_BYTES = 300 * 1024 * 1024;
 
 // Format mm:ss.s <-> secondes, pour les champs de saisie précise (retour
 // utilisateur 2026-10-16 : poignées peu précises sur vidéo longue).
@@ -180,11 +396,17 @@ export function VideoTrimModal({
   file,
   onCancel,
   onConverted,
+  initialStart,
+  initialEnd,
 }: {
   file: File;
   onCancel: () => void;
   /** GIF résultant, prêt à être traité comme un fichier importé classique. */
   onConverted: (gifFile: File) => void;
+  /** Fenêtre de trim initiale (s) — ex. section YouTube téléchargée avec
+   *  une marge : on ouvre sur le passage réellement choisi, pas sur 0. */
+  initialStart?: number;
+  initialEnd?: number;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [url, setUrl] = useState<string | null>(null);
@@ -203,7 +425,17 @@ export function VideoTrimModal({
   const [error, setError] = useState<string | null>(null);
   const [maxDurationS, setMaxDurationS] = useState(15);
   const [maxUploadBytes, setMaxUploadBytes] = useState(150 * 1024 * 1024);
-  const busy = phase === "trimming" || phase === "uploading" || phase === "converting";
+  // "starting" (récupération du ticket) compte comme occupé : avant, la
+  // phase restait "idle" pendant ce premier await, et un double tap sur
+  // « Convertir » lançait deux conversions en parallèle.
+  const busy = phase === "starting" || phase === "trimming" || phase === "uploading" || phase === "converting";
+  const inFlight = useRef(false);
+  const xhrRef = useRef<XMLHttpRequest | null>(null);
+  // Vidéo illisible par le navigateur (codec HEVC/ProRes sur Chrome, etc.) :
+  // sans <video onError>, loadedmetadata ne venait jamais → durée 0,
+  // « Convertir » grisé, aucune explication.
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [localTrim] = useState(canTrimLocally);
 
   useEffect(() => {
     const u = URL.createObjectURL(file);
@@ -211,15 +443,19 @@ export function VideoTrimModal({
     return () => URL.revokeObjectURL(u);
   }, [file]);
 
+  // Modale fermée en pleine conversion : on coupe l'envoi au lieu de
+  // laisser un upload orphelin consommer la bande passante mobile.
+  useEffect(() => () => { xhrRef.current?.abort(); }, []);
+
   // Récupère les limites tôt (avant même la conversion) pour les refléter
   // dans les curseurs — évite de laisser l'utilisateur régler un intervalle
   // que le serveur refusera de toute façon.
   useEffect(() => {
     fetch("/api/gif/ticket")
-      .then((r) => r.json())
-      .then((t: Partial<Ticket>) => {
-        if (t.maxDurationS) setMaxDurationS(t.maxDurationS);
-        if (t.maxUploadBytes) setMaxUploadBytes(t.maxUploadBytes);
+      .then((r) => (r.ok ? readJsonSafe<Partial<Ticket>>(r) : null))
+      .then((t) => {
+        if (t?.maxDurationS) setMaxDurationS(t.maxDurationS);
+        if (t?.maxUploadBytes) setMaxUploadBytes(t.maxUploadBytes);
       })
       .catch(() => {});
   }, []);
@@ -229,9 +465,24 @@ export function VideoTrimModal({
     if (!v) return;
     const d = v.duration || 0;
     setDuration(d);
-    setStart(0);
-    setEnd(Math.min(d, maxDurationS));
-    setCurrentTime(0);
+    setVideoError(null);
+    // Fenêtre initiale imposée (section YouTube avec marge) si fournie,
+    // sinon début de la vidéo — toujours bornée à la durée et au max.
+    const s = initialStart !== undefined ? Math.min(Math.max(0, initialStart), Math.max(0, d - 0.2)) : 0;
+    const wanted = initialEnd !== undefined && initialEnd > s ? initialEnd : s + maxDurationS;
+    const e = Math.min(d, wanted, s + maxDurationS);
+    setStart(s);
+    setEnd(e);
+    setCurrentTime(s);
+    // iOS : on ne peut positionner currentTime qu'une fois les métadonnées
+    // chargées — c'est le cas ici.
+    if (s > 0) v.currentTime = s;
+  };
+
+  const onVideoError = () => {
+    setVideoError(
+      "Ton navigateur ne sait pas lire cette vidéo (format ou codec non pris en charge) : impossible de choisir le passage. Essaie depuis un autre navigateur, ou une version MP4 (H.264) de la vidéo.",
+    );
   };
 
   // Boucle de prévisualisation : lecture confinée à [start, end], pilotée en
@@ -355,19 +606,30 @@ export function VideoTrimModal({
   };
 
   const confirm = async () => {
+    // Garde synchrone (ref, pas state) : deux taps rapprochés arrivent avant
+    // le re-rendu qui grise le bouton.
+    if (inFlight.current) return;
+    inFlight.current = true;
     setError(null);
+    setPhase("starting");
     try {
-      const ticketRes = await fetch("/api/gif/ticket");
-      const ticket = (await ticketRes.json()) as Ticket & { error?: string };
-      if (!ticketRes.ok || !ticket.url || !ticket.token) {
-        throw new Error(ticket.error || "Service de conversion indisponible.");
+      let ticketRes: Response;
+      try {
+        ticketRes = await fetch("/api/gif/ticket");
+      } catch {
+        throw new Error("Connexion impossible — vérifie ta connexion et réessaie.");
       }
+      const ticket = await readJsonSafe<Ticket & { error?: string }>(ticketRes);
+      if (!ticketRes.ok || !ticket?.url || !ticket.token) {
+        throw new Error(ticket?.error || (ticketRes.ok ? "Service de conversion indisponible." : httpFallbackMessage(ticketRes.status)));
+      }
+      const ticketMaxS = ticket.maxDurationS || maxDurationS;
 
       let uploadFile: File = file;
       let uploadStart = start;
       let uploadEnd = end;
 
-      if (file.size > CLIENT_TRIM_MIN_SIZE && videoRef.current) {
+      if (file.size > CLIENT_TRIM_MIN_SIZE && videoRef.current && localTrim) {
         setPhase("trimming");
         setUploadPct(0);
         const segment = await recordSegmentClientSide(videoRef.current, start, end, setUploadPct).catch(() => null);
@@ -376,7 +638,10 @@ export function VideoTrimModal({
           // Petite marge : le minutage de l'enregistrement n'est pas à la
           // milliseconde près, et le serveur retaille de toute façon.
           uploadStart = 0;
-          uploadEnd = end - start + 0.5;
+          // …mais jamais au-delà du max du worker : avec une fenêtre de
+          // 15s pile, 15.5s était refusé en "too_long" (bug constaté sur
+          // les fichiers > 20 Mo, seuls à passer par ce chemin).
+          uploadEnd = Math.min(end - start + 0.5, ticketMaxS);
         }
         // Si l'enregistrement a échoué (API indisponible, navigateur trop
         // ancien…), uploadFile reste le fichier original — repli silencieux
@@ -393,14 +658,21 @@ export function VideoTrimModal({
         ticket, uploadFile, uploadStart, uploadEnd,
         setUploadPct,
         () => setPhase("converting"),
+        xhrRef,
       );
       const gifFile = new File([blob], file.name.replace(/\.[^.]+$/, "") + ".gif", { type: "image/gif" });
+      setPhase("idle");
       onConverted(gifFile);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Erreur réseau.");
+      setError(err instanceof Error ? err.message : "Erreur inattendue. Réessaie.");
       setPhase("error");
+    } finally {
+      inFlight.current = false;
     }
   };
+
+  const tooBigForDevice = file.size > maxUploadBytes && !localTrim;
+  const hugeFile = file.size > HUGE_FILE_WARN_BYTES;
 
   const fmt = (s: number) => `${s.toFixed(1)}s`;
   const fmtSize = (bytes: number) =>
@@ -411,15 +683,20 @@ export function VideoTrimModal({
   if (typeof document === "undefined") return null;
 
   return createPortal(
-    <div className="fixed inset-0 z-[95] bg-black/90 flex flex-col">
-      <div className="flex items-center justify-between px-4 py-3 flex-shrink-0 gap-2">
+    // Mobile : hauteur 100dvh (pas 100vh, qui inclut la barre d'URL iOS et
+    // cachait le bas de la modale), défilable si l'écran est trop court, et
+    // marges de zone sûre (encoche en haut, barre d'accueil iOS en bas).
+    <div className="fixed inset-x-0 top-0 h-[100dvh] z-[95] bg-black/90 flex flex-col overflow-y-auto overscroll-contain">
+      <div className="flex items-center justify-between px-4 py-3 pt-[calc(0.75rem+env(safe-area-inset-top))] flex-shrink-0 gap-2">
         <button onClick={onCancel} disabled={busy} className="w-9 h-9 flex items-center justify-center rounded-full bg-white/10 text-white/90 hover:bg-white/20 disabled:opacity-50 transition-colors flex-shrink-0" aria-label="Annuler">
           <X size={18} strokeWidth={2} />
         </button>
         <p className="text-sm font-medium text-white/90 truncate flex items-center gap-1.5"><Film size={14} strokeWidth={2} /> Vidéo → GIF</p>
-        <button onClick={confirm} disabled={busy || duration === 0} className="flex items-center gap-1.5 px-4 py-2 rounded-full bg-white text-black text-sm font-medium disabled:opacity-40 transition-opacity flex-shrink-0">
+        <button onClick={confirm} disabled={busy || duration === 0 || !!videoError || tooBigForDevice} className="flex items-center gap-1.5 px-4 py-2 rounded-full bg-white text-black text-sm font-medium disabled:opacity-40 transition-opacity flex-shrink-0">
           {busy ? <Loader2 size={15} className="animate-spin" /> : null}
-          {phase === "trimming"
+          {phase === "starting"
+            ? "Préparation…"
+            : phase === "trimming"
             ? `Préparation… ${uploadPct}%`
             : phase === "uploading"
               ? `Envoi… ${uploadPct}%`
@@ -443,18 +720,27 @@ export function VideoTrimModal({
           )}
         </div>
       )}
-      <div className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-hidden">
-        <div className="relative inline-block max-w-full max-h-[60vh]">
+      <div className="flex-1 min-h-[30dvh] flex items-center justify-center p-4 overflow-hidden">
+        <div className="relative inline-block max-w-full max-h-[45dvh] sm:max-h-[60vh]">
           {url && (
             <video
               ref={videoRef}
               src={url}
               onLoadedMetadata={onLoadedMetadata}
+              onError={onVideoError}
               onPause={() => setPlaying(false)}
+              // playsInline + muted : sinon iOS ouvre le lecteur plein écran
+              // et/ou ne déclenche jamais loadedmetadata.
               playsInline
               muted
-              className="block max-w-full max-h-[60vh]"
+              preload="metadata"
+              className="block max-w-full max-h-[45dvh] sm:max-h-[60vh]"
             />
+          )}
+          {videoError && (
+            <div className="absolute inset-0 flex items-center justify-center bg-black/70 p-4 text-center text-xs text-red-300">
+              {videoError}
+            </div>
           )}
           {duration > 0 && (
             <button
@@ -469,7 +755,7 @@ export function VideoTrimModal({
                 </span>
               )}
               {playing && (
-                <span className="w-14 h-14 rounded-full bg-black/40 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity">
+                <span className="w-14 h-14 rounded-full bg-black/40 flex items-center justify-center opacity-0 hover:opacity-100 [@media(hover:none)]:opacity-60 transition-opacity">
                   <Pause size={22} className="text-white" />
                 </span>
               )}
@@ -505,7 +791,7 @@ export function VideoTrimModal({
               2026-10-16 : repérer un moment avant de fixer le trim dessus).
               Rangée séparée plutôt que superposée à la piste ci-dessus :
               évite tout conflit de geste avec les poignées de trim. */}
-          <div className="relative h-5 mt-1">
+          <div className="relative h-8 mt-1">
             <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 h-0.5 rounded-full bg-white/10 pointer-events-none" />
             <input
               type="range"
@@ -523,10 +809,13 @@ export function VideoTrimModal({
           {/* Saisie précise mm:ss.s + ajustement fin — synchronisés avec les
               poignées ci-dessus (retour utilisateur 2026-10-16 : poignées
               peu précises sur vidéo longue). */}
-          <div className="flex items-center justify-between gap-2 mt-3">
+          {/* Sur téléphone (< 640px), les deux groupes et « Revoir » passent
+              sur des lignes séparées : en une seule ligne ils débordaient à
+              375px. Boutons de 32px au doigt, 24px à la souris. */}
+          <div className="flex flex-wrap items-center justify-center sm:justify-between gap-2 mt-3">
             <div className="flex items-center gap-1">
-              <button type="button" disabled={busy} onClick={() => onChangeStart(start - 1)} className="w-6 h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">-1</button>
-              <button type="button" disabled={busy} onClick={() => onChangeStart(start - 0.1)} className="w-6 h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">-.1</button>
+              <button type="button" disabled={busy} onClick={() => onChangeStart(start - 1)} className="w-8 h-8 sm:w-6 sm:h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">-1</button>
+              <button type="button" disabled={busy} onClick={() => onChangeStart(start - 0.1)} className="w-8 h-8 sm:w-6 sm:h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">-.1</button>
               <input
                 type="text"
                 inputMode="decimal"
@@ -539,22 +828,22 @@ export function VideoTrimModal({
                 className="w-16 text-center text-[11px] tabular-nums bg-white/10 rounded-md py-1 text-white outline-none focus:bg-white/20 disabled:opacity-40"
                 aria-label="Début précis (mm:ss.s)"
               />
-              <button type="button" disabled={busy} onClick={() => onChangeStart(start + 0.1)} className="w-6 h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">+.1</button>
-              <button type="button" disabled={busy} onClick={() => onChangeStart(start + 1)} className="w-6 h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">+1</button>
+              <button type="button" disabled={busy} onClick={() => onChangeStart(start + 0.1)} className="w-8 h-8 sm:w-6 sm:h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">+.1</button>
+              <button type="button" disabled={busy} onClick={() => onChangeStart(start + 1)} className="w-8 h-8 sm:w-6 sm:h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">+1</button>
             </div>
 
             <button
               type="button"
               onClick={reviewSegment}
               disabled={busy || reviewing}
-              className="flex-shrink-0 px-2.5 py-1 rounded-full bg-white/10 text-white/80 text-[11px] disabled:opacity-40 hover:bg-white/20 transition-colors"
+              className="order-last sm:order-none flex-shrink-0 px-3 py-2 sm:px-2.5 sm:py-1 rounded-full bg-white/10 text-white/80 text-[11px] disabled:opacity-40 hover:bg-white/20 transition-colors"
             >
               Revoir le passage
             </button>
 
             <div className="flex items-center gap-1">
-              <button type="button" disabled={busy} onClick={() => onChangeEnd(end - 1)} className="w-6 h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">-1</button>
-              <button type="button" disabled={busy} onClick={() => onChangeEnd(end - 0.1)} className="w-6 h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">-.1</button>
+              <button type="button" disabled={busy} onClick={() => onChangeEnd(end - 1)} className="w-8 h-8 sm:w-6 sm:h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">-1</button>
+              <button type="button" disabled={busy} onClick={() => onChangeEnd(end - 0.1)} className="w-8 h-8 sm:w-6 sm:h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">-.1</button>
               <input
                 type="text"
                 inputMode="decimal"
@@ -567,8 +856,8 @@ export function VideoTrimModal({
                 className="w-16 text-center text-[11px] tabular-nums bg-white/10 rounded-md py-1 text-white outline-none focus:bg-white/20 disabled:opacity-40"
                 aria-label="Fin précise (mm:ss.s)"
               />
-              <button type="button" disabled={busy} onClick={() => onChangeEnd(end + 0.1)} className="w-6 h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">+.1</button>
-              <button type="button" disabled={busy} onClick={() => onChangeEnd(end + 1)} className="w-6 h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">+1</button>
+              <button type="button" disabled={busy} onClick={() => onChangeEnd(end + 0.1)} className="w-8 h-8 sm:w-6 sm:h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">+.1</button>
+              <button type="button" disabled={busy} onClick={() => onChangeEnd(end + 1)} className="w-8 h-8 sm:w-6 sm:h-6 rounded-full bg-white/10 text-white/80 text-[10px] disabled:opacity-40">+1</button>
             </div>
           </div>
         </div>
@@ -613,11 +902,26 @@ export function VideoTrimModal({
           background: #fbbf24;
           box-shadow: 0 0 0 1px rgba(0,0,0,0.4);
         }
+        /* Écran tactile : pastille plus grosse, attrapable au doigt. */
+        @media (pointer: coarse) {
+          input.playhead-range::-webkit-slider-thumb { width: 20px; height: 20px; margin-top: -9px; }
+          input.playhead-range::-moz-range-thumb { width: 20px; height: 20px; }
+        }
       `}</style>
 
       {error && (
         <p className="flex-shrink-0 text-center text-[11px] text-red-400 pb-2 px-4">{error}</p>
       )}
+      {tooBigForDevice ? (
+        <p className="flex-shrink-0 text-center text-[11px] text-red-400 pb-2 px-4">
+          Vidéo trop lourde ({fmtSize(file.size)}, max {fmtSize(maxUploadBytes)}) et ce navigateur ne sait pas
+          la recadrer sur l&apos;appareil — choisis une vidéo plus légère.
+        </p>
+      ) : hugeFile && !busy ? (
+        <p className="flex-shrink-0 text-center text-[11px] text-amber-300/90 pb-2 px-4">
+          Vidéo très lourde ({fmtSize(file.size)}) : l&apos;envoi peut être long, surtout sur téléphone.
+        </p>
+      ) : null}
       <p className="flex-shrink-0 text-center text-[11px] text-white/60 pb-[calc(1rem+env(safe-area-inset-bottom))] px-4">
         {phase === "trimming"
           ? "Préparation du passage sur l'appareil — pour n'envoyer que le segment, pas toute la vidéo…"

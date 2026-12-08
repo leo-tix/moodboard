@@ -3,6 +3,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { RangeScrubber } from "./RangeScrubber";
+import { RemoteError, fetchVideoWithRetry, httpFallbackMessage, readJsonSafe } from "./VideoTrimModal";
 
 // Sous-flux YouTube dédié (#7) : contrairement à TikTok/Instagram (vidéos
 // déjà courtes, cf. VideoLinkImportClient), une vidéo YouTube peut être
@@ -18,6 +19,7 @@ import { RangeScrubber } from "./RangeScrubber";
 interface SectionTicket {
   url: string;
   token: string;
+  expiresAt?: number;
   platform: "youtube";
   sourceLabel: string;
   sourceUrl: string;
@@ -33,6 +35,11 @@ export interface YouTubeSectionResult {
   file: File;
   sourceLabel: string;
   sourceUrl: string;
+  /** Passage choisi, en secondes DANS le fichier téléchargé (qui commence
+   *  ~3s plus tôt, cf. SECTION_PADDING_S) — pour ouvrir VideoTrimModal
+   *  directement dessus au lieu de 0. */
+  initialStart: number;
+  initialEnd: number;
 }
 
 // ─── Minimal typings for the official IFrame Player API (injected globally,
@@ -142,6 +149,10 @@ export function YouTubeSectionPicker({
   const endFocused = useRef(false);
   const [downloading, setDownloading] = useState(false);
   const [maxSectionDurationS, setMaxSectionDurationS] = useState(90);
+  // Téléchargement annulé si le composant disparaît (lien effacé, page
+  // quittée) — sinon le worker continuait de télécharger dans le vide.
+  const abortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   // Charge l'API IFrame officielle (une seule fois par page) puis instancie
   // le lecteur. En cas d'échec (script bloqué, réseau…), on retombe sur les
@@ -154,7 +165,9 @@ export function YouTubeSectionPicker({
         if (cancelled || !containerRef.current || !window.YT) return;
         playerRef.current = new window.YT.Player(containerRef.current, {
           videoId,
-          playerVars: { modestbranding: 1, rel: 0 },
+          // playsinline : sans lui, iOS bascule le lecteur en plein écran
+          // natif à la lecture, et on perd la piste de sélection.
+          playerVars: { modestbranding: 1, rel: 0, playsinline: 1 },
           events: {
             onReady: (e) => {
               if (cancelled) return;
@@ -243,47 +256,80 @@ export function YouTubeSectionPicker({
   const handleDownload = async () => {
     if (downloading || tooLong || sectionLength <= 0) return;
     setDownloading(true);
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    let isAdmin = false;
+    // Erreur venue de la route ticket : son `detail` est déjà filtré
+    // (admins seulement) côté serveur.
+    let ticketFailed = false;
+    // Plage figée au clic : l'utilisateur peut toucher aux poignées pendant
+    // le téléchargement, la section reçue correspond à CELLE-CI.
+    const wantedStart = start;
+    const wantedEnd = end;
     try {
-      const ticketRes = await fetch("/api/video-link/section-ticket", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, start, end }),
-      });
-      const ticket = (await ticketRes.json()) as Partial<SectionTicket> & { error?: string; detail?: string };
-      if (!ticketRes.ok || !ticket.url || !ticket.token) {
-        if (ticket.maxSectionDurationS) setMaxSectionDurationS(ticket.maxSectionDurationS);
-        onError(ticket.error || "Import impossible.", ticket.detail ?? null);
-        return;
-      }
+      const getTicket = async (): Promise<SectionTicket> => {
+        let ticketRes: Response;
+        try {
+          ticketRes = await fetch("/api/video-link/section-ticket", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url, start: wantedStart, end: wantedEnd }),
+            signal: ctrl.signal,
+          });
+        } catch {
+          throw new RemoteError("Connexion impossible — vérifie ta connexion et réessaie.", "network");
+        }
+        // Corps lu sans planter : une page HTML Vercel (504…) donnait avant
+        // "Erreur réseau — vérifie ta connexion", à tort.
+        const ticket = await readJsonSafe<Partial<SectionTicket> & { error?: string; code?: string; detail?: string }>(ticketRes);
+        if (!ticketRes.ok || !ticket?.url || !ticket.token) {
+          if (ticket?.maxSectionDurationS) setMaxSectionDurationS(ticket.maxSectionDurationS);
+          ticketFailed = true;
+          throw new RemoteError(
+            ticket?.error || (ticketRes.ok ? "Import impossible." : httpFallbackMessage(ticketRes.status)),
+            ticket?.code || "ticket",
+            ticketRes.status,
+            ticket?.detail ?? null,
+          );
+        }
+        isAdmin = Boolean(ticket.isAdmin);
+        return ticket as SectionTicket;
+      };
 
       // Le serveur a pu ajuster start/end (marge pour l'affinage ensuite,
       // cf. section-ticket/route.ts) — on utilise SA plage, pas la nôtre.
-      const videoRes = await fetch(ticket.url, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${ticket.token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ url, start: ticket.start, end: ticket.end }),
-      });
-      if (!videoRes.ok) {
-        const errBody = (await videoRes.json().catch(() => ({}))) as { error?: string; message?: string };
-        onError(
-          "Téléchargement de la section échoué (lien privé, géo-bloqué, ou passage indisponible).",
-          ticket.isAdmin ? errBody.message || errBody.error || null : null,
-        );
-        return;
-      }
+      const { ticket, blob } = await fetchVideoWithRetry(
+        getTicket,
+        (t) => ({ url, start: t.start, end: t.end }),
+        ctrl.signal,
+      );
 
-      const blob = await videoRes.blob();
       const file = new File([blob], "youtube-section.mp4", { type: blob.type || "video/mp4" });
-      onDownloaded({ file, sourceLabel: ticket.sourceLabel!, sourceUrl: ticket.sourceUrl! });
-    } catch {
-      onError("Erreur réseau — vérifie ta connexion.", null);
+      const offset = Math.max(0, wantedStart - ticket.start);
+      onDownloaded({
+        file,
+        sourceLabel: ticket.sourceLabel,
+        sourceUrl: ticket.sourceUrl,
+        initialStart: offset,
+        initialEnd: offset + (wantedEnd - wantedStart),
+      });
+    } catch (e) {
+      if (ctrl.signal.aborted) return; // démonté : plus personne à prévenir
+      if (e instanceof RemoteError) {
+        // Message du worker (français, sans risque) pour tout le monde ;
+        // ligne yt-dlp brute réservée aux admins.
+        onError(e.message, isAdmin || ticketFailed ? e.detail : null);
+      } else {
+        onError("Erreur inattendue pendant le téléchargement. Réessaie.", null);
+      }
     } finally {
+      if (abortRef.current === ctrl) abortRef.current = null;
       setDownloading(false);
     }
   };
 
   const fieldClass =
-    "w-16 text-center text-[11px] tabular-nums bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-md py-1 text-[var(--text-primary)] outline-none focus:border-[var(--border-default)] disabled:opacity-40";
+    "w-16 text-center text-[11px] tabular-nums bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-md py-2 sm:py-1 text-[var(--text-primary)] outline-none focus:border-[var(--border-default)] disabled:opacity-40";
 
   return (
     <div className="space-y-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
@@ -317,13 +363,16 @@ export function YouTubeSectionPicker({
         disabled={!playerReady || downloading}
       />
 
-      <div className="flex items-center justify-between gap-2">
+      {/* flex-wrap : à 375px de large les deux groupes tiennent en général
+          sur une ligne, mais on les laisse passer à la ligne plutôt que de
+          déborder sur les très petits écrans. */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={setStartHere}
             disabled={!playerReady || downloading}
-            className="px-2.5 py-1 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] disabled:opacity-40 hover:border-[var(--border-default)] transition-colors"
+            className="px-3 py-2 sm:px-2.5 sm:py-1 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] disabled:opacity-40 hover:border-[var(--border-default)] transition-colors"
           >
             Début ici
           </button>
@@ -358,7 +407,7 @@ export function YouTubeSectionPicker({
             type="button"
             onClick={setEndHere}
             disabled={!playerReady || downloading}
-            className="px-2.5 py-1 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] disabled:opacity-40 hover:border-[var(--border-default)] transition-colors"
+            className="px-3 py-2 sm:px-2.5 sm:py-1 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] disabled:opacity-40 hover:border-[var(--border-default)] transition-colors"
           >
             Fin ici
           </button>

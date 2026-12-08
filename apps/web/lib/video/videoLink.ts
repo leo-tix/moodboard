@@ -60,6 +60,7 @@ export function detectPlatform(rawUrl: string): VideoLinkPlatform {
     host === "youtube.com" ||
     host.endsWith(".youtube.com") ||
     host === "youtube-nocookie.com" ||
+    host.endsWith(".youtube-nocookie.com") ||
     host === "youtu.be"
   ) {
     return "youtube";

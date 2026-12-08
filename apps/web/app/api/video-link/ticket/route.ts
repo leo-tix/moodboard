@@ -24,6 +24,11 @@ import {
 // server-à-serveur avec le jeton statique partagé, jamais exposé au
 // navigateur).
 const TICKET_TTL_S = 300;
+const META_FETCH_TIMEOUT_MS = 45_000;
+
+// Appel /meta-url (jusqu'à 45s) + auth + quota : au-delà des 10-15s par
+// défaut d'une fonction Vercel.
+export const maxDuration = 60;
 
 interface YtDlpMeta {
   title?: string | null;
@@ -31,6 +36,7 @@ interface YtDlpMeta {
   approxBytes?: number | null;
   error?: string;
   message?: string;
+  detail?: string;
 }
 
 export async function POST(req: NextRequest) {
@@ -62,8 +68,15 @@ export async function POST(req: NextRequest) {
   // téléchargement complet géré ici (une vidéo YouTube peut être longue).
   const platform = detectPlatform(rawUrl);
   if (platform === "youtube") {
+    // Le client aiguille normalement YouTube vers le sélecteur de section ;
+    // on n'arrive ici que si l'identifiant de vidéo n'a pas pu être lu
+    // (lien de chaîne, playlist, format inconnu) — message actionnable.
     return NextResponse.json(
-      { error: "Les liens YouTube utilisent le sous-flux dédié (sélection de section avant téléchargement)." },
+      {
+        error:
+          "Lien YouTube non reconnu : colle le lien d'une vidéo précise (youtube.com/watch?v=…, youtu.be/…, ou /shorts/…), pas d'une chaîne ou d'une playlist.",
+        code: "youtube_unrecognized",
+      },
       { status: 400 },
     );
   }
@@ -88,30 +101,51 @@ export async function POST(req: NextRequest) {
 
   // Métadonnées AVANT tout téléchargement — rejet immédiat si la vidéo
   // source dépasse les plafonds, sans consommer de bande passante.
-  let meta: YtDlpMeta;
-  try {
+  //
+  // SAUF Instagram/TikTok : leurs vidéos sont courtes par nature, et ce
+  // pré-contrôle doublait l'extraction (une fois ici, une fois au
+  // téléchargement) — deux passages rapprochés suffisaient à déclencher
+  // limitation de débit et murs de connexion (bug "import par lien
+  // instable"). Le worker applique de toute façon lui-même durée et poids
+  // max (--match-filter / --max-filesize) au téléchargement.
+  let meta: YtDlpMeta = {};
+  if (platform !== "instagram" && platform !== "tiktok") try {
     const metaRes = await fetch(`${workerOrigin}/meta-url`, {
       method: "POST",
       headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
       body: JSON.stringify({ url: rawUrl }),
-      signal: AbortSignal.timeout(25_000),
+      // 45s : le worker s'autorise 30s (META_TIMEOUT) + une file d'attente
+      // dédiée ; couper à 25s comme avant faisait échouer des métadonnées
+      // qui seraient arrivées, avec un "service indisponible" trompeur.
+      signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS),
     });
-    meta = await metaRes.json().catch(() => ({}) as YtDlpMeta);
+    meta = ((await metaRes.json().catch(() => null)) ?? {}) as YtDlpMeta;
     if (!metaRes.ok) {
+      // Le worker classe désormais l'erreur (login_required, private,
+      // geo_blocked…) avec un message français destiné à l'utilisateur :
+      // on le relaie tel quel à TOUS, au lieu d'un message générique qui
+      // laissait croire à un lien cassé. `detail` (ligne yt-dlp brute)
+      // reste réservé aux admins.
       const friendly =
+        meta.message ||
         "Impossible de lire cette vidéo (lien invalide, privé, géo-bloqué, ou plateforme non prise en charge).";
+      const status = metaRes.status >= 400 && metaRes.status < 600 ? metaRes.status : 422;
       return NextResponse.json(
-        { error: friendly, ...(isAdmin && meta.message ? { detail: meta.message } : {}) },
-        { status: 422 },
+        { error: friendly, code: meta.error ?? null, ...(isAdmin && meta.detail ? { detail: meta.detail } : {}) },
+        { status },
       );
     }
   } catch (err) {
+    const timedOut = (err as Error)?.name === "TimeoutError" || (err as Error)?.name === "AbortError";
     return NextResponse.json(
       {
-        error: "Service de téléchargement vidéo indisponible. Réessaie plus tard.",
+        error: timedOut
+          ? "La plateforme met trop de temps à répondre. Réessaie dans un instant."
+          : "Service de téléchargement vidéo injoignable. Réessaie plus tard.",
+        code: timedOut ? "timeout" : "network",
         ...(isAdmin ? { detail: String((err as Error)?.message || err) } : {}),
       },
-      { status: 503 },
+      { status: timedOut ? 504 : 503 },
     );
   }
 

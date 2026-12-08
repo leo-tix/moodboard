@@ -110,7 +110,12 @@ export function RangeScrubber({
     const xPx = e.clientX - rect.left;
     const startPx = (startPct / 100) * rect.width;
     const endPx = (endPct / 100) * rect.width;
-    const HIT = 16;
+    // Au doigt, la zone de prise d'une poignée doit faire ≥ 44px de large
+    // (le doigt masque la poignée de 16px) ; à la souris 32px suffisent.
+    const HIT = e.pointerType === "touch" ? 22 : 16;
+    // Empêche iOS de démarrer une sélection / un défilement en parallèle
+    // du glissement (touch-none couvre le défilement, pas tout le reste).
+    e.preventDefault();
 
     let mode: DragMode;
     if (Math.abs(xPx - startPx) <= HIT && Math.abs(xPx - startPx) <= Math.abs(xPx - endPx)) {
@@ -132,7 +137,11 @@ export function RangeScrubber({
 
     const grabOffset = mode === "move" ? timeFromClientX(e.clientX) - start : 0;
     dragRef.current = { mode, grabOffset };
-    trackRef.current.setPointerCapture(e.pointerId);
+    try {
+      trackRef.current.setPointerCapture(e.pointerId);
+    } catch {
+      /* pointeur déjà relâché (tap très bref) — le glissement s'arrête simplement */
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
@@ -196,8 +205,11 @@ export function RangeScrubber({
       onPointerMove={handlePointerMove}
       onPointerUp={endDrag}
       onPointerCancel={endDrag}
+      onLostPointerCapture={() => { dragRef.current = null; }}
       className={cn(
-        "relative h-8 touch-none select-none",
+        // Piste plus haute sur écran tactile (cible ≥ 40px), touch-none pour
+        // que le glissement ne fasse pas défiler la page/la modale.
+        "relative h-8 [@media(pointer:coarse)]:h-10 touch-none select-none [-webkit-touch-callout:none]",
         disabled && "opacity-50 pointer-events-none",
       )}
     >
