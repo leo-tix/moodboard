@@ -46,7 +46,15 @@ function onPopState() {
 
 export function useBackToClose(open: boolean, onClose: () => void) {
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  // Entrée de CETTE instance, conservée entre un cleanup et un re-setup
+  // immédiats (React StrictMode en dev, remontage) : sans ça le cleanup lançait
+  // history.back() puis le setup repoussait une entrée — et le retour suivant
+  // quittait la page au lieu de fermer la modale (vu au test 2026-12-08).
+  const entryRef = useRef<(Entry & { timer?: ReturnType<typeof setTimeout> }) | null>(null);
 
   useEffect(() => {
     if (!open || typeof window === "undefined") return;
@@ -54,23 +62,43 @@ export function useBackToClose(open: boolean, onClose: () => void) {
       window.addEventListener("popstate", onPopState);
       installed = true;
     }
-    const entry: Entry = { close: () => onCloseRef.current(), popped: false, alive: true };
-    stack.push(entry);
-    // Pas d'URL → Next.js n'y voit pas une navigation (cf. docs « Native History API »).
-    window.history.pushState({ __modalBack: true }, "");
+    let entry = entryRef.current;
+    if (entry && entry.timer !== undefined) {
+      // Re-setup juste après un cleanup : on annule le retrait différé et on
+      // réutilise l'entrée d'historique déjà posée.
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+      entry.alive = true;
+      if (!stack.includes(entry)) stack.push(entry);
+    } else {
+      entry = { close: () => onCloseRef.current(), popped: false, alive: true };
+      entryRef.current = entry;
+      stack.push(entry);
+      // Pas d'URL → Next.js n'y voit pas une navigation (cf. docs « Native History API »).
+      window.history.pushState({ __modalBack: true }, "");
+    }
+    const current = entry;
 
     return () => {
-      entry.alive = false;
-      const i = stack.indexOf(entry);
+      current.alive = false;
+      const i = stack.indexOf(current);
       if (i !== -1) stack.splice(i, 1);
-      if (entry.popped) return;
-      // Fermeture par l'UI : on retire l'entrée qu'on a posée — SAUF si une vraie
-      // navigation a eu lieu entre-temps (l'entrée courante n'est plus la nôtre).
-      const state = window.history.state as { __modalBack?: boolean } | null;
-      if (state?.__modalBack) {
-        skipPops++;
-        window.history.back();
+      if (current.popped) {
+        entryRef.current = null;
+        return;
       }
+      // Fermeture par l'UI : retrait DIFFÉRÉ d'un tick (annulé si l'effet se
+      // ré-exécute aussitôt). On ne retire l'entrée que si c'est toujours la
+      // nôtre — pas si une vraie navigation a eu lieu entre-temps.
+      current.timer = setTimeout(() => {
+        current.timer = undefined;
+        if (entryRef.current === current) entryRef.current = null;
+        const state = window.history.state as { __modalBack?: boolean } | null;
+        if (state?.__modalBack) {
+          skipPops++;
+          window.history.back();
+        }
+      }, 0);
     };
   }, [open]);
 }
