@@ -21,18 +21,24 @@ export function PaletteTile({ content, w, h }: { content: PaletteContent; w: num
       {!compact && (
         <div className="flex items-center gap-2 px-3 pt-2.5 pb-1.5">
           <Palette size={14} strokeWidth={2} className="text-[var(--accent)] flex-shrink-0" />
-          <p className="text-xs font-medium text-[var(--text-primary)] truncate flex-1">{content.title || "Palette"}</p>
+          <p className="text-xs font-medium text-[var(--text-primary)] truncate flex-1 min-w-0" title={content.title || undefined}>{content.title || "Palette"}</p>
           {content.sourceKey && (
             // eslint-disable-next-line @next/next/no-img-element
-            <img src={getThumbnailUrl(content.sourceKey)} alt="" className="w-7 h-7 rounded object-cover border border-[var(--border-subtle)] flex-shrink-0" />
+            <img src={getThumbnailUrl(content.sourceKey)} alt="" loading="lazy" className="w-7 h-7 rounded object-cover border border-[var(--border-subtle)] flex-shrink-0" />
           )}
         </div>
       )}
 
       {/* Bandes de couleur */}
-      <div className="flex-1 flex min-h-0">
+      {/* Lecteur d'écran : la liste des teintes ; survol : le code de chaque bande
+          (en compact les codes hex ne s'affichent pas) — audit 2026-12-08. */}
+      <div
+        className="flex-1 flex min-h-0"
+        role={empty ? undefined : "img"}
+        aria-label={empty ? undefined : `Palette : ${content.colors.join(", ")}`}
+      >
         {colors.map((c, i) => (
-          <div key={i} className="flex-1 relative flex items-end justify-center" style={{ backgroundColor: c }}>
+          <div key={i} className="flex-1 relative flex items-end justify-center" style={{ backgroundColor: c }} title={empty ? undefined : c}>
             {showHex && !empty && (
               <span
                 className="mb-1.5 text-[8px] font-mono px-1 py-0.5 rounded uppercase tracking-tight"
@@ -46,7 +52,7 @@ export function PaletteTile({ content, w, h }: { content: PaletteContent; w: num
       </div>
 
       {empty && (
-        <p className="text-[10px] text-[var(--text-tertiary)] italic px-3 py-1.5">Appuie pour extraire une palette d&apos;une photo</p>
+        <p className="text-[10px] text-[var(--text-tertiary)] italic px-3 py-1.5 leading-tight">{compact ? "Palette vide" : "Appuie pour extraire une palette d\u2019une photo"}</p>
       )}
     </div>
   );

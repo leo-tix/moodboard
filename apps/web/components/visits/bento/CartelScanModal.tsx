@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { X, ScanText, Loader2, ZoomIn, ZoomOut } from "lucide-react";
 import { runCartelOcr, type CartelFields } from "@/lib/visits/cartelOcr";
+import { useBackToClose } from "@/hooks/useBackToClose";
 
 // Recadrage AVANT OCR (retour utilisateur 2026-07-19) : l'utilisateur cadre la
 // zone du cartel pour que Tesseract se concentre dessus (moins de bruit = bien
@@ -58,6 +59,28 @@ export function CartelScanModal({
   const dragRef = useRef<Drag>(null);
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState(0);
+  // Fermée par le bouton retour pendant l'OCR : on ignore le résultat qui
+  // arriverait après coup (sinon il rouvrirait/remplirait la tuile parente).
+  const cancelledRef = useRef(false);
+  const cancel = useCallback(() => { cancelledRef.current = true; onCancel(); }, [onCancel]);
+
+  // Bouton retour Android/iOS → ferme CETTE sous-modale seulement (la pile du
+  // hook gère l'imbrication sur TileSettingsModal) — audit 2026-12-08.
+  useBackToClose(true, cancel);
+
+  // Échap ferme seulement la sous-modale : écoute en CAPTURE sur window (avant
+  // le listener de TileSettingsModal, posé sur document) et on stoppe la
+  // propagation, sinon un seul Échap fermait les deux modales (audit 2026-12-08).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!busy) cancel();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [busy, cancel]);
 
   useEffect(() => {
     const u = URL.createObjectURL(file);
@@ -167,10 +190,12 @@ export function CartelScanModal({
       ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
       const blob: Blob = await new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error("toBlob"))), "image/png"));
       const { raw, fields } = await runCartelOcr(blob, setPct);
+      if (cancelledRef.current) return;
       if (onResultRaw) onResultRaw(raw);
       else onResult?.(fields);
     } catch {
       // OCR indisponible → on renvoie vide, l'utilisateur saisit à la main.
+      if (cancelledRef.current) return;
       if (onResultRaw) onResultRaw("");
       else onResult?.({});
     }
@@ -180,13 +205,13 @@ export function CartelScanModal({
   if (typeof document === "undefined") return null;
 
   return createPortal(
-    <div className="fixed inset-0 z-[95] bg-black/90 flex flex-col">
+    <div role="dialog" aria-modal="true" aria-label={title} className="fixed inset-0 z-[95] bg-black/90 flex flex-col select-none [-webkit-touch-callout:none]">
       <div className="flex items-center justify-between px-4 py-3 flex-shrink-0 gap-2">
-        <button onClick={onCancel} disabled={busy} className="w-9 h-9 flex items-center justify-center rounded-full bg-white/10 text-white/90 hover:bg-white/20 disabled:opacity-50 transition-colors flex-shrink-0" aria-label="Annuler">
+        <button onClick={cancel} disabled={busy} className="w-11 h-11 flex items-center justify-center rounded-full bg-white/10 text-white/90 hover:bg-white/20 disabled:opacity-50 transition-colors flex-shrink-0" aria-label="Annuler">
           <X size={18} strokeWidth={2} />
         </button>
         <p className="text-sm font-medium text-white/90 truncate">{title}</p>
-        <button onClick={analyze} disabled={busy || !box} className="flex items-center gap-1.5 px-4 py-2 rounded-full bg-white text-black text-sm font-medium disabled:opacity-40 transition-opacity flex-shrink-0">
+        <button onClick={analyze} disabled={busy || !box} className="flex items-center gap-1.5 px-4 h-11 rounded-full bg-white text-black text-sm font-medium disabled:opacity-40 transition-opacity flex-shrink-0 touch-manipulation">
           {busy ? <Loader2 size={15} className="animate-spin" /> : <ScanText size={15} strokeWidth={2.5} />}
           {busy ? `Lecture… ${pct}%` : actionLabel}
         </button>
@@ -198,7 +223,7 @@ export function CartelScanModal({
         <button
           onClick={() => changeZoom(-ZOOM_STEP)}
           disabled={busy || zoom <= ZOOM_MIN}
-          className="w-8 h-8 flex items-center justify-center rounded-full bg-white/10 text-white/90 hover:bg-white/20 disabled:opacity-30 transition-colors"
+          className="w-10 h-10 flex items-center justify-center rounded-full bg-white/10 text-white/90 hover:bg-white/20 disabled:opacity-30 transition-colors touch-manipulation"
           aria-label="Dézoomer"
         >
           <ZoomOut size={15} strokeWidth={2} />
@@ -207,7 +232,7 @@ export function CartelScanModal({
         <button
           onClick={() => changeZoom(ZOOM_STEP)}
           disabled={busy || zoom >= ZOOM_MAX}
-          className="w-8 h-8 flex items-center justify-center rounded-full bg-white/10 text-white/90 hover:bg-white/20 disabled:opacity-30 transition-colors"
+          className="w-10 h-10 flex items-center justify-center rounded-full bg-white/10 text-white/90 hover:bg-white/20 disabled:opacity-30 transition-colors touch-manipulation"
           aria-label="Zoomer"
         >
           <ZoomIn size={15} strokeWidth={2} />
@@ -245,18 +270,23 @@ export function CartelScanModal({
                 className="absolute border-2 border-white/90 cursor-move touch-none"
                 style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` }}
               >
+                {/* Poignées : pastille visible de 24px, mais zone de saisie de
+                    44px (cible tactile minimale) centrée sur le coin — audit 2026-12-08. */}
                 {(["nw", "ne", "sw", "se"] as const).map((c) => (
                   <span
                     key={c}
                     onPointerDown={startDrag(c)}
-                    className="absolute w-6 h-6 bg-white rounded-full border border-black/20 touch-none"
+                    aria-hidden
+                    className="absolute w-11 h-11 flex items-center justify-center touch-none"
                     style={{
-                      left: c.includes("w") ? -12 : undefined,
-                      right: c.includes("e") ? -12 : undefined,
-                      top: c.includes("n") ? -12 : undefined,
-                      bottom: c.includes("s") ? -12 : undefined,
+                      left: c.includes("w") ? -22 : undefined,
+                      right: c.includes("e") ? -22 : undefined,
+                      top: c.includes("n") ? -22 : undefined,
+                      bottom: c.includes("s") ? -22 : undefined,
                     }}
-                  />
+                  >
+                    <span className="w-6 h-6 bg-white rounded-full border border-black/20 pointer-events-none" />
+                  </span>
                 ))}
               </div>
             </>

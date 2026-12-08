@@ -103,7 +103,7 @@ export function VisitsGlobalMap({ visits }: { visits: GlobalMapVisit[] }) {
         const icon = L.divIcon({
           className: "",
           html: thumb
-            ? `<div style="width:44px;height:44px;border-radius:50%;overflow:hidden;border:2px solid #e8e0d4;box-shadow:0 4px 12px rgba(0,0,0,0.5)"><img src="${thumb}" style="width:100%;height:100%;object-fit:cover" /></div>`
+            ? `<div style="width:44px;height:44px;border-radius:50%;overflow:hidden;border:2px solid #e8e0d4;box-shadow:0 4px 12px rgba(0,0,0,0.5)"><img src="${thumb}" alt="" style="width:100%;height:100%;object-fit:cover" /></div>`
             : `<div style="width:44px;height:44px;border-radius:50%;background:#1a1a1a;border:2px solid #e8e0d4"></div>`,
           iconSize: [44, 44],
           iconAnchor: [22, 22],
@@ -163,7 +163,10 @@ export function VisitsGlobalMap({ visits }: { visits: GlobalMapVisit[] }) {
           <button
             onClick={() => setShowUngeo((v) => !v)}
             title={`${ungeo.length} visite${ungeo.length !== 1 ? "s" : ""} non localisée${ungeo.length !== 1 ? "s" : ""}`}
-            className="relative w-8 h-8 flex items-center justify-center rounded-full bg-[var(--bg-elevated)]/90 backdrop-blur-sm border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+            aria-label={`${ungeo.length} visite${ungeo.length !== 1 ? "s" : ""} non localisée${ungeo.length !== 1 ? "s" : ""}`}
+            aria-expanded={showUngeo}
+            // 40px au doigt (32px à la souris) — audit tactile 2026-12-08.
+            className="relative w-8 h-8 pointer-coarse:w-10 pointer-coarse:h-10 touch-manipulation flex items-center justify-center rounded-full bg-[var(--bg-elevated)]/90 backdrop-blur-sm border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
           >
             <LocateOff size={15} strokeWidth={1.75} />
             <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[var(--bg-base)] border border-[var(--border-default)] text-[9px] leading-none flex items-center justify-center text-[var(--text-tertiary)]">
@@ -221,7 +224,7 @@ export function VisitsGlobalMap({ visits }: { visits: GlobalMapVisit[] }) {
                 )}
               </div>
               <div className="px-2 py-1.5">
-                <p className="text-[11px] text-[var(--text-primary)] truncate">{v.place}</p>
+                <p className="text-[11px] text-[var(--text-primary)] truncate" title={v.place}>{v.place}</p>
                 <p className="text-[9px] text-[var(--text-tertiary)]">
                   {v.count} image{v.count !== 1 ? "s" : ""}
                 </p>

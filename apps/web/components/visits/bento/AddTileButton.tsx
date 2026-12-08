@@ -12,7 +12,7 @@ export function AddTileButton({ onClick }: { onClick: () => void }) {
     <button
       type="button"
       onClick={onClick}
-      className="mt-4 md:mt-6 w-full min-h-[3.5rem] rounded-[20px] border-2 border-dashed border-[var(--border-default)] flex items-center justify-center gap-2 text-sm text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:border-[var(--text-tertiary)] transition-colors"
+      className="mt-4 md:mt-6 w-full min-h-[3.5rem] rounded-[20px] border-2 border-dashed border-[var(--border-default)] flex items-center justify-center gap-2 text-sm text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:border-[var(--text-tertiary)] transition-colors touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-base)] focus-visible:text-[var(--text-primary)]"
     >
       <Plus size={18} strokeWidth={1.75} />
       Ajouter une tuile

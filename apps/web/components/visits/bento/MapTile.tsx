@@ -35,7 +35,7 @@ export function MapTile({ locationName, latitude, longitude, className }: MapTil
           l'isolation ci-dessus. */}
       <div className="pointer-events-none absolute top-2 left-2 right-2 z-[500] flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 backdrop-blur-md bg-black/45">
         <MapPin size={12} strokeWidth={2} className="text-white/80 flex-shrink-0" />
-        <p className="text-[12px] font-medium text-white truncate">{locationName}</p>
+        <p className="text-[12px] font-medium text-white truncate" title={locationName}>{locationName}</p>
       </div>
     </div>
   );

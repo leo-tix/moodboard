@@ -81,12 +81,19 @@ export function VisitMap({ latitude, longitude, label, thumbnailKey, zoom = 15, 
       const L = (await import("leaflet")).default;
       if (cancelled || !containerRef.current || mapRef.current) return;
 
+      // Au doigt, la carte (encart de la page visite, 256px de haut) capturait
+      // le défilement : un glissé à un doigt la déplaçait au lieu de faire
+      // défiler la page. Sur écran tactile, on coupe le glisser à un doigt et on
+      // garde le pincement à deux doigts (qui zoome ET déplace) — Leaflet pose
+      // alors touch-action: pan-x pan-y, donc le scroll natif passe (audit
+      // tactile 2026-12-08). À la souris, rien ne change.
+      const coarse = typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
       const map = L.map(containerRef.current, {
         center: [latitude, longitude],
         zoom,
         zoomControl: false,
         scrollWheelZoom: false, // ne pas voler le scroll de la page
-        dragging: interactive,
+        dragging: interactive && !coarse,
         touchZoom: interactive,
         doubleClickZoom: interactive,
         keyboard: interactive,
@@ -105,7 +112,7 @@ export function VisitMap({ latitude, longitude, label, thumbnailKey, zoom = 15, 
       const icon = thumb
         ? L.divIcon({
             className: "",
-            html: `<div style="width:52px;height:52px;border-radius:50%;overflow:hidden;border:3px solid #e8e0d4;box-shadow:0 4px 14px rgba(0,0,0,0.55)"><img src="${thumb}" style="width:100%;height:100%;object-fit:cover" /></div>`,
+            html: `<div style="width:52px;height:52px;border-radius:50%;overflow:hidden;border:3px solid #e8e0d4;box-shadow:0 4px 14px rgba(0,0,0,0.55)"><img src="${thumb}" alt="" style="width:100%;height:100%;object-fit:cover" /></div>`,
             iconSize: [52, 52],
             iconAnchor: [26, 26],
           })
