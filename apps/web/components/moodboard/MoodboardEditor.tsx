@@ -9,7 +9,7 @@ import {
 } from "react";
 import { Rnd } from "react-rnd";
 import { useRouter } from "next/navigation";
-import { Images, ArrowLeft, ArrowRight, Ban, Mic, Orbit, MessageSquare } from "lucide-react";
+import { Images, ArrowLeft, ArrowRight, Ban, Mic, Orbit, MessageSquare, Check, AlertTriangle, WifiOff, History, ImageOff, PenTool } from "lucide-react";
 import { getImageUrl, getThumbnailUrl } from "@/lib/storage/urls";
 import type {
   MoodboardData,
@@ -37,6 +37,7 @@ import { AudioBlockCard } from "@/components/audio/AudioBlockCard";
 import { CommentsLayer, type CommentsLayerHandle } from "@/components/moodboard/comments/CommentsLayer";
 import { CommentsPanel } from "@/components/moodboard/comments/CommentsPanel";
 import { useMoodboardComments } from "@/components/moodboard/comments/useComments";
+import { useBoardSync, readLocalBackup, clearLocalBackup, type LocalBackup, type SyncStatus } from "@/components/moodboard/useBoardSync";
 
 interface Props {
   initialData: MoodboardData;
@@ -45,6 +46,11 @@ interface Props {
 }
 
 // ── Constants ────────────────────────────────────────────────────────────────
+
+/** Touches d'un TouchList hors Apple Pencil (touchType "stylus", iPadOS). */
+function fingerTouches(list: TouchList): Touch[] {
+  return Array.from(list).filter((t) => (t as Touch & { touchType?: string }).touchType !== "stylus");
+}
 
 const GRID_PX = 24;   // logical grid size (canvas coords)
 const SNAP_PX = 8;    // minimum shape size reference (snap disabled)
@@ -149,8 +155,6 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
 
   // ── Status ──
-  const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportTransparent, setExportTransparent] = useState(false);
@@ -158,6 +162,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   const [cursor, setCursor] = useState("default");
   // Detected after mount — avoids SSR mismatch
   const [isTouchDevice, setIsTouchDevice] = useState(false);
+  // Libellés de raccourcis : ⌘ sur Mac/iPad, Ctrl ailleurs.
+  const [isMac, setIsMac] = useState(false);
 
   // ── Apple Pencil drawing mode ──
   const [drawingMode,  setDrawingMode]  = useState(false);
@@ -271,6 +277,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   const touchDidPanRef           = useRef(false);  // did the touch produce a significant pan movement?
   // Multi-finger tap: 2 fingers = undo, 3 fingers = redo
   const multiTapRef = useRef<{ count: number; startTime: number; didMove: boolean } | null>(null);
+  // Vrai dès qu'un 2ᵉ doigt s'est posé pendant le geste en cours.
+  const multiGestureRef = useRef(false);
 
   // ── Smooth zoom (rAF lerp) ──
   // zoomTargetRef / panTargetRef hold the *desired* state.
@@ -338,29 +346,85 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   // Detect touch device after mount (no SSR mismatch)
   useEffect(() => {
     setIsTouchDevice(navigator.maxTouchPoints > 1);
+    setIsMac(/Mac|iPhone|iPad/.test(navigator.platform) || /Mac OS X/.test(navigator.userAgent));
   }, []);
 
   // ── Snap helper (snap disabled — always returns value as-is) ──
   const snap = useCallback((v: number) => v, []);
 
-  // ── Auto-save ──
-  const save = useCallback(
-    async (data: { title?: string; canvasData?: CanvasElement[]; background?: string }) => {
-      setSaving(true);
-      setSaved(false);
-      try {
-        await fetch(`/api/moodboards/${initialData.id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(data),
-        });
-        setSaved(true);
-      } finally {
-        setSaving(false);
+  // ── Auto-save (voir useBoardSync : fusion des champs sales, file d'envoi,
+  // contrôle de version, nouvel essai, copie locale de secours) ──
+  const titleRef = useRef(initialData.title);
+  const backgroundRef = useRef(initialData.background);
+  // Ids d'éléments déjà connus de ce client (chargés, créés ici ou reçus du
+  // serveur) : en cas de conflit, un élément serveur inconnu = ajout distant à
+  // conserver ; un élément connu absent localement = suppression locale.
+  const knownIdsRef = useRef<Set<string>>(new Set(initialData.canvasData.map((e) => e.id)));
+  const [remoteNotice, setRemoteNotice] = useState<string | null>(null);
+  const sync = useBoardSync({
+    id: initialData.id,
+    initialUpdatedAt: initialData.updatedAt,
+    getSnapshot: () => ({
+      canvasData: elementsRef.current,
+      title: titleRef.current,
+      background: backgroundRef.current,
+    }),
+    onRemoteState: (server, hasLocalChanges) => {
+      const serverEls = Array.isArray(server.canvasData) ? server.canvasData : [];
+      if (!hasLocalChanges) {
+        // Rien en attente ici : on adopte simplement la version serveur.
+        const same = JSON.stringify(serverEls) === JSON.stringify(elementsRef.current);
+        serverEls.forEach((e) => knownIdsRef.current.add(e.id));
+        if (!same) {
+          elementsRef.current = serverEls;
+          setElements(serverEls);
+          pushHistory(serverEls);
+          nextZRef.current = Math.max(nextZRef.current, ...serverEls.map((e) => e.zIndex ?? 0));
+          setRemoteNotice("Planche mise à jour depuis un autre appareil");
+        }
+        if (server.title !== titleRef.current) { titleRef.current = server.title; setTitle(server.title); }
+        if (server.background !== backgroundRef.current) { backgroundRef.current = server.background; setBackground(server.background); }
+        return false;
       }
+      // Modifs locales en attente : on garde les nôtres et on ajoute les
+      // éléments apparus côté serveur entre-temps.
+      const localIds = new Set(elementsRef.current.map((e) => e.id));
+      const added = serverEls.filter((e) => !localIds.has(e.id) && !knownIdsRef.current.has(e.id));
+      serverEls.forEach((e) => knownIdsRef.current.add(e.id));
+      if (added.length === 0) return false;
+      const merged = [...elementsRef.current, ...added];
+      elementsRef.current = merged;
+      setElements(merged);
+      pushHistory(merged);
+      nextZRef.current = Math.max(nextZRef.current, ...added.map((e) => e.zIndex ?? 0));
+      setRemoteNotice(added.length === 1 ? "1 élément ajouté depuis un autre appareil" : `${added.length} éléments ajoutés depuis un autre appareil`);
+      return true;
     },
-    [initialData.id]
-  );
+  });
+  const syncMarkDirty = sync.markDirty;
+  useEffect(() => {
+    if (!remoteNotice) return;
+    const t = setTimeout(() => setRemoteNotice(null), 4000);
+    return () => clearTimeout(t);
+  }, [remoteNotice]);
+
+  // Copie locale de secours retrouvée (onglet fermé / plantage avant
+  // l'enregistrement) : proposée à la restauration si plus récente que le serveur.
+  const [localBackup, setLocalBackup] = useState<LocalBackup | null>(null);
+  useEffect(() => {
+    const b = readLocalBackup(initialData.id);
+    if (!b) return;
+    const serverTime = new Date(initialData.updatedAt).getTime();
+    const differs =
+      JSON.stringify(b.canvasData) !== JSON.stringify(initialData.canvasData) ||
+      b.title !== initialData.title || b.background !== initialData.background;
+    if (b.savedAt > serverTime && differs) {
+      // Différé : lecture de localStorage possible seulement côté client.
+      const t = setTimeout(() => setLocalBackup(b), 0);
+      return () => clearTimeout(t);
+    }
+    clearLocalBackup(initialData.id);
+  }, [initialData]);
 
   // Régénération de la VIGNETTE R2 (previewKey) — débouncée longuement pour ne
   // pas relancer sharp à chaque autosave. Sert les aperçus (feed/grille/…) sans
@@ -380,18 +444,43 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   }, [regenPreview]);
 
   const scheduleSave = useCallback(
-    (data: Parameters<typeof save>[0]) => {
-      if (saveTimer.current) clearTimeout(saveTimer.current);
-      saveTimer.current = setTimeout(() => save(data), 1200);
+    (data: { title?: string; canvasData?: CanvasElement[]; background?: string }) => {
+      if (data.canvasData !== undefined) {
+        data.canvasData.forEach((e) => knownIdsRef.current.add(e.id));
+      }
+      syncMarkDirty({
+        canvas: data.canvasData !== undefined,
+        title: data.title !== undefined,
+        background: data.background !== undefined,
+      });
       if (data.canvasData !== undefined || data.background !== undefined) schedulePreview();
     },
-    [save, schedulePreview]
+    [syncMarkDirty, schedulePreview]
   );
 
   // ── History push ──
-  const pushHistory = useCallback((els: CanvasElement[]) => {
+  const lastHistoryJsonRef = useRef(JSON.stringify(initialData.canvasData));
+  // Regroupement des gestes continus (pipette couleur, curseur d'opacité,
+  // flèches maintenues) en UNE entrée d'historique : sinon ils saturaient
+  // les 60 entrées et Ctrl+Z n'annulait qu'un cran de couleur à la fois.
+  const lastCoalesceRef = useRef<{ key: string; t: number } | null>(null);
+  const pushHistory = useCallback((els: CanvasElement[], coalesceKey?: string) => {
+    // Dédoublonnage : en StrictMode (dev) l'updater de setElements est appelé
+    // deux fois — sans ce garde-fou chaque action créait deux entrées.
+    const json = JSON.stringify(els);
+    if (json === lastHistoryJsonRef.current) return;
+    lastHistoryJsonRef.current = json;
+    const now = Date.now();
+    const prevCo = lastCoalesceRef.current;
+    lastCoalesceRef.current = coalesceKey ? { key: coalesceKey, t: now } : null;
+    if (coalesceKey && prevCo && prevCo.key === coalesceKey && now - prevCo.t < 700 && historyIdxRef.current > 0) {
+      // Remplace l'entrée de tête au lieu d'en empiler une nouvelle.
+      historyRef.current = historyRef.current.slice(0, historyIdxRef.current + 1);
+      historyRef.current[historyIdxRef.current] = JSON.parse(json);
+      return;
+    }
     const slice = historyRef.current.slice(0, historyIdxRef.current + 1);
-    const copy = JSON.parse(JSON.stringify(els));
+    const copy = JSON.parse(json);
     historyRef.current = [...slice, copy].slice(-HISTORY_MAX);
     historyIdxRef.current = historyRef.current.length - 1;
   }, []);
@@ -400,14 +489,13 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   const updateElements = useCallback(
     (
       updater: (prev: CanvasElement[]) => CanvasElement[],
-      options: { history?: boolean } = {}
+      options: { history?: boolean; coalesce?: string } = {}
     ) => {
-      const { history = true } = options;
+      const { history = true, coalesce } = options;
       setElements((prev) => {
         const next = updater(prev);
         scheduleSave({ canvasData: next });
-        setSaved(false);
-        if (history) pushHistory(next);
+        if (history) pushHistory(next, coalesce);
         return next;
       });
     },
@@ -419,9 +507,9 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     if (historyIdxRef.current <= 0) return;
     historyIdxRef.current--;
     const prev = historyRef.current[historyIdxRef.current];
+    lastHistoryJsonRef.current = JSON.stringify(prev);
     setElements(prev);
     scheduleSave({ canvasData: prev });
-    setSaved(false);
     setSelectedIds([]);
   }, [scheduleSave]);
 
@@ -429,9 +517,9 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     if (historyIdxRef.current >= historyRef.current.length - 1) return;
     historyIdxRef.current++;
     const next = historyRef.current[historyIdxRef.current];
+    lastHistoryJsonRef.current = JSON.stringify(next);
     setElements(next);
     scheduleSave({ canvasData: next });
-    setSaved(false);
     setSelectedIds([]);
   }, [scheduleSave]);
 
@@ -480,12 +568,31 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       .map((id) => elementsRef.current.find((e) => e.id === id))
       .filter((el): el is AudioElement => el?.type === "audio")
       .map((el) => el.audioId);
-    for (const audioId of audioIdsToDelete) {
-      fetch(`/api/moodboards/${initialData.id}/audio/${audioId}`, { method: "DELETE" }).catch(() => {});
-    }
+    // Purge DIFFÉRÉE : un Ctrl+Z doit pouvoir rendre un mémo intact (avant,
+    // l'audio était effacé sur-le-champ et l'annulation restaurait un bloc
+    // cassé). On purge à la sortie de l'éditeur les mémos toujours absents.
+    for (const audioId of audioIdsToDelete) pendingAudioDeletesRef.current.add(audioId);
     updateElements((prev) => prev.filter((el) => !toDelete.includes(el.id)));
     setSelectedIds((prev) => prev.filter((id) => !toDelete.includes(id)));
-  }, [updateElements, initialData.id]);
+  }, [updateElements]);
+
+  const pendingAudioDeletesRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const purge = () => {
+      const still = new Set(
+        elementsRef.current
+          .filter((el): el is AudioElement => el.type === "audio")
+          .map((el) => el.audioId),
+      );
+      for (const audioId of pendingAudioDeletesRef.current) {
+        if (still.has(audioId)) continue;
+        fetch(`/api/moodboards/${initialData.id}/audio/${audioId}`, { method: "DELETE", keepalive: true }).catch(() => {});
+      }
+      pendingAudioDeletesRef.current.clear();
+    };
+    window.addEventListener("pagehide", purge);
+    return () => { window.removeEventListener("pagehide", purge); purge(); };
+  }, [initialData.id]);
 
   // ── Select element ──
   const handleSelect = useCallback((id: string, shift: boolean) => {
@@ -518,20 +625,11 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     // selection immediately (setSelectedIds is async — ref would lag one render)
     selectedIdsRef.current = next;
     setSelectedIds(next);
-    // Bring to front — skip for locked elements (z-order is frozen when locked)
-    if (!clicked?.locked) {
-      setElements((prev) =>
-        prev.map((el) =>
-          el.id === id ? { ...el, zIndex: ++nextZRef.current } : el
-        )
-      );
-      scheduleSave({
-        canvasData: elementsRef.current.map((el) =>
-          el.id === id ? { ...el, zIndex: nextZRef.current } : el
-        ),
-      });
-    }
-  }, [scheduleSave]);
+    // Plus de passage automatique au premier plan au clic : cela rendait
+    // impossible tout empilement volontaire (image de fond, calques) et
+    // déclenchait une sauvegarde complète à chaque clic. L'ordre se règle
+    // désormais explicitement (menu contextuel, Ctrl+] / Ctrl+[).
+  }, []);
 
   // ── Smooth zoom helpers ──
   // All zoom mutations set targets and kick off the rAF loop (if not already running).
@@ -540,6 +638,19 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     if (zoomRafRef.current === null) {
       zoomRafRef.current = requestAnimationFrame(() => zoomStepFnRef.current());
     }
+  }, []);
+
+  // Ouvre le menu contextuel en le gardant dans le viewport (il était coupé
+  // près des bords, surtout sur mobile / iPad).
+  const openContextMenuAt = useCallback((clientX: number, clientY: number) => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const r = vp.getBoundingClientRect();
+    const MENU_W = 220;
+    const MENU_H = 340;
+    const x = Math.max(4, Math.min(clientX - r.left, r.width - MENU_W - 4));
+    const y = Math.max(4, Math.min(clientY - r.top, r.height - MENU_H - 4));
+    setContextMenu({ x, y });
   }, []);
 
   const applyZoom = useCallback((newZoom: number, pivotX: number, pivotY: number) => {
@@ -610,9 +721,15 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       const target = e.target as HTMLElement;
       if (!target.closest('[data-role="context-menu"]')) setContextMenu(null);
 
-      // Toolbar buttons: let React synthetic handlers run uninterrupted.
+      // Toolbar buttons and any interface control laid over the canvas (zoom,
+      // context menu, comment pins, panels): let React handlers run untouched.
+      // Before, the preventDefault below swallowed their click on iPad/mobile.
       // Also set the "started on element" flag so onTouchEnd doesn't deselect.
-      if (target.closest('[data-role="toolbar"]') || target.closest('[data-role="pencil-toolbar"]')) {
+      if (
+        target.closest('[data-role="toolbar"]') || target.closest('[data-role="pencil-toolbar"]') ||
+        target.closest('[data-role="ui"]') || target.closest('[data-role="context-menu"]') ||
+        (target.closest('button, a, input, select, textarea') && !target.closest('.canvas-item'))
+      ) {
         touchStartedOnElementRef.current = true;
         return;
       }
@@ -628,8 +745,11 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       //   3 fingers → 3-finger tap = redo
       if (drawingModeRef.current) {
         e.preventDefault();
+        // Le Pencil émet aussi des touch (touchType "stylus") : on ne compte
+        // que les doigts, sinon Pencil + 1 doigt = pinch / « annuler » parasite.
+        const fingers = fingerTouches(e.touches);
 
-        if (e.touches.length >= 3) {
+        if (fingers.length >= 3) {
           // 3-finger: clear pinch so move handler doesn't mistake it for 2-finger
           pinchRef.current    = null;
           touchPanRef.current = null;
@@ -637,10 +757,10 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           return;
         }
 
-        if (e.touches.length === 2) {
+        if (fingers.length === 2) {
           multiTapRef.current = { count: 2, startTime: Date.now(), didMove: false };
           touchPanRef.current = null;
-          const t0 = e.touches[0], t1 = e.touches[1];
+          const t0 = fingers[0], t1 = fingers[1];
           const ddx = t0.clientX - t1.clientX, ddy = t0.clientY - t1.clientY;
           const dist = Math.sqrt(ddx * ddx + ddy * ddy);
           const rect = viewport.getBoundingClientRect();
@@ -655,14 +775,12 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           return;
         }
 
-        if (e.touches.length === 1) {
+        if (fingers.length === 1) {
           // 1-finger pan — Apple Pencil uses pointer events (separate stream).
           // However, on some iPadOS/browser combinations the Pencil also fires
           // touch events with touchType === "stylus".  Skip pan for stylus
           // touches so drawing doesn't simultaneously move the canvas.
-          const t = e.touches[0];
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          if ((t as any).touchType === "stylus") return;
+          const t = fingers[0];
           touchPanRef.current = {
             startX : t.clientX,
             startY : t.clientY,
@@ -676,6 +794,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       }
 
       clearLongPress();
+
+      if (e.touches.length >= 2) multiGestureRef.current = true;
 
       // ── 3-finger: redo tap (track and wait for touchend) ──
       if (e.touches.length === 3) {
@@ -693,6 +813,15 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           bubbles: true, cancelable: true,
           clientX: e.touches[0].clientX, clientY: e.touches[0].clientY,
         }));
+        // react-draggable n'écoute que touch*/mouse* : sans ce touchend
+        // synthétique (même identifiant de doigt), l'élément continuait de
+        // suivre le premier doigt pendant le pinch.
+        try {
+          document.dispatchEvent(new TouchEvent("touchend", {
+            bubbles: true, cancelable: true,
+            touches: [], targetTouches: [], changedTouches: [e.touches[0]],
+          }));
+        } catch { /* TouchEvent non constructible (desktop) */ }
         // Track for 2-finger undo tap
         multiTapRef.current = { count: 2, startTime: Date.now(), didMove: false };
         touchPanRef.current = null;
@@ -823,7 +952,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
               setSelectedIds([hitEl.id]);
             }
             touchPanRef.current = null; // don't pan after menu appears
-            setContextMenu({ x: clientX - r.left, y: clientY - r.top });
+            void r;
+            openContextMenuAt(clientX, clientY);
             if (typeof navigator !== "undefined" && navigator.vibrate) navigator.vibrate(8);
             longPressPosRef.current = null;
           }, 600);
@@ -836,13 +966,14 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
       // Drawing mode: allow 1-finger pan and 2-finger pinch/pan
       if (drawingModeRef.current) {
-        if (e.touches.length >= 3) {
+        const fingers = fingerTouches(e.touches);
+        if (fingers.length >= 3) {
           // 3-finger move invalidates the redo tap
           if (multiTapRef.current) multiTapRef.current.didMove = true;
-        } else if (e.touches.length === 2 && pinchRef.current) {
+        } else if (fingers.length === 2 && pinchRef.current) {
           if (multiTapRef.current) multiTapRef.current.didMove = true;
           const p   = pinchRef.current;
-          const t0  = e.touches[0], t1 = e.touches[1];
+          const t0  = fingers[0], t1 = fingers[1];
           const ddx = t0.clientX - t1.clientX, ddy = t0.clientY - t1.clientY;
           const dist = Math.sqrt(ddx * ddx + ddy * ddy);
           const rect = viewport.getBoundingClientRect();
@@ -858,10 +989,10 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           zoomTargetRef.current = newZoom;
           panTargetRef.current  = { x: newPanX, y: newPanY };
           applyViewTransformRef.current(newPanX, newPanY, newZoom);
-          setDisplayZoom(newZoom);
-          setRndScale(newZoom);
-        } else if (e.touches.length === 1 && touchPanRef.current) {
-          const touch = e.touches[0];
+          // Pas de setState par frame (re-rendu de tous les éléments) : le
+          // % et l'échelle react-rnd sont mis à jour au relâcher.
+        } else if (fingers.length === 1 && touchPanRef.current) {
+          const touch = fingers[0];
           const p  = touchPanRef.current;
           const dx = touch.clientX - p.startX;
           const dy = touch.clientY - p.startY;
@@ -894,8 +1025,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         zoomTargetRef.current = newZoom;
         panTargetRef.current  = { x: newPanX, y: newPanY };
         applyViewTransformRef.current(newPanX, newPanY, newZoom);
-        setDisplayZoom(newZoom);
-        setRndScale(newZoom);
+        // setDisplayZoom / setRndScale au relâcher seulement (voir onTouchEnd).
         return;
       }
 
@@ -963,16 +1093,22 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     };
 
     const onTouchEnd = (e: TouchEvent) => {
+      // Fin d'un pinch : on synchronise enfin l'état React (zoom affiché,
+      // échelle react-rnd) une seule fois.
+      if (pinchRef.current && e.touches.length < 2) {
+        setDisplayZoom(zoomRef.current);
+        setRndScale(zoomRef.current);
+      }
       // Drawing mode: handle 1-finger pan end + multi-finger taps (undo/redo)
       if (drawingModeRef.current) {
-        if (e.touches.length === 0 && multiTapRef.current && !multiTapRef.current.didMove) {
+        if (fingerTouches(e.touches).length === 0 && multiTapRef.current && !multiTapRef.current.didMove) {
           const elapsed = Date.now() - multiTapRef.current.startTime;
           if (elapsed < 350) {
             if (multiTapRef.current.count === 2) pencilUndoRef.current();
             else if (multiTapRef.current.count === 3) redoRef.current();
           }
         }
-        if (e.touches.length === 0) {
+        if (fingerTouches(e.touches).length === 0) {
           multiTapRef.current = null;
           pinchRef.current    = null;
           touchPanRef.current = null;
@@ -992,6 +1128,22 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         }
       }
       if (e.touches.length === 0) multiTapRef.current = null;
+      // Un geste à plusieurs doigts (pinch) n'est jamais un « tap » : avant,
+      // relever les doigts désélectionnait, ou posait un texte / un point de
+      // ligne avec l'outil actif.
+      if (multiGestureRef.current && !wasMultiTap) {
+        if (e.touches.length === 0) {
+          multiGestureRef.current = false;
+          clearTouchRubberBand();
+          touchPanRef.current = null;
+          pinchRef.current     = null;
+          touchDidPanRef.current = false;
+          touchStartedOnElementRef.current = false;
+          clearLongPress();
+        }
+        return;
+      }
+      if (e.touches.length === 0) multiGestureRef.current = false;
       // If it was a multi-tap gesture, skip all other end-of-touch logic
       if (wasMultiTap) {
         clearTouchRubberBand();
@@ -1184,6 +1336,46 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     return () => viewport.removeEventListener("wheel", onWheel);
   }, [applyZoom, kickZoomAnimation]);
 
+  // ── Safari : gestes trackpad (Magic Keyboard iPad, Mac) ──
+  // Safari n'émet pas de ctrl+molette pour le pinch trackpad mais des
+  // `gesture*` propriétaires, qui zoomaient TOUTE la page (barres comprises).
+  // On les neutralise partout dans l'éditeur ; sans doigt posé (trackpad), on
+  // les traduit en zoom de la planche. Au doigt, les touch* font déjà le travail.
+  useEffect(() => {
+    let startZoom = 1;
+    let touches = 0;
+    const onTouch = (e: TouchEvent) => { touches = e.touches.length; };
+    type GestureEv = Event & { scale: number; clientX: number; clientY: number };
+    const onStart = (e: Event) => {
+      e.preventDefault();
+      startZoom = zoomTargetRef.current;
+    };
+    const onChange = (e: Event) => {
+      e.preventDefault();
+      if (touches > 0) return;
+      const g = e as GestureEv;
+      const vp = viewportRef.current;
+      if (!vp || !g.scale) return;
+      const r = vp.getBoundingClientRect();
+      const px = (g.clientX ?? r.left + r.width / 2) - r.left;
+      const py = (g.clientY ?? r.top + r.height / 2) - r.top;
+      applyZoom(startZoom * g.scale, px, py);
+    };
+    const onEnd = (e: Event) => e.preventDefault();
+    document.addEventListener("touchstart", onTouch, { passive: true });
+    document.addEventListener("touchend", onTouch, { passive: true });
+    document.addEventListener("gesturestart", onStart, { passive: false } as AddEventListenerOptions);
+    document.addEventListener("gesturechange", onChange, { passive: false } as AddEventListenerOptions);
+    document.addEventListener("gestureend", onEnd, { passive: false } as AddEventListenerOptions);
+    return () => {
+      document.removeEventListener("touchstart", onTouch);
+      document.removeEventListener("touchend", onTouch);
+      document.removeEventListener("gesturestart", onStart);
+      document.removeEventListener("gesturechange", onChange);
+      document.removeEventListener("gestureend", onEnd);
+    };
+  }, [applyZoom]);
+
   // ── Group / Ungroup (declared early — used by keyboard handler below) ──
   const handleGroup = useCallback(() => {
     const ids = selectedIdsRef.current;
@@ -1262,6 +1454,93 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     []
   );
 
+  // ── Ordre d'empilement explicite ──
+  // front/back = tout devant / tout derrière ; up/down = un cran (échange avec
+  // le voisin immédiat qui chevauche ou non — simple et prévisible).
+  const reorderZ = useCallback((mode: "front" | "back" | "up" | "down") => {
+    const ids = selectedIdsRef.current.filter((id) => {
+      const el = elementsRef.current.find((e) => e.id === id);
+      return el && !el.locked;
+    });
+    if (ids.length === 0) return;
+    updateElements((prev) => {
+      const sorted = [...prev].sort((a, b) => a.zIndex - b.zIndex);
+      const sel = sorted.filter((e) => ids.includes(e.id));
+      const rest = sorted.filter((e) => !ids.includes(e.id));
+      let order: CanvasElement[];
+      if (mode === "front") order = [...rest, ...sel];
+      else if (mode === "back") order = [...sel, ...rest];
+      else {
+        order = [...sorted];
+        const idxs = order.map((e, i) => (ids.includes(e.id) ? i : -1)).filter((i) => i >= 0);
+        if (mode === "up") {
+          for (let k = idxs.length - 1; k >= 0; k--) {
+            const i = idxs[k];
+            if (i < order.length - 1 && !ids.includes(order[i + 1].id)) [order[i], order[i + 1]] = [order[i + 1], order[i]];
+          }
+        } else {
+          for (const i of idxs) {
+            if (i > 0 && !ids.includes(order[i - 1].id)) [order[i], order[i - 1]] = [order[i - 1], order[i]];
+          }
+        }
+      }
+      // Renumérotation compacte à partir de 1 (garde les zIndex bornés).
+      const zById = new Map(order.map((e, i) => [e.id, i + 1]));
+      nextZRef.current = Math.max(nextZRef.current, order.length + 1);
+      return prev.map((e) => ({ ...e, zIndex: zById.get(e.id) ?? e.zIndex }));
+    });
+    setContextMenu(null);
+  }, [updateElements]);
+
+  // ── Presse-papiers ──
+  // Copie PROFONDE (copier → supprimer → coller fonctionne) + écriture dans le
+  // presse-papiers système sous forme JSON marquée : le collage marche entre
+  // planches / onglets, et une image copiée ensuite dans l'OS reprend la main.
+  const CLIPBOARD_MARK = "__moodboard_elements_v1";
+  const pasteCountRef = useRef(0);
+  const [hasClipboard, setHasClipboard] = useState(false);
+  const copySelection = useCallback(() => {
+    const ids = selectedIdsRef.current;
+    if (ids.length === 0) return false;
+    const els = elementsRef.current.filter((el) => ids.includes(el.id));
+    clipboardRef.current = JSON.parse(JSON.stringify(els));
+    pasteCountRef.current = 0;
+    setHasClipboard(true);
+    try {
+      void navigator.clipboard?.writeText(JSON.stringify({ [CLIPBOARD_MARK]: true, elements: els })).catch(() => {});
+    } catch { /* contexte non sécurisé : presse-papiers interne seulement */ }
+    return true;
+  }, []);
+  const pasteElements = useCallback((source: CanvasElement[]) => {
+    if (source.length === 0) return;
+    const n = ++pasteCountRef.current;
+    const groupIdMap = new Map<string, string>();
+    const sorted = [...source].sort((a, b) => a.zIndex - b.zIndex);
+    const copies = sorted.map((el) => {
+      let gid = el.groupId;
+      if (gid) {
+        if (!groupIdMap.has(gid)) groupIdMap.set(gid, makeId());
+        gid = groupIdMap.get(gid)!;
+      }
+      return { ...JSON.parse(JSON.stringify(el)), id: makeId(), groupId: gid, locked: false,
+        x: el.x + 20 * n, y: el.y + 20 * n, zIndex: ++nextZRef.current } as CanvasElement;
+    });
+    updateElements((prev) => [...prev, ...copies]);
+    const newIds = copies.map((el) => el.id);
+    selectedIdsRef.current = newIds;
+    setSelectedIds(newIds);
+  }, [updateElements]);
+  const pasteHandledRef = useRef(false);
+  const duplicateSelection = useCallback(() => {
+    const copies = duplicateElements(selectedIdsRef.current);
+    if (copies.length === 0) return;
+    updateElements((prev) => [...prev, ...copies]);
+    const ids = copies.map((c) => c.id);
+    selectedIdsRef.current = ids;
+    setSelectedIds(ids);
+  }, [duplicateElements, updateElements]);
+  const pasteInternalClipboard = useCallback(() => pasteElements(clipboardRef.current), [pasteElements]);
+
   // ── Keyboard shortcuts ──
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1283,12 +1562,38 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       if (inInput) return;
 
       // ── Ctrl / Meta combos ──
+      // Touche normalisée : avec Maj (ou Verr. Maj) `e.key` vaut "Z" et non "z"
+      // — Ctrl+Maj+Z ne rétablissait rien sous Windows.
+      const k = e.key.toLowerCase();
       if (e.ctrlKey || e.metaKey) {
-        if (e.key === "z" && !e.shiftKey) { e.preventDefault(); undo(); return; }
-        if (e.key === "z" &&  e.shiftKey) { e.preventDefault(); redo(); return; }
-        if (e.key === "y") { e.preventDefault(); redo(); return; }
+        if (k === "z" && !e.shiftKey) { e.preventDefault(); undo(); return; }
+        if (k === "z" &&  e.shiftKey) { e.preventDefault(); redo(); return; }
+        if (k === "y") { e.preventDefault(); redo(); return; }
 
-        if (e.key === "a") {
+        // Zoom de la planche plutôt que celui du navigateur.
+        if (e.key === "=" || e.key === "+" || e.code === "NumpadAdd") {
+          e.preventDefault();
+          const vp = viewportRef.current;
+          if (vp) { const { width, height } = vp.getBoundingClientRect(); applyZoom(zoomTargetRef.current * 1.25, width / 2, height / 2); }
+          return;
+        }
+        if (e.key === "-" || e.code === "NumpadSubtract") {
+          e.preventDefault();
+          const vp = viewportRef.current;
+          if (vp) { const { width, height } = vp.getBoundingClientRect(); applyZoom(zoomTargetRef.current / 1.25, width / 2, height / 2); }
+          return;
+        }
+        if (e.code === "Digit0" || e.code === "Numpad0") {
+          e.preventDefault();
+          zoomToFit();
+          return;
+        }
+
+        // Ordre d'empilement : Ctrl+] / Ctrl+[ (+ Maj = tout devant / derrière).
+        if (e.code === "BracketRight") { e.preventDefault(); reorderZ(e.shiftKey ? "front" : "up"); return; }
+        if (e.code === "BracketLeft")  { e.preventDefault(); reorderZ(e.shiftKey ? "back" : "down"); return; }
+
+        if (k === "a") {
           e.preventDefault();
           const all = elementsRef.current.map((el) => el.id);
           selectedIdsRef.current = all;
@@ -1302,32 +1607,32 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           return;
         }
 
-        // Ctrl+C — copy selection to clipboard
-        if (e.key === "c") {
+        // Ctrl+C / Ctrl+X — copie (profonde) de la sélection
+        if (k === "c" || k === "x") {
+          if (!copySelection()) return;
           e.preventDefault();
-          const ids = selectedIdsRef.current;
-          if (ids.length === 0) return;
-          clipboardRef.current = elementsRef.current.filter((el) => ids.includes(el.id));
+          if (k === "x") deleteSelected();
           return;
         }
 
-        // Ctrl+V — paste clipboard (element duplication, not image paste)
-        if (e.key === "v") {
-          if (clipboardRef.current.length === 0) return; // let image-paste handler run
-          e.preventDefault();
-          if (e.repeat) return; // prevent runaway duplication on key hold
-          const copies = duplicateElements(clipboardRef.current.map((el) => el.id));
-          // Shift clipboard for next paste so items stack neatly
-          clipboardRef.current = clipboardRef.current.map((el) => ({ ...el, x: el.x + 20, y: el.y + 20 }));
-          updateElements((prev) => [...prev, ...copies]);
-          const newIds = copies.map((el) => el.id);
-          selectedIdsRef.current = newIds;
-          setSelectedIds(newIds);
+        // Ctrl+V — on NE bloque PAS l'événement : c'est le gestionnaire
+        // `paste` (plus bas) qui décide entre image de l'OS, éléments copiés
+        // (même planche ou autre onglet) et presse-papiers interne. Filet si
+        // le navigateur n'émet pas `paste` hors champ éditable.
+        if (k === "v") {
+          if (e.repeat) { e.preventDefault(); return; }
+          pasteHandledRef.current = false;
+          setTimeout(() => {
+            if (!pasteHandledRef.current && clipboardRef.current.length > 0) {
+              pasteHandledRef.current = true;
+              pasteElements(clipboardRef.current);
+            }
+          }, 120);
           return;
         }
 
         // Ctrl+D — duplicate in place
-        if (e.key === "d") {
+        if (k === "d") {
           e.preventDefault();
           if (e.repeat) return; // prevent runaway duplication on key hold
           const ids = selectedIdsRef.current;
@@ -1341,7 +1646,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         }
 
         // Ctrl+L — toggle lock on selected elements
-        if (e.key === "l") {
+        if (k === "l") {
           e.preventDefault();
           const ids = selectedIdsRef.current;
           if (ids.length === 0) return;
@@ -1371,7 +1676,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
             ids.includes(el.id) && !el.locked
               ? { ...el, x: el.x + dx, y: el.y + dy }
               : el
-          )
+          ),
+          { coalesce: `nudge:${ids.join(",")}` }
         );
         return;
       }
@@ -1470,13 +1776,28 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       if (e.key === "Alt")   { altHeldRef.current = false; }
     };
 
+    // Alt+Tab / changement de fenêtre : le keyup n'arrive jamais → Alt, Maj
+    // ou Espace restaient « coincés » (le glisser suivant dupliquait, etc.).
+    const onBlur = () => {
+      altHeldRef.current = false;
+      shiftHeldRef.current = false;
+      setShiftHeld(false);
+      if (isSpaceDown.current) {
+        isSpaceDown.current = false;
+        setSpaceHeld(false);
+        if (!isPanningRef.current) setCursor("default");
+      }
+    };
+
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
     };
-  }, [undo, redo, deleteSelected, handleGroup, handleUngroup, duplicateElements, updateElements, zoomToFit, applyZoom]);
+  }, [undo, redo, deleteSelected, handleGroup, handleUngroup, duplicateElements, updateElements, zoomToFit, applyZoom, reorderZ, copySelection, pasteElements]);
 
   // NOTE: textarea focus is handled via ref callback (see JSX below) — no useEffect needed.
 
@@ -2057,15 +2378,28 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   // ── Toolbar update handler ──
   const handleUpdateMany = useCallback(
     (updates: Array<{ id: string; patch: Record<string, unknown> }>) => {
+      // Une rafale de réglages identiques (pipette couleur, curseur
+      // d'opacité, taille) = une seule entrée d'historique.
+      const coalesce = "props:" + updates
+        .map((u) => `${u.id}[${Object.keys(u.patch).sort().join(",")}]`)
+        .join("|");
       updateElements((prev) =>
         prev.map((el) => {
           const upd = updates.find((u) => u.id === el.id);
           if (!upd) return el;
-          return { ...el, ...upd.patch };
-        })
+          const next = { ...el, ...upd.patch } as CanvasElement;
+          // Texte : la hauteur du cadre suit la police (avant, changer la
+          // taille / le gras laissait le texte déborder de son cadre).
+          if (next.type === "text" && ("fontSize" in upd.patch || "bold" in upd.patch || "italic" in upd.patch)) {
+            const t = next as TextElement;
+            return { ...t, h: measureTextHeight(t.content, t.fontSize, !!t.bold, !!t.italic, t.w) };
+          }
+          return next;
+        }),
+        { coalesce }
       );
     },
-    [updateElements]
+    [updateElements, measureTextHeight]
   );
 
   // ── Pencil stroke handlers ──
@@ -2118,8 +2452,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       }
       if (!changed) return prev;
       scheduleSave({ canvasData: next });
-      setSaved(false);
-      return next;
+        return next;
     });
   // distPointToSegment is stable (declared in same scope)
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2454,7 +2787,12 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       const fd = new FormData();
       fd.append("file", file);
       const res = await fetch("/api/upload/image", { method: "POST", body: fd });
-      if (!res.ok) return;
+      if (!res.ok) {
+        // Avant : échec silencieux (quota, fichier trop lourd…).
+        const msg = await res.json().then((j: { error?: string }) => j?.error).catch(() => null);
+        setRemoteNotice(msg ? `Import impossible : ${msg}` : res.status === 413 ? "Image trop lourde" : "Import de l'image impossible");
+        return;
+      }
       const data = (await res.json()) as {
         inspirationId: string;
         image: { storageKey: string; thumbnailKey?: string };
@@ -2485,24 +2823,53 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   useEffect(() => {
     const handler = async (e: ClipboardEvent) => {
       const target = e.target as HTMLElement;
-      if (target.isContentEditable || target.tagName === "INPUT") return;
+      if (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA") {
+        pasteHandledRef.current = true;
+        return;
+      }
       const files = Array.from(e.clipboardData?.items ?? [])
         .filter((it) => it.type.startsWith("image/"))
         .map((it) => it.getAsFile())
         .filter((f): f is File => f !== null);
-      if (files.length === 0) return;
+      if (files.length === 0) {
+        // Éléments copiés depuis une planche (celle-ci ou une autre, via le
+        // presse-papiers système), sinon presse-papiers interne.
+        const text = e.clipboardData?.getData("text/plain") ?? "";
+        if (text.includes(CLIPBOARD_MARK)) {
+          try {
+            const parsed = JSON.parse(text) as { elements?: unknown };
+            const els = Array.isArray(parsed.elements)
+              ? (parsed.elements as CanvasElement[]).filter((el) => el && typeof el.id === "string" && typeof el.type === "string")
+              : [];
+            if (els.length > 0) {
+              e.preventDefault();
+              pasteHandledRef.current = true;
+              pasteElements(els);
+              return;
+            }
+          } catch { /* texte quelconque */ }
+        }
+        if (clipboardRef.current.length > 0 && !pasteHandledRef.current) {
+          e.preventDefault();
+          pasteHandledRef.current = true;
+          pasteElements(clipboardRef.current);
+        }
+        return;
+      }
       e.preventDefault();
+      pasteHandledRef.current = true;
       setUploading(true);
       const { x, y } = getViewportCenter();
       try {
-        await Promise.all(files.map((f, i) => uploadFile(f, x - 160, y - 110, i)));
+        const results = await Promise.allSettled(files.map((f, i) => uploadFile(f, x - 160, y - 110, i)));
+        if (results.some((r) => r.status === "rejected")) setRemoteNotice("Une image n'a pas pu être importée");
       } finally {
         setUploading(false);
       }
     };
     window.addEventListener("paste", handler);
     return () => window.removeEventListener("paste", handler);
-  }, [uploadFile, getViewportCenter]);
+  }, [uploadFile, getViewportCenter, pasteElements]);
 
   // ── Library touch-drag add (long-press from LibraryPanel → drop on canvas) ──
   const handleLibraryTouchAdd = useCallback(
@@ -2587,7 +2954,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       setUploading(true);
       const { x, y } = screenToCanvas(e.clientX, e.clientY);
       try {
-        await Promise.all(files.map((f, i) => uploadFile(f, x - 160, y - 110, i)));
+        const results = await Promise.allSettled(files.map((f, i) => uploadFile(f, x - 160, y - 110, i)));
+        if (results.some((r) => r.status === "rejected")) setRemoteNotice("Une image n'a pas pu être importée");
       } finally {
         setUploading(false);
       }
@@ -2629,14 +2997,14 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   // ── Metadata changes ──
   const handleTitleChange = (v: string) => {
     setTitle(v);
+    titleRef.current = v;
     scheduleSave({ title: v });
-    setSaved(false);
   };
 
   const handleBackgroundChange = (v: string) => {
     setBackground(v);
+    backgroundRef.current = v;
     scheduleSave({ background: v });
-    setSaved(false);
   };
 
   // ── Imperative view transform ────────────────────────────────────────────────
@@ -2698,36 +3066,56 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   };
 
   return (
-    <div className="h-screen flex flex-col bg-[var(--bg-base)] overflow-hidden">
+    // h-full (et non h-screen) : l'éditeur remplit le <main> du shell, qui
+    // tient compte de la barre d'URL mobile (dvh) et des zones de sécurité.
+    <div className="h-full flex flex-col bg-[var(--bg-base)] overflow-hidden">
+
+      {/* ── Notification ponctuelle (conflit fusionné, import en échec…) ── */}
+      {remoteNotice && (
+        <div
+          role="status"
+          className="fixed left-1/2 -translate-x-1/2 z-[400] px-3 py-2 rounded-lg text-xs bg-[var(--bg-elevated)] border border-[var(--border-default)] text-[var(--text-primary)] shadow-2xl max-w-[calc(100vw-24px)]"
+          style={{ bottom: "calc(env(safe-area-inset-bottom) + 72px)" }}
+        >
+          {remoteNotice}
+        </div>
+      )}
 
       {/* ── Top bar ── */}
       <div className="flex-shrink-0 h-11 border-b border-[var(--border-subtle)] flex items-center gap-2 px-4 select-none overflow-x-auto scrollbar-none" style={{ touchAction: "pan-x" }}>
         <button
           onClick={() => router.push("/moodboards")}
-          className="text-xs text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors flex-shrink-0"
+          className="text-xs text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors flex-shrink-0 flex items-center gap-1 pointer-coarse:min-h-10 pointer-coarse:min-w-10 justify-center"
+          title="Retour aux planches"
         >
-          ← Planches
+          <ArrowLeft size={14} /> <span className="hidden sm:inline">Planches</span>
         </button>
 
-        <span className="text-[var(--border-default)] text-xs flex-shrink-0">|</span>
+        <span className="text-[var(--border-default)] text-xs flex-shrink-0 hidden sm:inline">|</span>
 
         <input
           value={title}
           onChange={(e) => handleTitleChange(e.target.value)}
-          className="flex-1 min-w-0 bg-transparent text-sm text-[var(--text-primary)] outline-none placeholder:text-[var(--text-tertiary)]"
+          aria-label="Titre de la planche"
+          maxLength={200}
+          // min-w : sur téléphone le titre était écrasé à 0 px par les boutons.
+          className="flex-1 min-w-[7rem] bg-transparent text-sm text-[var(--text-primary)] outline-none placeholder:text-[var(--text-tertiary)]"
           placeholder="Sans titre"
         />
 
-        <span className="text-[10px] text-[var(--text-tertiary)] flex-shrink-0">
-          {uploading ? "Upload…" : saving ? "Sauvegarde…" : saved ? "Sauvegardé" : "…"}
-        </span>
+        <SyncIndicator
+          uploading={uploading}
+          status={sync.status}
+          error={sync.lastError}
+          onRetry={sync.flushNow}
+        />
 
         <div className="w-px h-4 bg-[var(--border-subtle)]" />
 
         {/* Background color */}
         <label className="relative cursor-pointer flex-shrink-0" title="Couleur de fond">
           <span
-            className="block w-5 h-5 rounded border border-[var(--border-default)]"
+            className="block w-5 h-5 pointer-coarse:w-7 pointer-coarse:h-7 rounded border border-[var(--border-default)]"
             style={{ backgroundColor: background }}
           />
           <input
@@ -2742,14 +3130,14 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
         <button
           onClick={() => setShowLibrary((v) => !v)}
-          className={`text-xs transition-colors px-1.5 py-1 rounded flex-shrink-0 ${
+          className={`text-xs transition-colors px-1.5 py-1 rounded flex-shrink-0 pointer-coarse:min-h-10 pointer-coarse:min-w-10 pointer-coarse:flex pointer-coarse:items-center pointer-coarse:justify-center ${
             showLibrary
               ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
               : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
           }`}
           title="Bibliothèque d'images"
         >
-          <span className="flex items-center gap-1"><Images size={13} strokeWidth={1.75} /> Biblio</span>
+          <span className="flex items-center gap-1"><Images size={13} strokeWidth={1.75} /> <span className="hidden sm:inline">Biblio</span></span>
         </button>
 
         <button
@@ -2758,18 +3146,18 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           // scène se monte en 100 ms, autant la couvrir par le geste.
           onMouseEnter={() => setNuagePrecharge(true)}
           onFocus={() => setNuagePrecharge(true)}
-          className="text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors px-1.5 py-1 rounded flex-shrink-0"
+          className="text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors px-1.5 py-1 rounded flex-shrink-0 pointer-coarse:min-h-10 pointer-coarse:min-w-10 pointer-coarse:flex pointer-coarse:items-center pointer-coarse:justify-center"
           title="Explorer la bibliothèque en nuage 3D"
         >
-          <span className="flex items-center gap-1"><Orbit size={13} strokeWidth={1.75} /> Nuage</span>
+          <span className="flex items-center gap-1"><Orbit size={13} strokeWidth={1.75} /> <span className="hidden sm:inline">Nuage</span></span>
         </button>
 
         <button
           onClick={() => setShowAudioRecorder(true)}
-          className="text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors px-1.5 py-1 rounded flex-shrink-0"
+          className="text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors px-1.5 py-1 rounded flex-shrink-0 pointer-coarse:min-h-10 pointer-coarse:min-w-10 pointer-coarse:flex pointer-coarse:items-center pointer-coarse:justify-center"
           title="Enregistrer un mémo audio"
         >
-          <span className="flex items-center gap-1"><Mic size={13} strokeWidth={1.75} /> Mémo</span>
+          <span className="flex items-center gap-1"><Mic size={13} strokeWidth={1.75} /> <span className="hidden sm:inline">Mémo</span></span>
         </button>
 
         <div className="w-px h-4 bg-[var(--border-subtle)]" />
@@ -2823,14 +3211,14 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         <button
           onClick={() => setShowComments((v) => !v)}
           title="Commentaires de la planche"
-          className={`text-xs transition-colors px-1.5 py-1 rounded flex-shrink-0 ${
+          className={`text-xs transition-colors px-1.5 py-1 rounded flex-shrink-0 pointer-coarse:min-h-10 pointer-coarse:min-w-10 pointer-coarse:flex pointer-coarse:items-center pointer-coarse:justify-center ${
             showComments
               ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
               : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
           }`}
         >
           <span className="flex items-center gap-1">
-            <MessageSquare size={13} strokeWidth={1.75} /> Retours
+            <MessageSquare size={13} strokeWidth={1.75} /> <span className="hidden sm:inline">Retours</span>
             {openThreadCount > 0 && (
               <span className="min-w-[15px] h-[15px] px-1 rounded-full bg-[var(--accent,#a78bfa)] text-[#1a1a1a] text-[9px] font-bold flex items-center justify-center tabular-nums">
                 {openThreadCount}
@@ -2842,7 +3230,9 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         {/* Partage unifié (visibilité + membres + lien public) — remplace l'ancien
             SharePanel token-only pour n'avoir qu'UN seul bouton Partager. */}
         <div className="flex-shrink-0">
-          <ShareButton resource="moodboards" id={initialData.id} allowEditor />
+          {/* Seul le propriétaire gère le partage : un éditeur voyait un panneau
+              vide dont toutes les actions échouaient en silence. */}
+          <ShareButton resource="moodboards" id={initialData.id} allowEditor canManage={commenter.isOwner} />
         </div>
 
         {/* Apple Pencil drawing mode toggle — touch/iPad only */}
@@ -2850,16 +3240,52 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           <button
             onClick={() => { setDrawingMode((v) => !v); }}
             title={drawingMode ? "Quitter le mode dessin" : "Mode dessin Apple Pencil"}
-            className={`flex-shrink-0 transition-colors px-2 py-1 rounded border text-xs ${
+            className={`flex-shrink-0 transition-colors px-2 py-1 rounded border text-xs pointer-coarse:min-h-10 pointer-coarse:min-w-10 flex items-center justify-center ${
               drawingMode
                 ? "bg-[var(--accent,#a78bfa)]/15 border-[var(--accent,#a78bfa)]/50 text-[var(--accent,#a78bfa)]"
                 : "border-[var(--border-subtle)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:border-[var(--border-default)]"
             }`}
           >
-            ✒
+            <PenTool size={14} />
           </button>
         )}
       </div>
+
+      {/* ── Copie locale non enregistrée retrouvée ── */}
+      {localBackup && (
+        <div className="flex-shrink-0 flex flex-wrap items-center gap-2 px-4 py-2 text-xs bg-amber-500/10 border-b border-amber-500/30 text-amber-200">
+          <History size={14} className="flex-shrink-0" />
+          <span className="flex-1 min-w-[12rem]">
+            Des modifications non enregistrées ont été retrouvées sur cet appareil
+            ({new Date(localBackup.savedAt).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })}).
+          </span>
+          <button
+            type="button"
+            className="px-2.5 py-1.5 rounded bg-amber-500/25 hover:bg-amber-500/35 text-amber-100"
+            onClick={() => {
+              const b = localBackup;
+              b.canvasData.forEach((e) => knownIdsRef.current.add(e.id));
+              elementsRef.current = b.canvasData;
+              setElements(b.canvasData);
+              pushHistory(b.canvasData);
+              nextZRef.current = Math.max(nextZRef.current, ...b.canvasData.map((e) => e.zIndex ?? 0));
+              titleRef.current = b.title; setTitle(b.title);
+              backgroundRef.current = b.background; setBackground(b.background);
+              setLocalBackup(null);
+              scheduleSave({ canvasData: b.canvasData, title: b.title, background: b.background });
+            }}
+          >
+            Restaurer
+          </button>
+          <button
+            type="button"
+            className="px-2.5 py-1.5 rounded hover:bg-white/10"
+            onClick={() => { clearLocalBackup(initialData.id); setLocalBackup(null); }}
+          >
+            Ignorer
+          </button>
+        </div>
+      )}
 
       {/* ── Body ── */}
       <div className="flex-1 flex overflow-hidden">
@@ -2970,10 +3396,11 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                 isTouchDevice={isTouchDevice}
                 onSelect={(shift) => handleSelect(el.id, shift)}
                 onContextMenu={(cx, cy) => {
-                  const vp = viewportRef.current;
-                  if (!vp) return;
-                  const r = vp.getBoundingClientRect();
-                  setContextMenu({ x: cx - r.left, y: cy - r.top });
+                  // Le clic droit agit sur l'élément VISÉ : avant, il agissait
+                  // sur l'ancienne sélection (clic droit sur B → « Supprimer »
+                  // supprimait A).
+                  if (!selectedIdsRef.current.includes(el.id)) handleSelect(el.id, false);
+                  openContextMenuAt(cx, cy);
                 }}
                 onChange={handleElemChange}
                 onDragStart={() => handleElemDragStart(el.id)}
@@ -2982,6 +3409,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                 onResize={(x, y, w, h) => handleElemResize(el.id, x, y, w, h)}
                 onResizeLive={(x, y, w, h) => handleElemResizeLive(el.id, x, y, w, h)}
                 isEditing={el.type === "text" && el.id === textEditingId}
+                passThrough={activeTool !== "select" || placingComment}
                 onDoubleClick={() => {
                   if (el.type === "text" && !el.locked) {
                     setTextEditingId(el.id);
@@ -3446,6 +3874,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
             const canGroup = selectedIds.length > 1;
             const anyLocked = selEls.some((el) => el.locked);
             const allLocked = selEls.length > 0 && selEls.every((el) => el.locked);
+            const mod = isMac ? "⌘" : "Ctrl+";
             const toggleLock = () => {
               updateElements((prev) =>
                 prev.map((el) =>
@@ -3454,50 +3883,86 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
               );
               setContextMenu(null);
             };
+            const item = "w-full flex items-center justify-between px-3 py-1.5 pointer-coarse:py-3 pointer-coarse:text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] transition-colors disabled:opacity-40 disabled:pointer-events-none";
+            const kbd = "text-[10px] text-[var(--text-tertiary)] ml-3 pointer-coarse:hidden";
+            const sep = <div className="my-1 border-t border-[var(--border-subtle)]" />;
             return (
               <div
                 data-role="context-menu"
-                className="absolute z-[300] min-w-[172px] bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-lg shadow-2xl py-1 text-xs"
+                className="absolute z-[300] min-w-[200px] max-h-[calc(100%-8px)] overflow-y-auto bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-lg shadow-2xl py-1 text-xs"
                 style={{ left: contextMenu.x, top: contextMenu.y }}
                 onMouseDown={(e) => e.stopPropagation()}
                 onTouchStart={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.preventDefault()}
               >
+                {selEls.length > 0 && (
+                  <>
+                    <button className={item} onClick={() => { copySelection(); setContextMenu(null); }}>
+                      <span>Copier</span><kbd className={kbd}>{mod}C</kbd>
+                    </button>
+                    <button className={item} onClick={() => { if (copySelection()) deleteSelected(); setContextMenu(null); }} disabled={allLocked}>
+                      <span>Couper</span><kbd className={kbd}>{mod}X</kbd>
+                    </button>
+                    <button className={item} onClick={() => { duplicateSelection(); setContextMenu(null); }}>
+                      <span>Dupliquer</span><kbd className={kbd}>{mod}D</kbd>
+                    </button>
+                  </>
+                )}
+                {hasClipboard && (
+                  <button className={item} onClick={() => { pasteInternalClipboard(); setContextMenu(null); }}>
+                    <span>Coller</span><kbd className={kbd}>{mod}V</kbd>
+                  </button>
+                )}
+                {selEls.length > 0 && (
+                  <>
+                    {sep}
+                    <button className={item} onClick={() => reorderZ("front")} disabled={allLocked}>
+                      <span>Premier plan</span><kbd className={kbd}>{mod}⇧]</kbd>
+                    </button>
+                    <button className={item} onClick={() => reorderZ("up")} disabled={allLocked}>
+                      <span>Avancer</span><kbd className={kbd}>{mod}]</kbd>
+                    </button>
+                    <button className={item} onClick={() => reorderZ("down")} disabled={allLocked}>
+                      <span>Reculer</span><kbd className={kbd}>{mod}[</kbd>
+                    </button>
+                    <button className={item} onClick={() => reorderZ("back")} disabled={allLocked}>
+                      <span>Arrière-plan</span><kbd className={kbd}>{mod}⇧[</kbd>
+                    </button>
+                  </>
+                )}
+                {(canGroup || hasGroup) && sep}
                 {canGroup && (
-                  <button
-                    onClick={handleGroup}
-                    className="w-full flex items-center justify-between px-3 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] transition-colors"
-                  >
-                    <span>Grouper la sélection</span>
-                    <kbd className="text-[10px] text-[var(--text-tertiary)] ml-3">Ctrl+G</kbd>
+                  <button onClick={handleGroup} className={item}>
+                    <span>Grouper la sélection</span><kbd className={kbd}>{mod}G</kbd>
                   </button>
                 )}
                 {hasGroup && (
-                  <button
-                    onClick={handleUngroup}
-                    className="w-full flex items-center justify-between px-3 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] transition-colors"
-                  >
-                    <span>Dégrouper</span>
-                    <kbd className="text-[10px] text-[var(--text-tertiary)] ml-3">Ctrl+⇧+G</kbd>
+                  <button onClick={handleUngroup} className={item}>
+                    <span>Dégrouper</span><kbd className={kbd}>{mod}⇧G</kbd>
                   </button>
                 )}
-                {(canGroup || hasGroup) && (
-                  <div className="my-1 border-t border-[var(--border-subtle)]" />
+                {selEls.length > 0 && (
+                  <>
+                    {sep}
+                    <button onClick={toggleLock} className={item}>
+                      <span>{anyLocked ? "Déverrouiller" : "Verrouiller"}</span><kbd className={kbd}>{mod}L</kbd>
+                    </button>
+                    {sep}
+                    <button
+                      onClick={() => { deleteSelected(); setContextMenu(null); }}
+                      disabled={allLocked}
+                      className="w-full flex items-center justify-between px-3 py-1.5 pointer-coarse:py-3 pointer-coarse:text-sm text-red-400 hover:bg-red-500/10 hover:text-red-300 transition-colors disabled:opacity-40"
+                    >
+                      <span>Supprimer</span>
+                      <kbd className="text-[10px] ml-3 pointer-coarse:hidden">⌦</kbd>
+                    </button>
+                  </>
                 )}
-                <button
-                  onClick={toggleLock}
-                  className="w-full flex items-center justify-between px-3 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] transition-colors"
-                >
-                  <span>{anyLocked ? "Déverrouiller" : "Verrouiller"}</span>
-                  <kbd className="text-[10px] text-[var(--text-tertiary)] ml-3">Ctrl+L</kbd>
-                </button>
-                <div className="my-1 border-t border-[var(--border-subtle)]" />
-                <button
-                  onClick={() => { deleteSelected(); setContextMenu(null); }}
-                  className="w-full flex items-center justify-between px-3 py-1.5 text-red-400 hover:bg-red-500/10 hover:text-red-300 transition-colors"
-                >
-                  <span>Supprimer</span>
-                  <kbd className="text-[10px] ml-3">⌦</kbd>
-                </button>
+                {selEls.length === 0 && (
+                  <button className={item} onClick={() => { zoomToFit(); setContextMenu(null); }}>
+                    <span>Tout afficher</span><kbd className={kbd}>F</kbd>
+                  </button>
+                )}
               </div>
             );
           })()}
@@ -3555,6 +4020,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
               const minX = Math.min(...selected.map((el) => el.x));
               const maxX = Math.max(...selected.map((el) => el.x + el.w));
               const minY = Math.min(...selected.map((el) => el.y));
+              const maxY = Math.max(...selected.map((el) => el.y + el.h));
               const canvasCenterX = (minX + maxX) / 2;
               // toolbarH in screen px (matches ContextualToolbar's internal constant)
               const toolbarH = isTouchDevice ? 52 : 36;
@@ -3581,6 +4047,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                     posX={0}
                     posY={toolbarH + 4}
                     isTouchDevice={isTouchDevice}
+                    // Si la barre sort par le haut, elle passe sous la sélection.
+                    flipBelowOffset={(maxY - minY) * rndScale + toolbarH + 16}
                   />
                 </div>
               );
@@ -3588,7 +4056,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           </div>
 
           {/* Keyboard shortcuts panel — hidden on touch (no physical keyboard) */}
-          {!isTouchDevice && <KeyboardShortcutsPanel />}
+          {!isTouchDevice && <KeyboardShortcutsPanel isMac={isMac} />}
 
           {/* Zoom controls (bottom-right) — buttons are 40px on touch for easy tapping */}
           <div
@@ -3763,6 +4231,73 @@ interface CanvasItemProps {
   onDoubleClick?: () => void;
   /** Called when resize drag starts — used to capture initial state for proportional scaling */
   onResizeStart?: () => void;
+  /** Le clic traverse l'élément (outil de création, épinglage). */
+  passThrough?: boolean;
+}
+
+// Indicateur d'enregistrement de la barre du haut. L'état « erreur » est
+// volontairement visible (rouge + Réessayer) : avant, un échec réseau ou une
+// réponse 4xx/5xx affichait quand même « Sauvegardé ».
+function SyncIndicator({ uploading, status, error, onRetry }: {
+  uploading: boolean;
+  status: SyncStatus;
+  error: string | null;
+  onRetry: () => void;
+}) {
+  if (uploading) {
+    return <span className="text-[10px] text-[var(--text-tertiary)] flex-shrink-0">Import…</span>;
+  }
+  if (status === "error" || status === "offline") {
+    return (
+      <button
+        type="button"
+        onClick={onRetry}
+        title={error ?? (status === "offline" ? "Hors ligne — les modifications seront envoyées au retour du réseau" : "Échec de l'enregistrement")}
+        className="flex-shrink-0 flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-red-500/15 text-red-400 hover:bg-red-500/25"
+      >
+        {status === "offline" ? <WifiOff size={11} /> : <AlertTriangle size={11} />}
+        {status === "offline" ? "Hors ligne" : "Non enregistré"} · Réessayer
+      </button>
+    );
+  }
+  const label = status === "saving" ? "Enregistrement…" : status === "pending" ? "Modifié" : "Enregistré";
+  return (
+    <span className="text-[10px] text-[var(--text-tertiary)] flex-shrink-0 flex items-center gap-1" aria-live="polite">
+      {status === "saved" && <Check size={11} />}
+      {label}
+    </span>
+  );
+}
+
+// Image d'un élément de planche, avec repli : l'original manquant retombe sur
+// la vignette, et une image introuvable (inspiration supprimée de la
+// bibliothèque, clé R2 purgée) affiche un bloc explicite au lieu d'une icône
+// d'image cassée.
+function BoardImage({ src, fallbackSrc, alt, className }: {
+  src: string;
+  fallbackSrc: string | null;
+  alt: string;
+  className: string;
+}) {
+  // Remis à zéro par la clé `src` posée par l'appelant.
+  const [stage, setStage] = useState<0 | 1 | 2>(0);
+  if (stage === 2 || (stage === 1 && !fallbackSrc)) {
+    return (
+      <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-[var(--bg-surface)] text-[var(--text-tertiary)] text-[11px] text-center p-2">
+        <ImageOff size={18} />
+        <span>Image introuvable</span>
+      </div>
+    );
+  }
+  return (
+    <img
+      src={stage === 1 && fallbackSrc ? fallbackSrc : src}
+      alt={alt}
+      draggable={false}
+      className={className}
+      onError={() => setStage((s) => (s === 0 && fallbackSrc ? 1 : 2))}
+    />
+  );
 }
 
 const LockIcon = () => (
@@ -3794,6 +4329,7 @@ function CanvasItem({
   isEditing = false,
   onDoubleClick,
   onResizeStart,
+  passThrough = false,
 }: CanvasItemProps) {
   // Use inline style for outline — more reliable than Tailwind classes
   // and guarantees "none" on non-selected elements regardless of browser defaults
@@ -3847,6 +4383,10 @@ function CanvasItem({
         // Without this check, the element would capture the click and start a drag
         // instead of letting the canvas pan.
         if (spaceHeld) return;
+        // Outil de création actif (texte, forme, ligne) ou épinglage d'un
+        // commentaire : le clic doit atteindre la planche, pour annoter PAR-
+        // DESSUS une image au lieu de la sélectionner.
+        if (passThrough) return;
         e.stopPropagation();
         onSelect(e.shiftKey);
       }}
@@ -3875,7 +4415,9 @@ function CanvasItem({
       }}
       dragAxis={dragAxis}
       enableResizing={selected && !element.locked && !isTouchDevice && element.type !== "linear"}
-      disableDragging={!!element.locked || !!forceDragDisabled}
+      // Espace maintenu = déplacement de la vue : l'élément ne doit pas bouger
+      // en même temps ; idem avec un outil de création actif.
+      disableDragging={!!element.locked || !!forceDragDisabled || spaceHeld || passThrough}
       className="canvas-item group"
     >
       <ElementContent element={element} selected={selected} onChange={onChange} zoom={zoom} isVisible={isVisible} isEditing={isEditing} onDoubleClick={onDoubleClick} />
@@ -3907,8 +4449,11 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     label: "Vue",
     rows: [
       ["Espace + glisser", "Déplacer la vue"],
+      ["Clic molette + glisser", "Déplacer la vue"],
       ["Ctrl + scroll", "Zoom"],
+      ["Ctrl + + / −", "Zoom avant / arrière"],
       ["F", "Ajuster à la sélection"],
+      ["Ctrl + 0", "Tout afficher"],
       ["Shift + 1", "Zoom 100 %"],
     ],
   },
@@ -3919,6 +4464,17 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       ["Shift + clic", "Ajouter à la sélection"],
       ["Ctrl + A", "Tout sélectionner"],
       ["Glisser (vide)", "Rectangle de sélection"],
+      ["Clic droit", "Menu de l'élément"],
+    ],
+  },
+  {
+    label: "Outils",
+    rows: [
+      ["V", "Sélection"],
+      ["R / E", "Rectangle / ellipse"],
+      ["L / A", "Ligne / flèche"],
+      ["T", "Texte"],
+      ["Double-clic", "Modifier un texte"],
     ],
   },
   {
@@ -3934,8 +4490,8 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     label: "Éditer",
     rows: [
       ["Ctrl + Z", "Annuler"],
-      ["Ctrl + Y", "Rétablir"],
-      ["Ctrl + C / V", "Copier / Coller"],
+      ["Ctrl + Shift + Z / Y", "Rétablir"],
+      ["Ctrl + C / X / V", "Copier / Couper / Coller"],
       ["Ctrl + D", "Dupliquer"],
       ["Suppr", "Supprimer"],
       ["Échap", "Désélectionner"],
@@ -3947,12 +4503,16 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       ["Ctrl + G", "Grouper"],
       ["Ctrl + Shift + G", "Dégrouper"],
       ["Ctrl + L", "Verrouiller / déverrouiller"],
+      ["Ctrl + ] / [", "Avancer / reculer"],
+      ["Ctrl + Shift + ] / [", "Premier plan / arrière-plan"],
     ],
   },
 ];
 
-function KeyboardShortcutsPanel() {
+function KeyboardShortcutsPanel({ isMac = false }: { isMac?: boolean }) {
   const [open, setOpen] = useState(false);
+  // ⌘ / ⌥ sur Mac au lieu de Ctrl / Alt.
+  const fmt = (k: string) => (isMac ? k.replace(/Ctrl \+ /g, "⌘ ").replace(/Alt \+ /g, "⌥ ").replace(/Shift \+ /g, "⇧ ") : k);
 
   return (
     <div
@@ -3993,7 +4553,7 @@ function KeyboardShortcutsPanel() {
                       {desc}
                     </span>
                     <kbd className="flex-shrink-0 text-[10px] text-[var(--text-tertiary)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded px-1.5 py-0.5 font-mono whitespace-nowrap">
-                      {kbd}
+                      {fmt(kbd)}
                     </kbd>
                   </div>
                 ))}
@@ -4074,10 +4634,11 @@ function ElementContent({
         className="w-full h-full overflow-hidden relative pointer-events-none"
         style={{ borderRadius: br }}
       >
-        <img
+        <BoardImage
+          key={url}
           src={url}
+          fallbackSrc={el.thumbnailKey && url !== getThumbnailUrl(el.thumbnailKey) ? getThumbnailUrl(el.thumbnailKey) : null}
           alt={el.title}
-          draggable={false}
           className={`absolute inset-0 w-full h-full ${fit === "contain" ? "object-contain" : "object-cover"}`}
         />
       </div>
