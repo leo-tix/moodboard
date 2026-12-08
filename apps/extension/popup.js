@@ -32,6 +32,7 @@ saveBtn.addEventListener('click', () => {
   data.moodboardsAt = null;
 
   chrome.storage.local.set(data, () => {
+    if (token) chrome.runtime.sendMessage({ action: 'syncInstagram' }, () => renderIgSync());
     status.textContent = '✓ Enregistré';
     setTimeout(() => { status.textContent = ''; }, 2000);
   });
@@ -114,4 +115,50 @@ updateDownloadBtn.addEventListener('click', () => {
 
 updateOpenExtBtn.addEventListener('click', () => {
   chrome.tabs.create({ url: 'chrome://extensions/' });
+});
+
+// ── Synchro des cookies Instagram ────────────────────────────────────────────
+// Statut de la synchro faite par background.js (syncInstagramCookies) : la
+// ligne n'apparaît qu'avec un token, et reste cachée pour un compte non-admin
+// (403 → la fonctionnalité ne le concerne pas).
+const igRow     = document.getElementById('igRow');
+const igStatus  = document.getElementById('igStatus');
+const igSyncBtn = document.getElementById('igSync');
+
+function ago(ts) {
+  const min = Math.round((Date.now() - ts) / 60000);
+  if (min < 1) return "à l'instant";
+  if (min < 60) return `il y a ${min} min`;
+  const h = Math.round(min / 60);
+  return h < 48 ? `il y a ${h} h` : `il y a ${Math.round(h / 24)} j`;
+}
+
+function renderIgSync() {
+  chrome.storage.local.get(['apiToken', 'igSyncStatus', 'igSyncAt'], (r) => {
+    if (!r.apiToken || r.igSyncStatus === 'forbidden') { igRow.style.display = 'none'; return; }
+    igRow.style.display = 'flex';
+    if (r.igSyncStatus === 'no_session') {
+      igStatus.textContent = 'Connecte-toi à instagram.com dans Chrome pour activer la synchro.';
+    } else if (r.igSyncStatus && r.igSyncStatus.startsWith('error')) {
+      igStatus.textContent = 'Dernière synchro échouée' + (r.igSyncAt ? ` · réussie ${ago(r.igSyncAt)}` : '');
+    } else if (r.igSyncAt) {
+      igStatus.textContent = `Session synchronisée ${ago(r.igSyncAt)}`;
+    } else {
+      igStatus.textContent = 'Pas encore synchronisée';
+    }
+  });
+}
+renderIgSync();
+
+igSyncBtn.addEventListener('click', () => {
+  igSyncBtn.disabled = true;
+  igStatus.textContent = 'Synchronisation…';
+  chrome.runtime.sendMessage({ action: 'syncInstagram', force: true }, (r) => {
+    igSyncBtn.disabled = false;
+    if (r && !r.ok && r.error && !['no_session', 'forbidden'].includes(r.error)) {
+      igStatus.textContent = `Échec : ${r.error}`;
+      return;
+    }
+    renderIgSync();
+  });
 });

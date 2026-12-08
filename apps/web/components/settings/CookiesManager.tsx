@@ -143,6 +143,14 @@ function PlatformCard({
         )}
       </div>
 
+      {platform === "instagram" && (
+        <p className="mt-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+          Synchronisé automatiquement par l&apos;extension Chrome (v1.3+) : reste connecté à
+          instagram.com dans Chrome, la session est renvoyée dès qu&apos;elle change et au moins
+          une fois par jour. Le collage manuel ci-dessous reste possible en secours.
+        </p>
+      )}
+
       <button
         onClick={() => setTutorialOpen((v) => !v)}
         className="mt-3 flex items-center gap-1 text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors"
