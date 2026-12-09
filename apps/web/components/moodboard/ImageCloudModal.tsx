@@ -2,20 +2,12 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { X, Loader2 } from "lucide-react";
+import { X, Loader2, CheckSquare, RotateCw } from "lucide-react";
 import { ImageCloudScene } from "@/components/moodboard/ImageCloudScene";
 import { getThumbnailUrl } from "@/lib/storage/urls";
 import { MODES, type CloudMode } from "@/lib/moodboard/cloudLayout";
+import { versCharge, estRebond, type LibraryAddPayload } from "@/lib/moodboard/libraryInsert";
 import type { CloudImage } from "@/app/api/library/cloud/route";
-
-export interface CloudPick {
-  inspirationId: string;
-  storageKey: string;
-  thumbnailKey: string;
-  title: string;
-  width: number | null;
-  height: number | null;
-}
 
 interface Props {
   open: boolean;
@@ -24,7 +16,8 @@ interface Props {
   onClose: () => void;
   /** Identifiants déjà présents sur la planche — assombris dans le nuage. */
   dejaPosees: Set<string>;
-  onAdd: (pick: CloudPick) => void;
+  /** Une image (clic) ou un lot (« Ajouter (N) ») : un seul appel = un seul ajout sur la planche. */
+  onAdd: (items: LibraryAddPayload[]) => void;
 }
 
 interface CarteEnVol {
@@ -36,14 +29,45 @@ interface CarteEnVol {
 
 export function ImageCloudModal({ open, precharger, onClose, dejaPosees, onAdd }: Props) {
   const [images, setImages] = useState<CloudImage[] | null>(null);
+  const [tronque, setTronque] = useState(false);
   const [erreur, setErreur] = useState<string | null>(null);
   const [mode, setMode] = useState<CloudMode>("tags");
   const [progres, setProgres] = useState({ c: 0, t: 0 });
   const [vols, setVols] = useState<CarteEnVol[]>([]);
   const [ajoutees, setAjoutees] = useState(0);
   const [taille, setTaille] = useState(7);
+  const [selection, setSelection] = useState<Set<string>>(() => new Set());
+  const [modeSelection, setModeSelection] = useState(false);
+  const [aConfirmer, setAConfirmer] = useState<{ img: CloudImage; x: number; y: number } | null>(null);
+  const [tactile, setTactile] = useState(false);
   const scene = useRef<HTMLDivElement>(null);
+  const boutonLot = useRef<HTMLButtonElement>(null);
   const volId = useRef(0);
+  const dernierPick = useRef<{ id: string; t: number } | null>(null);
+
+  // Gestes affichés selon l'appareil : un écran tactile sans souris n'a ni
+  // molette ni Maj.
+  useEffect(() => {
+    const mq = window.matchMedia("(hover: none) and (pointer: coarse)");
+    const maj = () => setTactile(mq.matches);
+    maj();
+    mq.addEventListener("change", maj);
+    return () => mq.removeEventListener("change", maj);
+  }, []);
+
+  // Chaque ouverture est une nouvelle session : compteur, sélection et
+  // erreur repartent de zéro (une erreur réseau passée relance le chargement).
+  // (Ajustement pendant le rendu plutôt qu'un effet : pas de rendu en cascade.)
+  const [ouvertAvant, setOuvertAvant] = useState(open);
+  if (open !== ouvertAvant) {
+    setOuvertAvant(open);
+    if (open) {
+      setErreur(null);
+      setAjoutees(0);
+      setSelection(new Set());
+      setAConfirmer(null);
+    }
+  }
 
   // Taille des vignettes : transmise par événement DOM, pas par prop. La
   // scène se remonterait autrement, et rechargerait tous les atlas pour un
@@ -59,58 +83,110 @@ export function ImageCloudModal({ open, precharger, onClose, dejaPosees, onAdd }
   // appel (latence de la base) contre 100 ms pour monter toute la scène. Le
   // survol du bouton suffit à prendre cette avance, sans rien coûter à qui
   // n'ouvre jamais le nuage.
+  // Après un échec, remettre `erreur` à null (Réessayer, réouverture) relance.
   useEffect(() => {
-    if ((!open && !precharger) || images) return;
+    if ((!open && !precharger) || images || erreur) return;
     let vivant = true;
     fetch("/api/library/cloud")
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((d) => { if (vivant) setImages(d.images ?? []); })
+      .then((d) => {
+        if (!vivant) return;
+        setImages(d.images ?? []);
+        setTronque(!!d.tronque);
+      })
       .catch(() => { if (vivant) setErreur("Impossible de charger la bibliothèque."); });
     return () => { vivant = false; };
-  }, [open, precharger, images]);
+  }, [open, precharger, images, erreur]);
 
   useEffect(() => {
     if (!open) return;
-    const onEsc = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      // Échap ferme d'abord la petite confirmation, puis le nuage.
+      if (aConfirmer) setAConfirmer(null);
+      else onClose();
+    };
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
-  }, [open, onClose]);
+  }, [open, onClose, aConfirmer]);
+
+  const lancerVol = useCallback((url: string, x: number, y: number) => {
+    // La carte part du point cliqué et file vers le coin bas-droit, où se
+    // trouve le compteur : le geste reste lisible sans fermer le nuage, ce
+    // qui permet d'enchaîner les ajouts.
+    const id = ++volId.current;
+    setVols((v) => [...v, { id, url, x, y }]);
+    window.setTimeout(() => setVols((v) => v.filter((c) => c.id !== id)), 900);
+  }, []);
+
+  const inserer = useCallback(
+    (img: CloudImage, x: number, y: number) => {
+      onAdd([versCharge(img)]);
+      setAjoutees((n) => n + 1);
+      lancerVol(getThumbnailUrl(img.k), x, y);
+    },
+    [onAdd, lancerVol],
+  );
+
+  const basculer = useCallback((id: string) => {
+    setSelection((s) => {
+      const n = new Set(s);
+      if (n.has(id)) n.delete(id); else n.add(id);
+      return n;
+    });
+  }, []);
 
   const surPick = useCallback(
-    (img: CloudImage, x: number, y: number) => {
-      onAdd({
-        inspirationId: img.id,
-        storageKey: img.s,
-        thumbnailKey: img.k,
-        title: img.t,
-        width: img.w,
-        height: img.h,
-      });
-      setAjoutees((n) => n + 1);
-      // La carte part du point cliqué et file vers le coin bas-droit, où se
-      // trouve le compteur : le geste reste lisible sans fermer le nuage, ce
-      // qui permet d'enchaîner les ajouts.
-      const id = ++volId.current;
-      setVols((v) => [...v, { id, url: getThumbnailUrl(img.k), x, y }]);
-      window.setTimeout(() => setVols((v) => v.filter((c) => c.id !== id)), 900);
+    (img: CloudImage, x: number, y: number, opts?: { multi: boolean }) => {
+      const t = performance.now();
+      if (estRebond(dernierPick.current, img.id, t)) return;
+      dernierPick.current = { id: img.id, t };
+      setAConfirmer(null);
+      if (modeSelection || opts?.multi) { basculer(img.id); return; }
+      // Déjà posée : on demande, plutôt que de créer un doublon par mégarde.
+      if (dejaPosees.has(img.id)) { setAConfirmer({ img, x, y }); return; }
+      inserer(img, x, y);
     },
-    [onAdd],
+    [modeSelection, basculer, dejaPosees, inserer],
   );
+
+  const ajouterLot = useCallback(() => {
+    if (!images || selection.size === 0) return;
+    const lot = images.filter((i) => selection.has(i.id));
+    if (lot.length === 0) return;
+    // Un seul appel : une seule mise à jour de la planche, en grille, et un
+    // seul cran d'annulation.
+    onAdd(lot.map(versCharge));
+    setAjoutees((n) => n + lot.length);
+    setSelection(new Set());
+    const r = boutonLot.current?.getBoundingClientRect();
+    if (r) lancerVol(getThumbnailUrl(lot[0].k), r.left + r.width / 2, r.top + r.height / 2);
+  }, [images, selection, onAdd, lancerVol]);
 
   if (!open || typeof document === "undefined") return null;
 
-  const chargement = !images || (progres.t > 0 && progres.c < progres.t);
+  const chargement = !erreur && (!images || (progres.t > 0 && progres.c < progres.t));
+  const dejaDansLot = images && selection.size > 0
+    ? [...selection].filter((id) => dejaPosees.has(id)).length
+    : 0;
+  const aide = tactile
+    ? ["Un doigt pour tourner", "Deux doigts pour déplacer", "Pincer pour zoomer", "Appui long pour s'approcher",
+       modeSelection ? "Toucher pour cocher" : "Toucher pour ajouter"]
+    : ["Glisser pour tourner", "Clic droit ou Maj + glisser pour déplacer", "Molette pour zoomer",
+       "Appui long ou F pour s'approcher · R pour recentrer",
+       modeSelection ? "Cliquer pour cocher" : "Cliquer pour ajouter · Maj + clic pour cocher"];
 
   return createPortal(
     <div className="fixed inset-0 z-[200] bg-[var(--bg-base)]/97 backdrop-blur-sm flex flex-col">
-      {/* Barre : modes de tri à gauche, compteur et fermeture à droite. */}
-      <div className="flex items-center gap-4 px-4 py-3 border-b border-[var(--border-subtle)] shrink-0">
-        <div className="flex items-center gap-1">
+      {/* Barre : modes de tri à gauche (défilables sur petit écran), puis
+          taille et sélection ; compteur et fermeture à droite. */}
+      <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--border-subtle)] shrink-0 min-w-0">
+        <div className="flex items-center gap-1 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {MODES.map((m) => (
             <button
               key={m.id}
               onClick={() => setMode(m.id)}
-              className={`px-2.5 py-1.5 rounded-lg text-xs transition-colors ${
+              className={`shrink-0 whitespace-nowrap px-2.5 py-1.5 rounded-lg text-xs transition-colors ${
                 mode === m.id
                   ? "bg-[var(--text-primary)] text-[var(--bg-base)]"
                   : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
@@ -121,16 +197,31 @@ export function ImageCloudModal({ open, precharger, onClose, dejaPosees, onAdd }
           ))}
         </div>
 
-        <label className="flex items-center gap-2 text-[11px] text-[var(--text-tertiary)]">
-          Taille
+        <label className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--text-tertiary)]">
+          <span className="hidden md:inline">Taille</span>
           <input
             type="range" min={3} max={16} step={0.5} value={taille}
             onChange={(e) => setTaille(Number(e.target.value))}
-            className="w-24 accent-[var(--text-primary)]"
+            aria-label="Taille des vignettes"
+            className="w-16 md:w-24 accent-[var(--text-primary)]"
           />
         </label>
 
-        <span className="ml-auto flex items-center gap-3 text-xs text-[var(--text-tertiary)]">
+        <button
+          onClick={() => setModeSelection((v) => !v)}
+          aria-pressed={modeSelection}
+          title={tactile ? "Toucher une image la coche au lieu de l'ajouter" : "Cliquer une image la coche au lieu de l'ajouter (ou Maj + clic)"}
+          className={`shrink-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs transition-colors ${
+            modeSelection
+              ? "bg-[var(--text-primary)] text-[var(--bg-base)]"
+              : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+          }`}
+        >
+          <CheckSquare size={12} strokeWidth={2} />
+          Sélection
+        </button>
+
+        <span className="ml-auto shrink-0 flex items-center gap-3 text-xs text-[var(--text-tertiary)]">
           {chargement && (
             <span className="flex items-center gap-1.5">
               <Loader2 size={12} className="animate-spin" strokeWidth={2} />
@@ -154,25 +245,95 @@ export function ImageCloudModal({ open, precharger, onClose, dejaPosees, onAdd }
 
       <div className="relative flex-1 min-h-0">
         {erreur ? (
-          <p className="absolute inset-0 flex items-center justify-center text-sm text-red-400">{erreur}</p>
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3">
+            <p className="text-sm text-red-400">{erreur}</p>
+            <button
+              onClick={() => setErreur(null)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:opacity-80 transition-opacity"
+            >
+              <RotateCw size={12} strokeWidth={2} />
+              Réessayer
+            </button>
+          </div>
         ) : images && images.length === 0 ? (
           <p className="absolute inset-0 flex items-center justify-center text-sm text-[var(--text-tertiary)]">
             Ta bibliothèque est vide.
           </p>
         ) : images ? (
-          <div ref={scene} className="absolute inset-0">
+          <div ref={scene} data-taille={taille} className="absolute inset-0">
           <ImageCloudScene
             images={images}
             mode={mode}
             dejaPosees={dejaPosees}
+            selection={selection}
             onPick={surPick}
             onProgres={(c, t) => setProgres({ c, t })}
           />
           </div>
         ) : null}
 
-        <p className="pointer-events-none absolute bottom-4 right-5 text-[10px] uppercase tracking-wide text-[var(--text-tertiary)] leading-relaxed text-right">
-          Glisser pour tourner<br />Molette pour zoomer<br />Cliquer pour ajouter
+        {tronque && images && !erreur && (
+          <p className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-[var(--bg-elevated)] text-[11px] text-[var(--text-secondary)] whitespace-nowrap">
+            Les {images.length.toLocaleString("fr-FR")} images les plus récentes sont affichées : ta bibliothèque en compte davantage.
+          </p>
+        )}
+
+        {/* Confirmation d'un doublon, au point cliqué. */}
+        {aConfirmer && (
+          <div
+            role="dialog"
+            aria-label="Image déjà sur la planche"
+            className="fixed z-[205] flex items-center gap-2 px-3 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shadow-lg text-xs text-[var(--text-primary)]"
+            style={{
+              left: Math.max(8, Math.min(aConfirmer.x - 150, (typeof window !== "undefined" ? window.innerWidth : 1000) - 308)),
+              top: Math.max(8, aConfirmer.y + 16),
+            }}
+          >
+            <span className="whitespace-nowrap">Déjà sur la planche — ajouter quand même ?</span>
+            <button
+              autoFocus
+              onClick={() => { const c = aConfirmer; setAConfirmer(null); inserer(c.img, c.x, c.y); }}
+              className="px-2 py-1 rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)]"
+            >
+              Ajouter
+            </button>
+            <button
+              onClick={() => setAConfirmer(null)}
+              className="px-2 py-1 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-base)]"
+            >
+              Annuler
+            </button>
+          </div>
+        )}
+
+        {/* Lot coché : un seul ajout, en grille. */}
+        {selection.size > 0 && (
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 px-2 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shadow-lg text-xs">
+            <button
+              ref={boutonLot}
+              onClick={ajouterLot}
+              className="px-3 py-1.5 rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)] whitespace-nowrap"
+            >
+              Ajouter ({selection.size})
+            </button>
+            {dejaDansLot > 0 && (
+              <span className="text-[var(--text-tertiary)] whitespace-nowrap">
+                dont {dejaDansLot} déjà sur la planche
+              </span>
+            )}
+            <button
+              onClick={() => setSelection(new Set())}
+              className="px-2 py-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-base)] whitespace-nowrap"
+            >
+              Tout décocher
+            </button>
+          </div>
+        )}
+
+        <p className={`pointer-events-none absolute bottom-4 right-5 text-[10px] uppercase tracking-wide text-[var(--text-tertiary)] leading-relaxed text-right ${selection.size > 0 ? "hidden md:block" : ""}`}>
+          {aide.map((l, i) => (
+            <span key={i}>{i > 0 && <br />}{l}</span>
+          ))}
         </p>
       </div>
 

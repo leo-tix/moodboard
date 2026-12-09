@@ -63,6 +63,7 @@ model User {
   moodboardComments MoodboardComment[]
   visits           Visit[]
   tags             Tag[]
+  cloudIaLayout    CloudIaLayout?
 
   // Graphe social (connexions mutuelles) — back-relations des deux côtés.
   connectionsRequested Connection[] @relation("ConnReq")
@@ -385,6 +386,20 @@ model Inspiration {
   @@index([userId])
   @@index([aiStatus])
   @@map("inspirations")
+}
+
+// Disposition « IA » du nuage 3D des planches, mise en cache par profil
+// (voir apps/web/lib/moodboard/cloudIaCache.ts). Recalculée quand la
+// signature change : nombre d'images analysées + date du dernier embedding
+// + empreinte des ids. payload = { v: 1, k, p: { inspirationId: [x, y, z, groupe] } }.
+model CloudIaLayout {
+  userId    String   @id
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  signature String
+  payload   Json
+  updatedAt DateTime @updatedAt
+
+  @@map("cloud_ia_layouts")
 }
 
 enum AiAnalysisStatus {

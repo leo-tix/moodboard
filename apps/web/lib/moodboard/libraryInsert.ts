@@ -1,5 +1,6 @@
 import type { ImageElement } from "@/lib/moodboard/types";
 import { disposerEnGrille, placerAuPremierCreux, type Boite } from "@/lib/moodboard/placement";
+import type { CloudImage } from "@/app/api/library/cloud/route";
 
 /** Image de la bibliothèque prête à être posée sur une planche. */
 export type LibraryAddPayload = {
@@ -44,8 +45,19 @@ export function tailleImage(item: LibraryAddPayload, enLot: boolean): { w: numbe
   // on borne aussi la hauteur.
   let w = enLot ? 320 : Math.min(480, Math.max(160, item.width ?? 320));
   if (enLot && w / ratio > 480) w = Math.max(120, Math.round(480 * ratio));
-  return { w, h: Math.round(w / ratio), ratio };
+  let h = Math.round(w / ratio);
+  // Les panoramiques très plats donneraient une hauteur de 20 px : l'arrondi
+  // y fausserait le ratio de plusieurs pour cent. Avec un petit côté d'au
+  // moins 64 px, l'erreur d'arrondi reste sous 0,8 %.
+  if (h < COTE_MIN) {
+    h = COTE_MIN;
+    w = Math.round(COTE_MIN * ratio);
+  }
+  return { w, h, ratio };
 }
+
+/** Plus petit côté d'une image posée : 0,5 px d'arrondi / 64 px < 0,8 %. */
+const COTE_MIN = 64;
 
 /**
  * Construit les éléments image d'une insertion depuis la bibliothèque.
@@ -116,4 +128,23 @@ export function remplacerImage(el: ImageElement, item: LibraryAddPayload): Image
     h: Math.round(el.w / ratio),
     crop: undefined, // un recadrage ne vaut que pour l'image d'origine
   };
+}
+
+/** Image du nuage 3D → même charge que le panneau Bibliothèque. */
+export function versCharge(img: CloudImage): LibraryAddPayload {
+  return {
+    inspirationId: img.id,
+    storageKey: img.s,
+    thumbnailKey: img.k,
+    title: img.t,
+    width: img.w,
+    height: img.h,
+    isAnimated: img.a,
+  };
+}
+
+/** Anti-rebond du nuage : un double-clic rapide sur la même image ne compte qu'une fois. */
+export const ANTI_REBOND_MS = 400;
+export function estRebond(precedent: { id: string; t: number } | null, id: string, t: number): boolean {
+  return !!precedent && precedent.id === id && t - precedent.t < ANTI_REBOND_MS;
 }

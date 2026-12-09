@@ -24,8 +24,8 @@ import type {
   AudioElement,
 } from "@/lib/moodboard/types";
 import { LibraryPanel } from "@/components/moodboard/LibraryPanel";
-import { ImageCloudModal, type CloudPick } from "@/components/moodboard/ImageCloudModal";
-import { placerAuPremierCreux } from "@/lib/moodboard/placement";
+import { ImageCloudModal } from "@/components/moodboard/ImageCloudModal";
+import { fusionnerSession } from "@/lib/moodboard/historySession";
 import { LibraryDock, useLibraryShortcut, ImageLibraryMenuItems } from "@/components/moodboard/LibraryDock";
 import { construireImagesBibliotheque, parseLibraryDragData, remplacerImage, LIBRARY_DRAG_MIME, type LibraryAddPayload } from "@/lib/moodboard/libraryInsert";
 import { useOwnedInspirations, markOwnedInspirations, openInspirationInLibrary } from "@/components/moodboard/useOwnedInspirations";
@@ -189,6 +189,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   // Nuage 3D de la bibliothèque, en survol de la planche.
   const [nuageOuvert, setNuageOuvert] = useState(false);
   const [nuagePrecharge, setNuagePrecharge] = useState(false);
+  const nuageOuvertRef = useRef(false); // lu par le gestionnaire clavier
   // Mémo audio (2026-07-14) — même popup d'enregistrement que le carnet de
   // visite (VoiceMemoRecorder généralisé), voir addAudio ci-dessous.
   const [showAudioRecorder, setShowAudioRecorder] = useState(false);
@@ -1598,7 +1599,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   }, [updateElements]);
 
   // ── Zoom-to-fit helper ──
-  const zoomToFit = useCallback((targetIds?: string[], opts?: { instant?: boolean }) => {
+  const zoomToFit = useCallback((targetIds?: string[], opts?: { instant?: boolean; zoomMax?: number }) => {
     const vp = viewportRef.current;
     if (!vp) return;
     const { width, height } = vp.getBoundingClientRect();
@@ -1611,7 +1612,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     // s'ouvrir zoomée à 500 % sur un téléphone.
     const fit = computeFitView(targets, width, height, {
       zoomMin: ZOOM_MIN,
-      zoomMax: isSelection ? ZOOM_MAX : 1,
+      zoomMax: opts?.zoomMax ?? (isSelection ? ZOOM_MAX : 1),
     });
     if (!fit) return;
     zoomTargetRef.current = fit.zoom;
@@ -1776,6 +1777,11 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       // Track modifier keys (always, even in inputs)
       if (e.key === "Shift") { setShiftHeld(true); shiftHeldRef.current = true; }
       if (e.key === "Alt")   { altHeldRef.current = true; }
+
+      // Nuage 3D ouvert en plein écran : ses propres touches (flèches, R, +/-)
+      // ne doivent ni déplacer ni supprimer les images qu'il vient de poser
+      // (elles sont sélectionnées), ni annuler en pleine session.
+      if (nuageOuvertRef.current) return;
 
       if (e.code === "Space" && !inInput) {
         e.preventDefault();
@@ -2775,33 +2781,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   // (L'ancien `addImage` — ajout empilé au centre exact de la vue — est
   // remplacé par `insererDepuisBibliotheque`, plus bas, après screenToCanvas.)
 
-  // Ajout depuis le nuage 3D. Diffère de `addImage` sur un seul point : la
-  // position. On en enchaîne plusieurs d'affilée, donc les empiler au centre
-  // du viewport comme le fait l'ajout classique produirait un tas.
-  const ajouterDepuisNuage = useCallback(
-    (pick: CloudPick) => {
-      const ratio = pick.width && pick.height ? pick.width / pick.height : 16 / 9;
-      const W = Math.min(480, Math.max(160, pick.width ?? 320));
-      const H = Math.round(W / ratio);
-      const centre = getViewportCenter();
-      const occupees = elementsRef.current.map((e) => ({ x: e.x, y: e.y, w: e.w, h: e.h }));
-      const { x, y } = placerAuPremierCreux(occupees, { w: W, h: H }, centre);
-      const el: ImageElement = {
-        id: makeId(),
-        type: "image",
-        x: snap(x), y: snap(y), w: W, h: H,
-        zIndex: ++nextZRef.current,
-        inspirationId: pick.inspirationId,
-        storageKey: pick.storageKey,
-        thumbnailKey: pick.thumbnailKey,
-        title: pick.title,
-        aspectRatio: ratio,
-        isAnimated: false,
-      };
-      updateElements((prev) => [...prev, el]);
-    },
-    [getViewportCenter, updateElements, snap],
-  );
+  // (L'ajout depuis le nuage 3D passe lui aussi par `insererDepuisBibliotheque` :
+  // voir « Nuage 3D : session d'ajouts », plus bas.)
 
   // ── Add audio memo (2026-07-14) — même carte carrée partout (300×300 par
   // défaut, redimensionnable comme tout élément du canvas). ──
@@ -3231,8 +3212,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   // grille propre s'il y en a plusieurs (lib/moodboard/placement.ts).
   // Les images posées sont sélectionnées : on peut les déplacer d'un geste.
   const insererDepuisBibliotheque = useCallback(
-    (items: LibraryAddPayload[], at?: { clientX: number; clientY: number }) => {
-      if (items.length === 0) return;
+    (items: LibraryAddPayload[], at?: { clientX: number; clientY: number }): string[] => {
+      if (items.length === 0) return [];
       let centre = at ? screenToCanvas(at.clientX, at.clientY) : getViewportCenter();
       // Mobile : la bottom-sheet masque le bas de la vue → on vise le centre
       // de la partie visible, au-dessus d'elle.
@@ -3254,12 +3235,67 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       // sont accessibles, inutile de le redemander au serveur.
       markOwnedInspirations(items.map((i) => i.inspirationId));
       updateElements((prev) => [...prev, ...els]);
+      // Ajouts rapprochés (nuage 3D : plusieurs clics avant le prochain rendu) :
+      // le suivant doit voir celui-ci comme occupé, sinon ils s'empilent.
+      elementsRef.current = [...elementsRef.current, ...els];
       const ids = els.map((e) => e.id);
       selectedIdsRef.current = ids;
       setSelectedIds(ids);
+      return ids;
     },
     [screenToCanvas, getViewportCenter, updateElements]
   );
+
+  // ── Nuage 3D : session d'ajouts ──
+  // Le nuage insère par le même chemin que le panneau Bibliothèque (taille,
+  // grille, sélection, fiches possédées, bottom-sheet mobile). La session
+  // entière — de l'ouverture à la fermeture — ne fait qu'UN cran d'annulation,
+  // et à la fermeture la vue cadre ce qui vient d'être posé.
+  const nuageAncreRef = useRef<CanvasElement[] | null>(null);
+  const nuageAjoutsRef = useRef<string[]>([]);
+
+  const ouvrirNuage = useCallback(() => {
+    nuageAncreRef.current = historyRef.current[historyIdxRef.current] ?? null;
+    nuageAjoutsRef.current = [];
+    // Interdit au premier ajout de se fondre dans un geste précédent
+    // (regroupement à 700 ms de pushHistory) : l'ancre doit rester intacte.
+    lastCoalesceRef.current = null;
+    nuageOuvertRef.current = true;
+    setNuageOuvert(true);
+  }, []);
+
+  const ajouterDepuisNuage = useCallback(
+    (items: LibraryAddPayload[]) => {
+      nuageAjoutsRef.current.push(...insererDepuisBibliotheque(items));
+    },
+    [insererDepuisBibliotheque],
+  );
+
+  const fermerNuage = useCallback(() => {
+    nuageOuvertRef.current = false;
+    setNuageOuvert(false);
+    const ancre = nuageAncreRef.current;
+    nuageAncreRef.current = null;
+    if (ancre) {
+      const f = fusionnerSession(historyRef.current, historyIdxRef.current, ancre);
+      if (f) {
+        historyRef.current = f.historique;
+        historyIdxRef.current = f.indice;
+        lastCoalesceRef.current = null;
+      }
+    }
+    // Seuls les ajouts encore présents (un Ctrl+Z pendant la session a pu en
+    // retirer). Zoom plafonné au zoom courant : on recule et on recentre si
+    // besoin, sans plonger sur une image seule.
+    const presents = new Set(elementsRef.current.map((e) => e.id));
+    const ids = nuageAjoutsRef.current.filter((id) => presents.has(id));
+    nuageAjoutsRef.current = [];
+    if (ids.length === 0) return;
+    selectedIdsRef.current = ids;
+    setSelectedIds(ids);
+    // Après le démontage du nuage : le viewport a retrouvé sa taille.
+    requestAnimationFrame(() => zoomToFit(ids, { zoomMax: zoomRef.current }));
+  }, [zoomToFit]);
 
   // ── Remplacer l'image d'un élément (clic droit → « Remplacer l'image… ») ──
   const remplacerImageDepuisBibliotheque = useCallback(
@@ -3537,7 +3573,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         </button>
 
         <button
-          onClick={() => setNuageOuvert(true)}
+          onClick={ouvrirNuage}
           // Le survol lance le chargement : la requête prend 2 s là où la
           // scène se monte en 100 ms, autant la couvrir par le geste.
           onMouseEnter={() => setNuagePrecharge(true)}
@@ -3676,7 +3712,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           exporting={exporting}
           exportTransparent={exportTransparent}
           onToggleTransparent={() => setExportTransparent((v) => !v)}
-          onOpenCloud={() => setNuageOuvert(true)}
+          onOpenCloud={ouvrirNuage}
           onPrefetchCloud={() => setNuagePrecharge(true)}
           onRecordMemo={() => setShowAudioRecorder(true)}
           onAddPhoto={() => openPhotoPicker()}
@@ -3728,7 +3764,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         <ImageCloudModal
           open={nuageOuvert}
           precharger={nuagePrecharge}
-          onClose={() => setNuageOuvert(false)}
+          onClose={fermerNuage}
           dejaPosees={dejaPosees}
           onAdd={ajouterDepuisNuage}
         />
