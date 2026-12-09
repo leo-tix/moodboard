@@ -6,8 +6,12 @@ import {
   Lock, LockOpen, Trash2, LayoutGrid, LayoutPanelTop,
   AlignStartVertical, AlignCenterVertical, AlignEndVertical,
   AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal,
-  AlignLeft, AlignCenter, AlignRight, ArrowLeft, ArrowRight,
+  AlignLeft, AlignCenter, AlignRight,
+  ExternalLink, Replace, Underline, Strikethrough, Crop, RotateCcw,
 } from "lucide-react";
+import { LinearContextControls, ShapeContextControls } from "@/components/moodboard/shapes/ShapeContextControls";
+import { FontFamilySelect, FontSizeControl, TextMoreOptions } from "@/components/moodboard/TextStyleControls";
+import { getImageCrop } from "@/lib/moodboard/imageCrop";
 import type {
   CanvasElement,
   ImageElement,
@@ -40,6 +44,21 @@ interface Props {
    * simple recadrage vertical contre le bord haut.
    */
   flipBelowOffset?: number;
+  /**
+   * Optionnel : actions « bibliothèque » d'une image seule (ouvrir sa fiche
+   * dans un nouvel onglet, la remplacer par une autre image de la bibliothèque).
+   */
+  imageLibrary?: {
+    canOpen: (inspirationId: string) => boolean;
+    onOpen: (inspirationId: string) => void;
+    onReplace: (elementId: string) => void;
+  };
+  /** Ouvre l'édition du texte d'une forme (bouton « Texte » de la barre). */
+  onEditShapeLabel?: (id: string) => void;
+  /** Image seule : entrer en mode recadrage. */
+  onCropImage?: (id: string) => void;
+  /** Image recadrée : retirer le recadrage (image entière). */
+  onResetImageCrop?: (id: string) => void;
 }
 
 // ── Recadrage dans la zone visible ──────────────────────────────────────────
@@ -140,7 +159,7 @@ function ToolBtn({
       onClick={onClick}
       className={`rounded transition-colors flex items-center justify-center gap-0.5 flex-shrink-0 ${
         isTouch
-          ? "min-w-[40px] h-[40px] px-2.5 text-[13px]"
+          ? "min-w-[44px] h-[44px] px-2.5 text-[13px]"
           : "min-w-[22px] h-[22px] px-1 text-[11px]"
       } ${
         active
@@ -269,7 +288,7 @@ function OpacitySlider({ value, onChange }: { value: number; onChange: (v: numbe
         title="Opacité"
         onClick={() => setOpen((v) => !v)}
         className={`rounded transition-colors text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] ${
-          isTouch ? "h-[40px] px-3 text-[13px]" : "h-[22px] px-1.5 text-[11px]"
+          isTouch ? "h-[44px] px-3 text-[13px]" : "h-[22px] px-1.5 text-[11px]"
         }`}
       >
         {Math.round(value * 100)}%
@@ -416,6 +435,10 @@ export function ContextualToolbar({
   posY,
   isTouchDevice = false,
   flipBelowOffset,
+  imageLibrary,
+  onEditShapeLabel,
+  onCropImage,
+  onResetImageCrop,
 }: Props) {
   // Hooks avant tout retour anticipé (règles des hooks).
   const rootRef = useRef<HTMLDivElement>(null);
@@ -565,8 +588,8 @@ export function ContextualToolbar({
     );
   };
 
-  // Height of the toolbar bar: ~44px on touch, ~32px on desktop
-  const toolbarH = isTouchDevice ? 52 : 36;
+  // Hauteur de la barre : boutons de 44 px au doigt (cible minimale iOS), 22 px à la souris.
+  const toolbarH = isTouchDevice ? 56 : 36;
 
   return (
     <TouchCtx.Provider value={isTouchDevice}>
@@ -611,25 +634,63 @@ export function ContextualToolbar({
       {single && (
         <>
           {/* Image */}
-          {single.type === "image" && (
-            <>
-              <ToolBtn
-                title="Couvrir (rogner pour remplir)"
-                active={(single as ImageElement).objectFit !== "contain"}
-                onClick={() => upd(single.id, { objectFit: "cover" })}
-              >
-                Cover
-              </ToolBtn>
-              <ToolBtn
-                title="Adapter (afficher entièrement)"
-                active={(single as ImageElement).objectFit === "contain"}
-                onClick={() => upd(single.id, { objectFit: "contain" })}
-              >
-                Fit
-              </ToolBtn>
-              <Sep />
-            </>
-          )}
+          {single.type === "image" && (() => {
+            // Le recadrage prime sur Cover/Fit : choisir l'un des deux retire
+            // le recadrage (annulable).
+            const cropped = !!getImageCrop(single as ImageElement);
+            return (
+              <>
+                {onCropImage && (
+                  <ToolBtn
+                    title="Recadrer (double-clic sur l'image)"
+                    active={cropped}
+                    onClick={() => { if (!single.locked) onCropImage(single.id); }}
+                  >
+                    <Crop size={13} strokeWidth={1.75} />
+                  </ToolBtn>
+                )}
+                {cropped && onResetImageCrop && (
+                  <ToolBtn title="Réinitialiser le recadrage" onClick={() => onResetImageCrop(single.id)}>
+                    <RotateCcw size={13} strokeWidth={1.75} />
+                  </ToolBtn>
+                )}
+                {onCropImage && <Sep />}
+                <ToolBtn
+                  title="Couvrir (rogner pour remplir)"
+                  active={!cropped && (single as ImageElement).objectFit !== "contain"}
+                  onClick={() => upd(single.id, { objectFit: "cover", crop: undefined })}
+                >
+                  Cover
+                </ToolBtn>
+                <ToolBtn
+                  title="Adapter (afficher entièrement)"
+                  active={!cropped && (single as ImageElement).objectFit === "contain"}
+                  onClick={() => upd(single.id, { objectFit: "contain", crop: undefined })}
+                >
+                  Fit
+                </ToolBtn>
+                <Sep />
+                {imageLibrary && (
+                  <>
+                    {!single.locked && (
+                      <ToolBtn title="Remplacer l'image (bibliothèque)" onClick={() => imageLibrary.onReplace(single.id)}>
+                        <Replace size={13} strokeWidth={1.75} />
+                      </ToolBtn>
+                    )}
+                    {imageLibrary.canOpen((single as ImageElement).inspirationId) && (
+                      <ToolBtn
+                        title="Ouvrir dans la bibliothèque (nouvel onglet)"
+                        onClick={() => imageLibrary.onOpen((single as ImageElement).inspirationId)}
+                      >
+                        <ExternalLink size={13} strokeWidth={1.75} />
+                      </ToolBtn>
+                    )}
+                    <Sep />
+                  </>
+                )}
+              </>
+            );
+          })()}
 
           {/* Text */}
           {single.type === "text" && (
@@ -649,35 +710,57 @@ export function ContextualToolbar({
               ))}
               <Sep />
               <ToolBtn
-                title="Gras"
+                title="Gras (Ctrl+B)"
                 active={(single as TextElement).bold}
                 onClick={() => upd(single.id, { bold: !(single as TextElement).bold })}
               >
                 <strong className="font-bold">B</strong>
               </ToolBtn>
               <ToolBtn
-                title="Italique"
+                title="Italique (Ctrl+I)"
                 active={(single as TextElement).italic}
                 onClick={() => upd(single.id, { italic: !(single as TextElement).italic })}
               >
                 <em>I</em>
               </ToolBtn>
-              <input
-                type="number"
+              <ToolBtn
+                title="Souligné (Ctrl+U)"
+                active={!!(single as TextElement).underline}
+                onClick={() => upd(single.id, { underline: !(single as TextElement).underline })}
+              >
+                <Underline size={13} strokeWidth={1.75} />
+              </ToolBtn>
+              <ToolBtn
+                title="Barré"
+                active={!!(single as TextElement).strike}
+                onClick={() => upd(single.id, { strike: !(single as TextElement).strike })}
+              >
+                <Strikethrough size={13} strokeWidth={1.75} />
+              </ToolBtn>
+              <Sep />
+              <FontFamilySelect
+                value={(single as TextElement).fontFamily}
+                bold={(single as TextElement).bold}
+                italic={(single as TextElement).italic}
+                isTouch={isTouchDevice}
+                onChange={(id) => upd(single.id, { fontFamily: id })}
+              />
+              <FontSizeControl
                 value={(single as TextElement).fontSize}
-                onChange={(e) =>
-                  upd(single.id, { fontSize: Math.max(6, Math.min(300, Number(e.target.value))) })
-                }
-                onMouseDown={(e) => e.stopPropagation()}
-                className="w-10 bg-transparent text-[11px] text-[var(--text-primary)] text-center outline-none border border-[var(--border-subtle)] rounded h-[22px] mx-0.5"
-                min={6}
-                max={300}
-                title="Taille de police"
+                isTouch={isTouchDevice}
+                onChange={(fs) => upd(single.id, { fontSize: fs })}
               />
               <ColorSwatch
                 value={(single as TextElement).color}
                 onChange={(v) => upd(single.id, { color: v })}
                 title="Couleur du texte"
+              />
+              <TextMoreOptions
+                lineHeight={(single as TextElement).lineHeight}
+                letterSpacing={(single as TextElement).letterSpacing}
+                backgroundColor={(single as TextElement).backgroundColor}
+                isTouch={isTouchDevice}
+                onChange={(patch) => upd(single.id, patch)}
               />
               <Sep />
             </>
@@ -709,146 +792,38 @@ export function ContextualToolbar({
                 title="Couleur du texte"
                 label="A"
               />
+              <FontFamilySelect
+                value={(single as StickyElement).fontFamily}
+                isTouch={isTouchDevice}
+                onChange={(id) => upd(single.id, { fontFamily: id })}
+              />
               <Sep />
             </>
           )}
 
-          {/* Shape */}
+          {/* Forme / ligne : réglages partagés avec le panneau d'outil
+              (components/moodboard/shapes/ShapeContextControls.tsx). */}
           {single.type === "shape" && (
-            <>
-              <ColorSwatch
-                value={(single as ShapeElement).fillColor === "transparent" ? "#000000" : (single as ShapeElement).fillColor}
-                onChange={(v) => upd(single.id, { fillColor: v })}
-                title="Couleur de remplissage"
-                label="F"
-              />
-              <button
-                title="Pas de remplissage"
-                onClick={() => upd(single.id, { fillColor: "transparent" })}
-                className={`rounded text-[10px] px-1 h-[22px] flex-shrink-0 transition-colors ${
-                  (single as ShapeElement).fillColor === "transparent"
-                    ? "bg-[var(--accent,#a78bfa)]/20 text-[var(--accent,#a78bfa)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
-                }`}
-              >
-                ∅
-              </button>
-              <ColorSwatch
-                value={(single as ShapeElement).strokeColor}
-                onChange={(v) => upd(single.id, { strokeColor: v })}
-                title="Couleur de bordure"
-                label="S"
-              />
-              <input
-                type="number"
-                value={(single as ShapeElement).strokeWidth}
-                min={0}
-                max={40}
-                onChange={(e) => upd(single.id, { strokeWidth: Math.max(0, Number(e.target.value)) })}
-                onMouseDown={(e) => e.stopPropagation()}
-                className="w-9 bg-transparent text-[11px] text-[var(--text-primary)] text-center outline-none border border-[var(--border-subtle)] rounded h-[22px] mx-0.5"
-                title="Épaisseur de bordure"
-              />
-              {(["solid", "dashed", "dotted"] as const).map((s) => (
-                <button
-                  key={s}
-                  title={s}
-                  onClick={() => upd(single.id, { strokeStyle: s })}
-                  className={`rounded px-1.5 h-[22px] flex-shrink-0 text-[10px] transition-colors ${
-                    (single as ShapeElement).strokeStyle === s
-                      ? "bg-[var(--accent,#a78bfa)]/20 text-[var(--accent,#a78bfa)]"
-                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
-                  }`}
-                >
-                  {s === "solid" ? "—" : s === "dashed" ? "╌" : "·····"}
-                </button>
-              ))}
-              {(single as ShapeElement).shape === "rectangle" && (
-                <input
-                  type="number"
-                  value={(single as ShapeElement).cornerRadius ?? 0}
-                  min={0}
-                  max={200}
-                  onChange={(e) => upd(single.id, { cornerRadius: Math.max(0, Number(e.target.value)) })}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  className="w-9 bg-transparent text-[11px] text-[var(--text-primary)] text-center outline-none border border-[var(--border-subtle)] rounded h-[22px] mx-0.5"
-                  title="Rayon des coins"
-                />
-              )}
-              <Sep />
-            </>
+            <ShapeContextControls
+              el={single as ShapeElement}
+              touch={isTouchDevice}
+              onPatch={(patch) => upd(single.id, patch)}
+              onEditLabel={onEditShapeLabel && !single.locked ? () => onEditShapeLabel(single.id) : undefined}
+            />
           )}
-
-          {/* Linear (line / arrow) */}
+          {single.type === "shape" && (single as ShapeElement).label && (
+            <FontFamilySelect
+              value={(single as ShapeElement).fontFamily}
+              isTouch={isTouchDevice}
+              onChange={(id) => upd(single.id, { fontFamily: id })}
+            />
+          )}
           {single.type === "linear" && (
-            <>
-              <ColorSwatch
-                value={(single as LinearElement).strokeColor}
-                onChange={(v) => upd(single.id, { strokeColor: v })}
-                title="Couleur du trait"
-              />
-              <input
-                type="number"
-                value={(single as LinearElement).strokeWidth}
-                min={1}
-                max={40}
-                onChange={(e) => upd(single.id, { strokeWidth: Math.max(1, Number(e.target.value)) })}
-                onMouseDown={(e) => e.stopPropagation()}
-                className="w-9 bg-transparent text-[11px] text-[var(--text-primary)] text-center outline-none border border-[var(--border-subtle)] rounded h-[22px] mx-0.5"
-                title="Épaisseur"
-              />
-              {(["solid", "dashed", "dotted"] as const).map((s) => (
-                <button
-                  key={s}
-                  title={s}
-                  onClick={() => upd(single.id, { strokeStyle: s })}
-                  className={`rounded px-1.5 h-[22px] flex-shrink-0 text-[10px] transition-colors ${
-                    (single as LinearElement).strokeStyle === s
-                      ? "bg-[var(--accent,#a78bfa)]/20 text-[var(--accent,#a78bfa)]"
-                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
-                  }`}
-                >
-                  {s === "solid" ? "—" : s === "dashed" ? "╌" : "·····"}
-                </button>
-              ))}
-              <Sep />
-              {/* Arrowhead toggles */}
-              {(single as LinearElement).subtype === "arrow" && (
-                <>
-                  <button
-                    title="Pointe de départ"
-                    onClick={() =>
-                      upd(single.id, {
-                        startArrowhead: (single as LinearElement).startArrowhead === "none" ? "arrow" : "none",
-                      })
-                    }
-                    className={`rounded px-1.5 h-[22px] flex-shrink-0 text-[11px] transition-colors ${
-                      (single as LinearElement).startArrowhead !== "none"
-                        ? "bg-[var(--accent,#a78bfa)]/20 text-[var(--accent,#a78bfa)]"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
-                    }`}
-                  >
-                    <ArrowLeft size={13} strokeWidth={1.75} />
-                  </button>
-                  <button
-                    title="Pointe de fin"
-                    onClick={() =>
-                      upd(single.id, {
-                        endArrowhead: (single as LinearElement).endArrowhead === "none" ? "arrow" : "none",
-                      })
-                    }
-                    className={`rounded px-1.5 h-[22px] flex-shrink-0 text-[11px] transition-colors ${
-                      (single as LinearElement).endArrowhead !== "none"
-                        ? "bg-[var(--accent,#a78bfa)]/20 text-[var(--accent,#a78bfa)]"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
-                    }`}
-                  >
-                    <ArrowRight size={13} strokeWidth={1.75} />
-                  </button>
-                  <Sep />
-                </>
-              )}
-            </>
+            <LinearContextControls
+              el={single as LinearElement}
+              touch={isTouchDevice}
+              onPatch={(patch) => upd(single.id, patch)}
+            />
           )}
 
           {/* Opacity (single only) */}

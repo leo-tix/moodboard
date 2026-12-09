@@ -59,6 +59,8 @@ export function ShareButton({
   label = "Partager",
   canManage = true,
   initialPublicToken = null,
+  labelClassName,
+  buttonClassName,
 }: {
   resource: string;
   id: string;
@@ -66,6 +68,10 @@ export function ShareButton({
   label?: string;
   canManage?: boolean;
   initialPublicToken?: string | null;
+  /** Classes du libellé (ex. `hidden lg:inline` : icône seule sur tablette). */
+  labelClassName?: string;
+  /** Classes ajoutées au bouton (ex. cibles tactiles agrandies). */
+  buttonClassName?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [visibility, setVisibility] = useState<Visibility>("PRIVATE");
@@ -209,9 +215,11 @@ export function ShareButton({
         type="button"
         // Chargement déclenché à l'ouverture (pas dans un effet : évite un rendu en cascade).
         onClick={() => { setError(null); setOpen(true); void load(); }}
-        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
+        title={label}
+        aria-label={label}
+        className={cn("inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors", buttonClassName)}
       >
-        <Share2 size={14} strokeWidth={2} /> {label}
+        <Share2 size={14} strokeWidth={2} /> <span className={labelClassName}>{label}</span>
       </button>
 
       {/* PORTAL vers <body> : le panneau est `fixed`, mais un ancêtre appliquant

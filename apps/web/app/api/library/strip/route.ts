@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 
 // Même distance perceptuelle que /search et /api/inspirations/color-search
 // (gardées en sync manuellement, pas de module partagé pour ce petit calcul).
@@ -13,39 +13,91 @@ function colorDistance(hex1: string, hex2: string): number {
 }
 const COLOR_THRESHOLD = 120;
 
+// « Images proches » (panneau bibliothèque des planches) : seuil plus large
+// que la fiche détail (0.75) — on cherche de quoi composer, pas des quasi-
+// doublons — et plafond de résultats pour garder la requête vectorielle bornée.
+const SIMILAR_THRESHOLD = 0.6;
+const SIMILAR_MAX = 150;
+
+type Sort = "recent" | "oldest" | "title";
+
+/**
+ * GET /api/library/strip — liste légère (image principale) des inspirations
+ * du profil courant. Utilisée par la bande de la galerie ET par le panneau
+ * Bibliothèque de l'éditeur de planches. Lecture seule.
+ *
+ * Paramètres : q, categoryId, tags, yearFrom, yearTo, color, sort
+ * (recent|oldest|title), offset + limit (pagination, `hasMore` en retour),
+ * similarTo (id d'une inspiration du profil → tri par proximité d'embedding).
+ */
 export async function GET(req: NextRequest) {
   const session = await auth();
   if (!session?.user?.id) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const userId = session.user.id;
 
   const sp = req.nextUrl.searchParams;
   const limitParam = sp.get("limit");
-  const limit = limitParam ? Math.min(parseInt(limitParam, 10) || 200, 500) : 200;
+  const limit = limitParam ? Math.min(Math.max(parseInt(limitParam, 10) || 200, 1), 500) : 200;
+  const offset = Math.max(parseInt(sp.get("offset") ?? "0", 10) || 0, 0);
   const q = sp.get("q")?.trim() ?? "";
   const categoryId = sp.get("categoryId") ?? "";
   const tagsParam = sp.get("tags") ?? "";
   const tags = tagsParam ? tagsParam.split(",").filter(Boolean) : [];
-  const yearFrom = sp.get("yearFrom") ? parseInt(sp.get("yearFrom")!, 10) : null;
-  const yearTo = sp.get("yearTo") ? parseInt(sp.get("yearTo")!, 10) : null;
+  const yearFrom = sp.get("yearFrom") ? parseInt(sp.get("yearFrom")!, 10) || null : null;
+  const yearTo = sp.get("yearTo") ? parseInt(sp.get("yearTo")!, 10) || null : null;
   const colorHex = (sp.get("color") ?? "").replace("#", "").toUpperCase();
   const isColorSearch = /^[0-9A-F]{6}$/.test(colorHex);
+  const sortParam = sp.get("sort");
+  const sort: Sort = sortParam === "oldest" || sortParam === "title" ? sortParam : "recent";
+  const similarTo = sp.get("similarTo")?.trim() ?? "";
 
-  const where: Prisma.InspirationWhereInput = {
-    userId:     session.user.id,
-    status:     "READY",
-    isArchived: false,
-    isAccepted: true,
-    ...(q && {
+  // Proximité d'embedding : ids ordonnés, calculés AVANT les autres filtres
+  // (qui s'y appliquent ensuite). La jointure `self` exige que l'image de
+  // référence appartienne au profil : impossible de sonder l'embedding d'autrui.
+  let similarIds: string[] | null = null;
+  if (similarTo) {
+    const rows = await db.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT i.id
+      FROM inspirations i
+      JOIN inspirations self ON self.id = ${similarTo} AND self."userId" = ${userId}
+      WHERE i."userId" = ${userId}
+        AND i.id != ${similarTo}
+        AND i.embedding IS NOT NULL
+        AND self.embedding IS NOT NULL
+        AND i."isArchived" = false
+        AND 1 - (i.embedding <=> self.embedding) >= ${SIMILAR_THRESHOLD}
+      ORDER BY i.embedding <=> self.embedding
+      LIMIT ${SIMILAR_MAX}
+    `);
+    similarIds = rows.map((r) => r.id);
+    if (similarIds.length === 0) return NextResponse.json({ items: [], hasMore: false });
+  }
+
+  const and: Prisma.InspirationWhereInput[] = [];
+  if (q) {
+    and.push({
       OR: [
         { title:       { contains: q, mode: "insensitive" } },
         { author:      { contains: q, mode: "insensitive" } },
         { description: { contains: q, mode: "insensitive" } },
+        { country:     { contains: q, mode: "insensitive" } },
+        { location:    { contains: q, mode: "insensitive" } },
+        { exposition:  { contains: q, mode: "insensitive" } },
         { tags: { some: { tag: { name: { contains: q, mode: "insensitive" } } } } },
+        { categories: { some: { category: { name: { contains: q, mode: "insensitive" } } } } },
       ],
-    }),
+    });
+  }
+  for (const slug of tags) and.push({ tags: { some: { tag: { slug } } } });
+
+  const where: Prisma.InspirationWhereInput = {
+    userId,
+    status:     "READY",
+    isArchived: false,
+    isAccepted: true,
+    ...(and.length > 0 && { AND: and }),
+    ...(similarIds && { id: { in: similarIds } }),
     ...(categoryId && { categories: { some: { categoryId } } }),
-    ...(tags.length > 0 && {
-      AND: tags.map((slug) => ({ tags: { some: { tag: { slug } } } })),
-    }),
     ...((yearFrom || yearTo) && {
       year: {
         ...(yearFrom && { gte: yearFrom }),
@@ -55,6 +107,15 @@ export async function GET(req: NextRequest) {
     ...(isColorSearch && { colorPalette: { some: {} } }),
   };
 
+  const orderBy: Prisma.InspirationOrderByWithRelationInput[] =
+    sort === "oldest" ? [{ createdAt: "asc" }, { id: "asc" }]
+    : sort === "title" ? [{ title: "asc" }, { id: "asc" }]
+    : [{ createdAt: "desc" }, { id: "desc" }];
+
+  // Recherche couleur / proximité : tri en mémoire sur un lot borné, la
+  // pagination aussi. Sinon pagination directe en base (+1 ligne pour savoir
+  // s'il en reste).
+  const inMemory = isColorSearch || !!similarIds;
   const rows = await db.inspiration.findMany({
     where,
     select: {
@@ -67,26 +128,38 @@ export async function GET(req: NextRequest) {
       },
       colorPalette: isColorSearch ? { select: { hex: true } } : false,
     },
-    orderBy: { createdAt: "desc" },
-    take: isColorSearch ? 500 : limit,
+    orderBy,
+    skip: inMemory ? 0 : offset,
+    take: inMemory ? 500 : limit + 1,
   });
 
-  let sorted = rows;
-  if (isColorSearch) {
-    const target = `#${colorHex}`;
-    sorted = rows
-      .map((r) => {
-        const palette = (r as { colorPalette?: { hex: string }[] }).colorPalette ?? [];
-        const minDist = palette.length ? Math.min(...palette.map((c) => colorDistance(target, c.hex))) : 999;
-        return { ...r, _colorDistance: minDist };
-      })
-      .filter((r) => r._colorDistance <= COLOR_THRESHOLD)
-      .sort((a, b) => a._colorDistance - b._colorDistance)
-      .slice(0, limit);
+  let page = rows;
+  let hasMore = false;
+  if (inMemory) {
+    let sorted = rows;
+    if (isColorSearch) {
+      const target = `#${colorHex}`;
+      sorted = rows
+        .map((r) => {
+          const palette = (r as { colorPalette?: { hex: string }[] }).colorPalette ?? [];
+          const minDist = palette.length ? Math.min(...palette.map((c) => colorDistance(target, c.hex))) : 999;
+          return { ...r, _colorDistance: minDist };
+        })
+        .filter((r) => r._colorDistance <= COLOR_THRESHOLD)
+        .sort((a, b) => a._colorDistance - b._colorDistance);
+    } else if (similarIds) {
+      const rank = new Map(similarIds.map((id, i) => [id, i]));
+      sorted = [...rows].sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0));
+    }
+    page = sorted.slice(offset, offset + limit);
+    hasMore = sorted.length > offset + limit;
+  } else {
+    hasMore = rows.length > limit;
+    page = rows.slice(0, limit);
   }
 
   return NextResponse.json({
-    items: sorted.map((r) => ({
+    items: page.map((r) => ({
       id: r.id,
       title: r.title,
       thumbnailKey: r.images[0]?.thumbnailKey ?? null,
@@ -95,5 +168,6 @@ export async function GET(req: NextRequest) {
       height: r.images[0]?.height ?? null,
       isAnimated: r.images[0]?.isAnimated ?? false,
     })),
+    hasMore,
   });
 }

@@ -14,11 +14,24 @@ import type {
   LinearElement,
   AudioElement,
 } from "@/lib/moodboard/types";
-import { buildCachedStroke, drawCachedStroke } from "@/lib/moodboard/pencil";
+import { getCachedStroke, drawCachedStroke, type CachedStroke } from "@/lib/moodboard/pencil";
 import { AudioBlockCard } from "@/components/audio/AudioBlockCard";
 import { CommentsLayer, type CommentsLayerHandle } from "@/components/moodboard/comments/CommentsLayer";
 import { CommentsPanel } from "@/components/moodboard/comments/CommentsPanel";
 import { useMoodboardComments } from "@/components/moodboard/comments/useComments";
+import { useViewerLibraryMenu } from "@/components/moodboard/ViewerLibraryMenu";
+import {
+  computeFitView,
+  isDoubleTap,
+  useCanvasPageLock,
+  DOUBLE_TAP_MS,
+  type TapRecord,
+} from "@/components/moodboard/mobile/useMobileCanvas";
+import { ImageLightbox } from "@/components/moodboard/mobile/ImageLightbox";
+import { LinearSvg, ShapeSvg } from "@/components/moodboard/shapes/ShapeRender";
+import { textBoxStyle, textContentStyle } from "@/lib/moodboard/text";
+import { fontFamilyCss } from "@/lib/moodboard/fonts";
+import { cropImgStyle, getImageCrop } from "@/lib/moodboard/imageCrop";
 
 interface Props {
   data: {
@@ -41,6 +54,12 @@ interface Props {
     viewerName: string | null;
     isOwner: boolean;
   };
+  /**
+   * Visiteur connecté : peut-il avoir une bibliothèque ? Active le clic droit
+   * « Ouvrir dans la bibliothèque » sur SES images (contrôlé côté serveur par
+   * /api/library/owned). Absent/false → aucune requête, menu natif.
+   */
+  libraryAccess?: boolean;
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -77,6 +96,8 @@ const GUIDE_ROWS: [string, string][] = [
   ["1 doigt · Glisser", "Déplacer la vue"],
   ["2 doigts · Pincer", "Zoom avant / arrière"],
   ["2 doigts · Glisser", "Déplacer la vue"],
+  ["Double-tap", "Zoom avant · tout afficher"],
+  ["Tap sur une image", "Plein écran"],
   ["Molette / Trackpad", "Déplacer · Ctrl+molette = zoom"],
   ["F", "Tout afficher"],
 ];
@@ -151,7 +172,7 @@ interface StrokeCanvasHandle {
 const StrokeCanvas = forwardRef<StrokeCanvasHandle, { strokeElements: StrokeElement[] }>(
   function StrokeCanvas({ strokeElements }, ref) {
     const canvasRef = useRef<HTMLCanvasElement>(null);
-    const cacheRef  = useRef(new Map<string, ReturnType<typeof buildCachedStroke>>());
+    const cacheRef  = useRef(new Map<string, CachedStroke>());
     const stateRef  = useRef({ pan: { x: 0, y: 0 }, zoom: 1 });
 
     const draw = useCallback(() => {
@@ -166,11 +187,8 @@ const StrokeCanvas = forwardRef<StrokeCanvasHandle, { strokeElements: StrokeElem
 
       const sorted = [...strokeElements].sort((a, b) => a.zIndex - b.zIndex);
       for (const el of sorted) {
-        const sid = el.stroke.id;
-        if (!cacheRef.current.has(sid)) {
-          cacheRef.current.set(sid, buildCachedStroke(el.stroke));
-        }
-        const cached = cacheRef.current.get(sid)!;
+        // Cache par id, reconstruit si l'objet Stroke a changé.
+        const cached = getCachedStroke(cacheRef.current, el.stroke);
 
         const sx = el.originW > 0 ? el.w / el.originW : 1;
         const sy = el.originH > 0 ? el.h / el.originH : 1;
@@ -234,7 +252,7 @@ const StrokeCanvas = forwardRef<StrokeCanvasHandle, { strokeElements: StrokeElem
 
 // ── Main component ─────────────────────────────────────────────────────────────
 
-export function MoodboardViewer({ data, comments }: Props) {
+export function MoodboardViewer({ data, comments, libraryAccess }: Props) {
   const viewportRef      = useRef<HTMLDivElement>(null);
   const canvasWrapperRef = useRef<HTMLDivElement>(null);
   const strokeCanvasRef  = useRef<StrokeCanvasHandle>(null);
@@ -380,29 +398,49 @@ export function MoodboardViewer({ data, comments }: Props) {
     kickZoomAnimation();
   }, [kickZoomAnimation]);
 
-  const zoomToFit = useCallback(() => {
+  // Cadrage « tout afficher » : marge adaptée à l'écran (téléphone compris) et
+  // jamais au-delà de 100 % (une planche presque vide ne s'ouvre pas à 500 %).
+  const computeFit = useCallback(() => {
     const vp = viewportRef.current;
-    if (!vp || data.canvasData.length === 0) return;
+    if (!vp) return null;
     const { width, height } = vp.getBoundingClientRect();
-    const minX = Math.min(...data.canvasData.map((el) => el.x));
-    const minY = Math.min(...data.canvasData.map((el) => el.y));
-    const maxX = Math.max(...data.canvasData.map((el) => el.x + el.w));
-    const maxY = Math.max(...data.canvasData.map((el) => el.y + el.h));
-    const bw   = maxX - minX;
-    const bh   = maxY - minY;
-    const PAD  = 80;
-    const newZoom = Math.min(
-      ZOOM_MAX, Math.max(ZOOM_MIN,
-        Math.min((width - PAD * 2) / Math.max(1, bw), (height - PAD * 2) / Math.max(1, bh))
-      )
-    );
-    zoomTargetRef.current = newZoom;
-    panTargetRef.current  = {
-      x: (width  - bw * newZoom) / 2 - minX * newZoom,
-      y: (height - bh * newZoom) / 2 - minY * newZoom,
-    };
+    return computeFitView(data.canvasData, width, height, { zoomMin: ZOOM_MIN, zoomMax: 1 });
+  }, [data.canvasData]);
+
+  const zoomToFit = useCallback(() => {
+    const fit = computeFit();
+    if (!fit) return;
+    zoomTargetRef.current = fit.zoom;
+    panTargetRef.current  = fit.pan;
     kickZoomAnimation();
-  }, [data.canvasData, kickZoomAnimation]);
+  }, [computeFit, kickZoomAnimation]);
+
+  // ── Plein écran d'une image (tap sur une image) ──
+  const [lightbox, setLightbox] = useState<ImageElement | null>(null);
+  const closeLightbox = useCallback(() => setLightbox(null), []);
+  // Appelés par les gestionnaires tactiles natifs (montés une fois) : refs.
+  const doubleTapZoomRef = useRef<(vx: number, vy: number) => void>(() => {});
+  const openImageAtRef   = useRef<(vx: number, vy: number) => void>(() => {});
+  useEffect(() => {
+    // Double-tap : zoom ×2 sous le doigt, ou retour au cadrage global si l'on
+    // est déjà nettement plus zoomé que lui.
+    doubleTapZoomRef.current = (vx, vy) => {
+      const fit = computeFit();
+      if (fit && zoomRef.current > fit.zoom * 1.25) zoomToFit();
+      else applyZoom(Math.max(zoomRef.current * 2, (fit?.zoom ?? 0.5) * 2), vx, vy);
+    };
+    // Tap simple : l'image la plus haute sous le doigt passe en plein écran
+    // (un mémo posé dessus la masque, comme à l'écran).
+    openImageAtRef.current = (vx, vy) => {
+      const cx = (vx - panRef.current.x) / zoomRef.current;
+      const cy = (vy - panRef.current.y) / zoomRef.current;
+      const z = (el: CanvasElement) => (el.type === "sticky" ? el.zIndex + 100000 : el.zIndex);
+      const top = data.canvasData
+        .filter((el) => el.type !== "stroke" && cx >= el.x && cx <= el.x + el.w && cy >= el.y && cy <= el.y + el.h)
+        .sort((a, b) => z(b) - z(a))[0];
+      if (top?.type === "image") setLightbox(top as ImageElement);
+    };
+  }, [computeFit, zoomToFit, applyZoom, data.canvasData]);
 
   // ── Cancel rAF on unmount ──
   useEffect(() => {
@@ -429,9 +467,24 @@ export function MoodboardViewer({ data, comments }: Props) {
     if (didFitRef.current) return;
     didFitRef.current = true;
     // Wait one tick so getBoundingClientRect() returns actual dimensions.
-    const t = setTimeout(zoomToFit, 60);
+    // Cadrage immédiat (pas d'animation depuis 100 %) : sur téléphone la
+    // planche apparaît directement en entier.
+    const t = setTimeout(() => {
+      const fit = computeFit();
+      if (!fit) return;
+      zoomRef.current = fit.zoom;
+      panRef.current = { ...fit.pan };
+      zoomTargetRef.current = fit.zoom;
+      panTargetRef.current = { ...fit.pan };
+      applyViewTransform(fit.pan.x, fit.pan.y, fit.zoom);
+      setDisplayZoom(fit.zoom);
+    }, 60);
     return () => clearTimeout(t);
-  }, [zoomToFit]);
+  }, [computeFit, applyViewTransform]);
+
+  // Page figée pendant la consultation : pas de zoom auto iOS sur les champs
+  // de commentaire, pas de rebond / rafraîchissement au glisser.
+  useCanvasPageLock();
 
   // ── Wheel handler (must be non-passive to call preventDefault) ──
   useEffect(() => {
@@ -483,8 +536,15 @@ export function MoodboardViewer({ data, comments }: Props) {
     // Point de départ du tap à un doigt + a-t-il bougé au-delà du seuil ?
     const tapRef        = { current: null as { x: number; y: number; moved: boolean } | null };
     const TAP_SLOP = 8;
+    // Double-tap vs tap simple (plein écran d'image) : le tap simple attend
+    // DOUBLE_TAP_MS pour s'assurer qu'aucun second tap ne suit.
+    const lastTapRef    = { current: null as TapRecord | null };
+    let singleTapTimer: ReturnType<typeof setTimeout> | null = null;
 
     const onTouchStart = (e: TouchEvent) => {
+      // Un nouveau contact annule le plein écran en attente (2ᵉ tap d'un
+      // double-tap, ou début d'un glisser).
+      if (singleTapTimer) { clearTimeout(singleTapTimer); singleTapTimer = null; }
       // Les contrôles (zoom, commentaires, guide, pastilles…) vivent dans le
       // viewport : sans cette sortie, le preventDefault ci-dessous annulerait
       // le clic synthétique et les rendrait intapables.
@@ -583,6 +643,27 @@ export function MoodboardViewer({ data, comments }: Props) {
         });
         setPlacingComment(false);
         setSelectedThreadId(null);
+      } else if (
+        e.type === "touchend" &&
+        e.touches.length === 0 &&
+        tap && !tap.moved && !multiTouchRef.current
+      ) {
+        const rect = viewport.getBoundingClientRect();
+        const rec: TapRecord = { t: Date.now(), x: tap.x, y: tap.y, id: null };
+        if (isDoubleTap(lastTapRef.current, rec)) {
+          lastTapRef.current = null;
+          if (singleTapTimer) { clearTimeout(singleTapTimer); singleTapTimer = null; }
+          doubleTapZoomRef.current(rec.x - rect.left, rec.y - rect.top);
+        } else {
+          lastTapRef.current = rec;
+          if (singleTapTimer) clearTimeout(singleTapTimer);
+          singleTapTimer = setTimeout(() => {
+            singleTapTimer = null;
+            openImageAtRef.current(rec.x - rect.left, rec.y - rect.top);
+          }, DOUBLE_TAP_MS);
+        }
+      } else if (e.touches.length === 0 && (tap?.moved || multiTouchRef.current)) {
+        lastTapRef.current = null;
       }
       tapRef.current = null;
       touchPanRef.current = null;
@@ -596,6 +677,7 @@ export function MoodboardViewer({ data, comments }: Props) {
     viewport.addEventListener("touchend",    onTouchEnd);
     viewport.addEventListener("touchcancel", onTouchEnd);
     return () => {
+      if (singleTapTimer) clearTimeout(singleTapTimer);
       viewport.removeEventListener("touchstart",  onTouchStart);
       viewport.removeEventListener("touchmove",   onTouchMove);
       viewport.removeEventListener("touchend",    onTouchEnd);
@@ -753,6 +835,16 @@ export function MoodboardViewer({ data, comments }: Props) {
     cursor: placingComment ? "copy" : cursor === "default" ? CURSOR_CROSSHAIR_CSS : cursor,
   };
 
+  // Clic droit « Ouvrir dans la bibliothèque » — visiteur connecté et
+  // propriétaire de l'image uniquement (voir ViewerLibraryMenu).
+  const libraryMenu = useViewerLibraryMenu({
+    elements: data.canvasData,
+    enabled: !!libraryAccess,
+    viewportRef,
+    panRef,
+    zoomRef,
+  });
+
   return (
     <div className="flex flex-col h-dvh overflow-hidden bg-[var(--bg-base)]">
 
@@ -812,9 +904,11 @@ export function MoodboardViewer({ data, comments }: Props) {
         className="flex-1 relative overflow-hidden"
         // isolation : même raison que dans l'éditeur — les calques du canvas
         // restent empilés entre eux et jamais au-dessus du reste de la page.
-        style={{ ...gridStyle, touchAction: "none", isolation: "isolate" }}
+        style={{ ...gridStyle, touchAction: "none", isolation: "isolate", WebkitTouchCallout: "none", overscrollBehavior: "none" }}
         onMouseDown={handleViewportMouseDown}
+        onContextMenu={libraryMenu.onContextMenu}
       >
+        {libraryMenu.menuNode}
         {/* Canvas world (transformed directly via ref — see applyViewTransform) */}
         <div
           ref={canvasWrapperRef}
@@ -960,6 +1054,15 @@ export function MoodboardViewer({ data, comments }: Props) {
       )}
 
       </div>
+
+      {lightbox && (
+        <ImageLightbox
+          src={getImageUrl(lightbox.storageKey)}
+          placeholderSrc={lightbox.thumbnailKey ? getThumbnailUrl(lightbox.thumbnailKey) : null}
+          alt={lightbox.title ?? ""}
+          onClose={closeLightbox}
+        />
+      )}
     </div>
   );
 }
@@ -968,7 +1071,7 @@ export function MoodboardViewer({ data, comments }: Props) {
 // Image supprimée du stockage, lien expiré, réseau coupé : plutôt qu'une icône
 // d'image cassée du navigateur, un bloc neutre qui garde l'emprise de l'élément.
 
-function ViewerImage({ src, alt, fit }: { src: string; alt: string; fit: "cover" | "contain" }) {
+function ViewerImage({ src, alt, fit, cropStyle }: { src: string; alt: string; fit: "cover" | "contain"; cropStyle?: React.CSSProperties }) {
   const [failed, setFailed] = useState(false);
   if (failed) {
     return (
@@ -984,7 +1087,9 @@ function ViewerImage({ src, alt, fit }: { src: string; alt: string; fit: "cover"
       alt={alt}
       draggable={false}
       onError={() => setFailed(true)}
-      className={`absolute inset-0 w-full h-full ${fit === "contain" ? "object-contain" : "object-cover"}`}
+      // Recadrage : il prime sur objectFit (même rendu que l'éditeur).
+      className={cropStyle ? "" : `absolute inset-0 w-full h-full ${fit === "contain" ? "object-contain" : "object-cover"}`}
+      style={cropStyle}
     />
   );
 }
@@ -1014,7 +1119,8 @@ function ViewerElement({
     // LOD: same threshold as the editor — thumbnail while small on screen,
     // full original once it needs more pixels. `zoom` here is the display-only
     // value (frozen mid-gesture, synced at settle) — matches the editor exactly.
-    const screenPx = el.w * zoom;
+    // Image recadrée : c'est l'image ENTIÈRE affichée qui compte (plus large).
+    const screenPx = (el.w * zoom) / (getImageCrop(el)?.w ?? 1);
     const url =
       el.thumbnailKey && screenPx <= 600
         ? getThumbnailUrl(el.thumbnailKey)
@@ -1023,7 +1129,7 @@ function ViewerElement({
     return (
       <div className="w-full h-full overflow-hidden relative" style={{ borderRadius: br }}>
         {/* key=url : un changement de LOD (vignette ↔ original) repart d'un état sain. */}
-        <ViewerImage key={url} src={url} alt={el.title} fit={fit} />
+        <ViewerImage key={url} src={url} alt={el.title} fit={fit} cropStyle={cropImgStyle(el)} />
       </div>
     );
   }
@@ -1035,22 +1141,11 @@ function ViewerElement({
         className="w-full h-full"
         style={{
           borderRadius: br,
-          padding: "2px 4px",
-          boxSizing: "border-box",
+          // Mêmes règles que l'éditeur (police, largeur auto/fixe, fond…).
+          ...textBoxStyle(el),
         }}
       >
-        <div
-          style={{
-            fontSize:   el.fontSize,
-            color:      el.color,
-            fontWeight: el.bold   ? "bold"   : "normal",
-            fontStyle:  el.italic ? "italic" : "normal",
-            lineHeight: 1.4,
-            textAlign:  el.textAlign ?? "left",
-            whiteSpace: "pre-wrap",
-            wordBreak:  "break-word",
-          }}
-        >
+        <div style={textContentStyle(el)}>
           {el.content || " "}
         </div>
       </div>
@@ -1075,7 +1170,10 @@ function ViewerElement({
           boxShadow: "2px 3px 8px rgba(0,0,0,0.18)",
         }}
       >
-        <p className="text-sm leading-relaxed break-words" style={{ color: el.textColor }}>
+        <p
+          className="text-sm leading-relaxed break-words"
+          style={{ color: el.textColor, fontFamily: el.fontFamily ? fontFamilyCss(el.fontFamily) : undefined }}
+        >
           {el.content}
         </p>
       </div>
@@ -1096,129 +1194,13 @@ function ViewerElement({
     );
   }
 
+  // Rendu partagé avec l'éditeur (components/moodboard/shapes/ShapeRender.tsx).
   if (element.type === "shape") {
-    const el = element as ShapeElement;
-    const sw = el.strokeWidth;
-    const half = sw / 2;
-    const fill = el.fillColor === "transparent" ? "none" : el.fillColor;
-    const dash =
-      el.strokeStyle === "dashed" ? `${sw * 4},${sw * 2}` :
-      el.strokeStyle === "dotted" ? `${sw},${sw * 2}` : undefined;
-
-    return (
-      <div className="w-full h-full pointer-events-none" style={{ overflow: "visible" }}>
-        <svg width="100%" height="100%" style={{ overflow: "visible", display: "block" }}>
-          {el.shape === "rectangle" && (
-            <rect
-              x={half} y={half}
-              width={`calc(100% - ${sw}px)`} height={`calc(100% - ${sw}px)`}
-              fill={fill} stroke={el.strokeColor} strokeWidth={sw}
-              strokeDasharray={dash} rx={el.cornerRadius ?? 0}
-            />
-          )}
-          {el.shape === "ellipse" && (
-            <ellipse
-              cx="50%" cy="50%"
-              rx={`calc(50% - ${half}px)`} ry={`calc(50% - ${half}px)`}
-              fill={fill} stroke={el.strokeColor} strokeWidth={sw}
-              strokeDasharray={dash}
-            />
-          )}
-          {el.shape === "diamond" && (
-            <polygon
-              points="50%,0 100%,50% 50%,100% 0,50%"
-              fill={fill} stroke={el.strokeColor} strokeWidth={sw}
-              strokeDasharray={dash}
-              style={{ vectorEffect: "non-scaling-stroke" }}
-            />
-          )}
-        </svg>
-        {el.label && (
-          <div
-            className="absolute inset-0 flex items-center justify-center pointer-events-none"
-            style={{
-              fontSize: el.fontSize ?? 14,
-              color: el.labelColor ?? "#ffffff",
-              padding: "4px 8px",
-              textAlign: "center",
-              wordBreak: "break-word",
-              userSelect: "none",
-            }}
-          >
-            {el.label}
-          </div>
-        )}
-      </div>
-    );
+    return <ShapeSvg el={element as ShapeElement} />;
   }
 
   if (element.type === "linear") {
-    const el = element as LinearElement;
-    const sw = el.strokeWidth;
-    const dash =
-      el.strokeStyle === "dashed" ? `${sw * 4},${sw * 2}` :
-      el.strokeStyle === "dotted" ? `${sw},${sw * 2}` : undefined;
-    const pts = el.points;
-    if (pts.length < 2) return <div className="w-full h-full" />;
-
-    const pathD = pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`).join(" ");
-    const markerId = `arrow-end-${el.id}`;
-    const markerStartId = `arrow-start-${el.id}`;
-
-    const arrowW = sw * 3.5;
-    const arrowH = sw * 3;
-
-    return (
-      <div className="w-full h-full pointer-events-none" style={{ overflow: "visible" }}>
-        <svg
-          width={el.w || 1}
-          height={el.h || 1}
-          style={{ overflow: "visible", position: "absolute", left: 0, top: 0 }}
-        >
-          <defs>
-            {el.endArrowhead === "arrow" && (
-              <marker
-                id={markerId}
-                markerWidth={arrowW} markerHeight={arrowH}
-                refX={arrowW - 0.5} refY={arrowH / 2}
-                orient="auto"
-              >
-                <path
-                  d={`M0,0 L${arrowW},${arrowH/2} L0,${arrowH}`}
-                  fill="none" stroke={el.strokeColor} strokeWidth={sw * 0.85}
-                  strokeLinecap="round" strokeLinejoin="round"
-                />
-              </marker>
-            )}
-            {el.startArrowhead === "arrow" && (
-              <marker
-                id={markerStartId}
-                markerWidth={arrowW} markerHeight={arrowH}
-                refX={0.5} refY={arrowH / 2}
-                orient="auto-start-reverse"
-              >
-                <path
-                  d={`M${arrowW},0 L0,${arrowH/2} L${arrowW},${arrowH}`}
-                  fill="none" stroke={el.strokeColor} strokeWidth={sw * 0.85}
-                  strokeLinecap="round" strokeLinejoin="round"
-                />
-              </marker>
-            )}
-          </defs>
-          <path
-            d={pathD}
-            fill="none"
-            stroke={el.strokeColor}
-            strokeWidth={sw}
-            strokeDasharray={dash}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            markerEnd={el.endArrowhead === "arrow" ? `url(#${markerId})` : undefined}
-            markerStart={el.startArrowhead === "arrow" ? `url(#${markerStartId})` : undefined}
-          />
-        </svg>
-      </div>
-    );
+    return <LinearSvg el={element as LinearElement} />;
   }
 
   return null;

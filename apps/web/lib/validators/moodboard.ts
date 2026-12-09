@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { isMoodboardFontId } from "@/lib/moodboard/fonts";
+import { sanitizeCrop } from "@/lib/moodboard/imageCrop";
 
 // Validation des écritures sur une planche (PATCH /api/moodboards/[id], ajout
 // d'image depuis l'extension). Principe : TOLÉRANT envers les données
@@ -66,6 +68,57 @@ const num = z.number().finite();
 const lenientNum = (fallback: number) =>
   z.preprocess((v) => (typeof v === "number" && Number.isFinite(v) ? v : fallback), num);
 
+// ── Formes et lignes : champs optionnels ajoutés en 2026-12 ─────────────────
+// Coercition plutôt que rejet (un champ invalide ne doit jamais faire échouer
+// tout le PATCH) : valeur inconnue → repli sur la valeur par défaut.
+
+const SHAPE_KINDS = ["rectangle", "ellipse", "diamond", "triangle", "star"];
+const ARROWHEADS = ["none", "arrow", "triangle", "bar", "dot"];
+const ROUTES = ["straight", "curved", "elbow"];
+
+/** Normalise en place les champs propres aux formes / lignes (tolérant). */
+export function sanitizeVectorFields(rec: Record<string, unknown>): void {
+  if (rec.type === "shape") {
+    if (!SHAPE_KINDS.includes(rec.shape as string)) rec.shape = "rectangle";
+    if (rec.label != null && typeof rec.label !== "string") delete rec.label;
+    if (typeof rec.label === "string" && rec.label.length > 2000) rec.label = rec.label.slice(0, 2000);
+    for (const k of ["cornerRadius", "fontSize"]) {
+      if (rec[k] != null && !(typeof rec[k] === "number" && Number.isFinite(rec[k]) && (rec[k] as number) >= 0)) delete rec[k];
+    }
+  } else if (rec.type === "linear") {
+    for (const k of ["startArrowhead", "endArrowhead"]) {
+      if (!ARROWHEADS.includes(rec[k] as string)) rec[k] = "none";
+    }
+    if (rec.route != null && !ROUTES.includes(rec.route as string)) delete rec.route;
+  }
+}
+
+/**
+ * Traits de dessin : les champs optionnels ajoutés avec les pinceaux
+ * (opacity, simPressure, snapped) sont NETTOYÉS plutôt que refusés — une
+ * valeur invalide est retirée (rendu par défaut), jamais un échec du PATCH.
+ * Le reste du trait (points, outil inconnu…) passe tel quel : le rendu
+ * retombe sur le stylo pour un outil inconnu.
+ */
+function sanitizeStrokeFields<T extends Record<string, unknown>>(el: T): T {
+  if (el.type !== "stroke") return el;
+  const stroke = el.stroke;
+  if (!stroke || typeof stroke !== "object" || Array.isArray(stroke)) return el;
+  const st = { ...(stroke as Record<string, unknown>) };
+  let changed = false;
+  if ("opacity" in st) {
+    const o = st.opacity;
+    if (typeof o === "number" && Number.isFinite(o)) {
+      const c = Math.max(0, Math.min(1, o));
+      if (c !== o) { st.opacity = c; changed = true; }
+    } else { delete st.opacity; changed = true; }
+  }
+  for (const k of ["simPressure", "snapped"] as const) {
+    if (k in st && typeof st[k] !== "boolean") { delete st[k]; changed = true; }
+  }
+  return changed ? { ...el, stroke: st } : el;
+}
+
 /** Socle commun à tous les éléments ; le reste des champs passe tel quel. */
 export const canvasElementSchema = z
   .object({
@@ -96,7 +149,55 @@ export const canvasElementSchema = z
       // authorImage n'est PAS contrôlé : User.image peut légitimement être une
       // URL absolue (avatar OAuth).
     }
-  });
+  })
+  .transform((el) => {
+    sanitizeVectorFields(el as Record<string, unknown>);
+    return el;
+  })
+  // Recadrage d'image (optionnel) : normalisé, ou retiré s'il est invalide —
+  // jamais une cause d'échec de l'enregistrement.
+  .transform((el) => {
+    const rec = el as Record<string, unknown>;
+    if (el.type === "image" && "crop" in rec) {
+      const crop = sanitizeCrop(rec.crop);
+      if (crop) rec.crop = crop;
+      else delete rec.crop;
+    }
+    return el;
+  })
+  .transform((el) => sanitizeStrokeFields(el))
+  .transform((el) => sanitizeTextStyle(el));
+
+/**
+ * Champs de mise en forme du texte (texte, post-it, label de forme — ajoutés
+ * 2026-12, tous OPTIONNELS). Une valeur invalide est RETIRÉE (l'élément
+ * retombe sur le défaut) plutôt que de faire échouer tout le PATCH.
+ */
+function sanitizeTextStyle<T extends { type: string }>(el: T): T {
+  if (el.type !== "text" && el.type !== "sticky" && el.type !== "shape") return el;
+  const rec = { ...(el as Record<string, unknown>) };
+  const drop = (k: string) => { delete rec[k]; };
+  if ("fontFamily" in rec && !isMoodboardFontId(rec.fontFamily)) drop("fontFamily");
+  if (el.type === "text") {
+    if ("autoWidth" in rec && typeof rec.autoWidth !== "boolean") drop("autoWidth");
+    if ("underline" in rec && typeof rec.underline !== "boolean") drop("underline");
+    if ("strike" in rec && typeof rec.strike !== "boolean") drop("strike");
+    if ("lineHeight" in rec) {
+      const v = rec.lineHeight;
+      if (typeof v !== "number" || !Number.isFinite(v)) drop("lineHeight");
+      else rec.lineHeight = Math.min(4, Math.max(0.5, v));
+    }
+    if ("letterSpacing" in rec) {
+      const v = rec.letterSpacing;
+      if (typeof v !== "number" || !Number.isFinite(v)) drop("letterSpacing");
+      else rec.letterSpacing = Math.min(2, Math.max(-0.5, v));
+    }
+    if ("backgroundColor" in rec && (typeof rec.backgroundColor !== "string" || !isSafeBackground(rec.backgroundColor))) {
+      drop("backgroundColor");
+    }
+  }
+  return rec as T;
+}
 
 // ── PATCH planche ───────────────────────────────────────────────────────────
 
