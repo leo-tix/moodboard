@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isMoodboardFontId } from "@/lib/moodboard/fonts";
 
 // Validation des écritures sur une planche (PATCH /api/moodboards/[id], ajout
 // d'image depuis l'extension). Principe : TOLÉRANT envers les données
@@ -96,7 +97,39 @@ export const canvasElementSchema = z
       // authorImage n'est PAS contrôlé : User.image peut légitimement être une
       // URL absolue (avatar OAuth).
     }
-  });
+  })
+  .transform((el) => sanitizeTextStyle(el));
+
+/**
+ * Champs de mise en forme du texte (texte, post-it, label de forme — ajoutés
+ * 2026-12, tous OPTIONNELS). Une valeur invalide est RETIRÉE (l'élément
+ * retombe sur le défaut) plutôt que de faire échouer tout le PATCH.
+ */
+function sanitizeTextStyle<T extends { type: string }>(el: T): T {
+  if (el.type !== "text" && el.type !== "sticky" && el.type !== "shape") return el;
+  const rec = { ...(el as Record<string, unknown>) };
+  const drop = (k: string) => { delete rec[k]; };
+  if ("fontFamily" in rec && !isMoodboardFontId(rec.fontFamily)) drop("fontFamily");
+  if (el.type === "text") {
+    if ("autoWidth" in rec && typeof rec.autoWidth !== "boolean") drop("autoWidth");
+    if ("underline" in rec && typeof rec.underline !== "boolean") drop("underline");
+    if ("strike" in rec && typeof rec.strike !== "boolean") drop("strike");
+    if ("lineHeight" in rec) {
+      const v = rec.lineHeight;
+      if (typeof v !== "number" || !Number.isFinite(v)) drop("lineHeight");
+      else rec.lineHeight = Math.min(4, Math.max(0.5, v));
+    }
+    if ("letterSpacing" in rec) {
+      const v = rec.letterSpacing;
+      if (typeof v !== "number" || !Number.isFinite(v)) drop("letterSpacing");
+      else rec.letterSpacing = Math.min(2, Math.max(-0.5, v));
+    }
+    if ("backgroundColor" in rec && (typeof rec.backgroundColor !== "string" || !isSafeBackground(rec.backgroundColor))) {
+      drop("backgroundColor");
+    }
+  }
+  return rec as T;
+}
 
 // ── PATCH planche ───────────────────────────────────────────────────────────
 

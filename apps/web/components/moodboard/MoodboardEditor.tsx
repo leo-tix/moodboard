@@ -38,6 +38,14 @@ import { CommentsLayer, type CommentsLayerHandle } from "@/components/moodboard/
 import { CommentsPanel } from "@/components/moodboard/comments/CommentsPanel";
 import { useMoodboardComments } from "@/components/moodboard/comments/useComments";
 import { useBoardSync, readLocalBackup, clearLocalBackup, type LocalBackup, type SyncStatus } from "@/components/moodboard/useBoardSync";
+import { measureTextElement } from "@/components/moodboard/textMeasure";
+import { FontFamilySelect } from "@/components/moodboard/TextStyleControls";
+import { useTextShortcuts } from "@/components/moodboard/useTextShortcuts";
+import {
+  TEXT_LAYOUT_KEYS, TEXT_PAD_X, TEXT_WRAP_SLACK, isAutoWidthText, scaleFontSizeForWidth,
+  stepFontSize, textBoxStyle, textContentStyle, textFontStyle, textLineHeight,
+} from "@/lib/moodboard/text";
+import { fontFamilyCss, type MoodboardFontId } from "@/lib/moodboard/fonts";
 
 interface Props {
   initialData: MoodboardData;
@@ -225,12 +233,18 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   const [textEditingId, setTextEditingId] = useState<string | null>(null);
   const textEditingIdRef = useRef<string | null>(null);
   const textareaRef      = useRef<HTMLTextAreaElement | null>(null);
-  /** Hidden div used to measure text width during editing (same font as the textarea). */
-  const measureSpanRef   = useRef<HTMLDivElement | null>(null);
-  /** Persistent hidden div for measuring text height at a given width during resize. */
+  /** Persistent hidden div for measuring text boxes (height at a width, or auto width). */
   const textMeasureDivRef = useRef<HTMLDivElement | null>(null);
-  /** Captures initial dimensions + fontSize at resize start for proportional font scaling. */
-  const resizeStartRef   = useRef<{ id: string; w: number; h: number; fontSize: number } | null>(null);
+  /**
+   * Captures initial dimensions + fontSize at resize start. `mode` : "scale"
+   * (coin → police proportionnelle, retours à la ligne inchangés) ou "width"
+   * (côté gauche/droit → seule la largeur de boîte change, le texte se
+   * ré-enroule). Maj sur un coin = "width".
+   */
+  const resizeStartRef   = useRef<{ id: string; w: number; h: number; fontSize: number; mode: "scale" | "width" } | null>(null);
+  /** Police de l'outil texte (options de la barre d'outils). */
+  const [toolFontFamily, setToolFontFamily] = useState<MoodboardFontId>("sans");
+  const toolFontFamilyRef = useRef<MoodboardFontId>("sans");
 
   // ── Refs (avoid stale closures in event handlers) ──
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -2232,25 +2246,40 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   }, []);
 
   // ── Group resize (multi-select) ──
-  type ResizePatch = { x: number; y: number; w: number; h: number; fontSize?: number };
+  type ResizePatch = { x: number; y: number; w: number; h: number; fontSize?: number; autoWidth?: boolean };
 
   /**
-   * Measure the pixel height a TextElement's content would take at a given width.
-   * Uses a persistent hidden div (textMeasureDivRef) so there is no DOM allocation
-   * per call — safe to call on every resize rAF tick.
+   * Boîte {w, h} d'un TextElement (largeur auto → w mesurée ; largeur fixe →
+   * h à la largeur w). Div cachée persistante (textMeasureDivRef) : aucune
+   * allocation DOM par appel — utilisable à chaque frame de redimensionnement.
+   * Mêmes règles que le rendu (lib/moodboard/text.ts).
    */
-  const measureTextHeight = useCallback(
-    (content: string, fontSize: number, bold: boolean, italic: boolean, width: number): number => {
-      const div = textMeasureDivRef.current;
-      if (!div) return Math.max(10, Math.ceil(fontSize * 1.4));
-      div.style.width      = width + "px";
-      div.style.fontSize   = fontSize + "px";
-      div.style.fontWeight = bold   ? "bold"   : "normal";
-      div.style.fontStyle  = italic ? "italic" : "normal";
-      div.textContent = content || " ";
-      return Math.max(10, div.offsetHeight);
-    },
+  const measureText = useCallback(
+    (el: TextElement): { w: number; h: number } => measureTextElement(textMeasureDivRef.current, el),
     []
+  );
+
+  /**
+   * Applique un redimensionnement à un texte. "scale" : police mise à
+   * l'échelle de la zone utile (sans arrondi) → mêmes retours à la ligne ;
+   * "width" : police inchangée, largeur fixée (autoWidth → false), le texte
+   * se ré-enroule. La hauteur vient toujours de la mesure.
+   */
+  const resizeTextElement = useCallback(
+    (el: TextElement, x: number, y: number, rawW: number, mode: "scale" | "width", start: { w: number; fontSize: number } | null): TextElement => {
+      const minW = TEXT_PAD_X * 2 + 4;
+      if (mode === "width") {
+        const w = Math.max(minW, Math.round(rawW));
+        const next: TextElement = { ...el, x, y, w, autoWidth: false };
+        return { ...next, h: measureText(next).h };
+      }
+      const w = Math.max(minW, rawW);
+      const fontSize = start ? scaleFontSizeForWidth(start.fontSize, start.w, w) : el.fontSize;
+      const next: TextElement = { ...el, x, y, w, fontSize };
+      const m = measureText(next);
+      return { ...next, w: m.w, h: m.h };
+    },
+    [measureText]
   );
 
   const handleGroupResizeUpdate = useCallback(
@@ -2260,17 +2289,20 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           const u = updates.find((u) => u.id === el.id);
           if (!u) return el;
           if (el.type === "text" && u.patch.fontSize !== undefined) {
-            const textEl = el as TextElement;
-            const newW = Math.max(20, Math.round(u.patch.w));
-            const newFontSize = u.patch.fontSize;
-            const newH = measureTextHeight(textEl.content, newFontSize, textEl.bold, textEl.italic, newW);
-            return { ...el, x: u.patch.x, y: u.patch.y, w: newW, h: newH, fontSize: newFontSize };
+            // Largeur NON arrondie : la police a été calculée pour elle (un
+            // arrondi par défaut ferait déborder la dernière lettre).
+            const next: TextElement = {
+              ...(el as TextElement), x: u.patch.x, y: u.patch.y, w: u.patch.w, fontSize: u.patch.fontSize,
+              ...(u.patch.autoWidth === false ? { autoWidth: false } : {}),
+            };
+            const m = measureText(next);
+            return { ...next, w: m.w, h: m.h };
           }
           return { ...el, ...u.patch };
         })
       );
     },
-    [measureTextHeight]
+    [measureText]
   );
 
   const handleGroupResizeCommit = useCallback(
@@ -2290,10 +2322,12 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           const sx = u.patch.x + snapDX;
           const sy = u.patch.y + snapDY;
           if (el.type === "text" && u.patch.fontSize !== undefined) {
-            const textEl = el as TextElement;
-            const newFontSize = u.patch.fontSize;
-            const newH = measureTextHeight(textEl.content, newFontSize, textEl.bold, textEl.italic, newW);
-            return { ...el, x: sx, y: sy, w: newW, h: newH, fontSize: newFontSize };
+            const next: TextElement = {
+              ...(el as TextElement), x: sx, y: sy, w: u.patch.w, fontSize: u.patch.fontSize,
+              ...(u.patch.autoWidth === false ? { autoWidth: false } : {}),
+            };
+            const m = measureText(next);
+            return { ...next, w: m.w, h: m.h };
           }
           return {
             ...el,
@@ -2307,7 +2341,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         })
       );
     },
-    [updateElements, snap, measureTextHeight]
+    [updateElements, snap, measureText]
   );
 
   const handleElemResize = useCallback(
@@ -2320,24 +2354,17 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           // Text: aspect-ratio resize → scale font; free resize (Shift) → keep font fixed.
           // Height always derived from text reflow at the new (width, fontSize).
           if (el.type === "text") {
-            const textEl = el as TextElement;
-            let newFontSize = textEl.fontSize;
-            if (!shiftHeldRef.current) {
-              const start = resizeStartRef.current;
-              if (start && start.id === id && start.w > 0) {
-                newFontSize = Math.max(8, Math.round(start.fontSize * newW / start.w));
-              }
-            }
+            const start = resizeStartRef.current && resizeStartRef.current.id === id ? resizeStartRef.current : null;
+            const mode = start && start.mode === "scale" && !shiftHeldRef.current ? "scale" : "width";
             resizeStartRef.current = null;
-            const newH = measureTextHeight(textEl.content, newFontSize, textEl.bold, textEl.italic, newW);
-            return { ...base, h: newH, fontSize: newFontSize } as typeof el;
+            return resizeTextElement(el as TextElement, snap(x), snap(y), w, mode, start);
           }
           const newH = Math.max(24, Math.round(h));
           return { ...base, h: newH };
         })
       );
     },
-    [updateElements, snap, measureTextHeight]
+    [updateElements, snap, resizeTextElement]
   );
 
   const handleElemChange = useCallback(
@@ -2355,24 +2382,16 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           if (el.id !== id) return el;
           const newW = Math.max(20, Math.round(w));
           if (el.type === "text") {
-            const textEl = el as TextElement;
-            // Aspect-ratio resize (no Shift) → scale font proportionally to width.
-            // Free resize (Shift held)        → keep font fixed, only reflow height.
-            let newFontSize = textEl.fontSize;
-            if (!shiftHeldRef.current) {
-              const start = resizeStartRef.current;
-              if (start && start.id === id && start.w > 0) {
-                newFontSize = Math.max(8, Math.round(start.fontSize * newW / start.w));
-              }
-            }
-            const newH = measureTextHeight(textEl.content, newFontSize, textEl.bold, textEl.italic, newW);
-            return { ...el, x, y, w: newW, h: newH, fontSize: newFontSize } as typeof el;
+            // Coin (sans Maj) → police proportionnelle ; côté ou Maj → largeur seule.
+            const start = resizeStartRef.current && resizeStartRef.current.id === id ? resizeStartRef.current : null;
+            const mode = start && start.mode === "scale" && !shiftHeldRef.current ? "scale" : "width";
+            return resizeTextElement(el as TextElement, x, y, w, mode, start);
           }
           return { ...el, x, y, w: newW, h: Math.max(10, Math.round(h)) };
         })
       );
     },
-    [measureTextHeight]
+    [resizeTextElement]
   );
 
   // ── Toolbar update handler ──
@@ -2390,17 +2409,22 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           const next = { ...el, ...upd.patch } as CanvasElement;
           // Texte : la hauteur du cadre suit la police (avant, changer la
           // taille / le gras laissait le texte déborder de son cadre).
-          if (next.type === "text" && ("fontSize" in upd.patch || "bold" in upd.patch || "italic" in upd.patch)) {
+          // (largeur auto : la largeur suit aussi — police, espacement…)
+          if (next.type === "text" && TEXT_LAYOUT_KEYS.some((k) => k in upd.patch)) {
             const t = next as TextElement;
-            return { ...t, h: measureTextHeight(t.content, t.fontSize, !!t.bold, !!t.italic, t.w) };
+            const m = measureText(t);
+            return { ...t, w: m.w, h: m.h };
           }
           return next;
         }),
         { coalesce }
       );
     },
-    [updateElements, measureTextHeight]
+    [updateElements, measureText]
   );
+
+  // Ctrl+B / I / U et Ctrl+Maj+> / < sur les textes sélectionnés.
+  useTextShortcuts({ elementsRef, selectedIdsRef, onUpdateMany: handleUpdateMany });
 
   // ── Pencil stroke handlers ──
 
@@ -2669,6 +2693,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     (canvasX: number, canvasY: number) => {
       const tp = toolPropsRef.current;
       const lineH = Math.round(tp.fontSize * 1.4);
+      const fontFamily = toolFontFamilyRef.current;
       const el: TextElement = {
         id: makeId(), type: "text",
         x: snap(canvasX), y: snap(canvasY),
@@ -2680,6 +2705,10 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         color: tp.textColor,
         bold: false, italic: false,
         textAlign: tp.textAlign,
+        // Largeur auto : pas de retour à la ligne automatique tant que
+        // l'utilisateur n'a pas fixé une largeur (poignée latérale).
+        autoWidth: true,
+        ...(fontFamily !== "sans" ? { fontFamily } : {}),
       };
       updateElements((prev) => [...prev, el]);
       const nextIds = [el.id];
@@ -2708,10 +2737,6 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
     const ta = textareaRef.current;
     const content = ta?.value ?? "";
-    // Use offsetWidth/offsetHeight — these reflect the auto-sized dimensions set
-    // by onInput, which is exactly the bounding box we want to store.
-    const newW = ta ? Math.max(10, ta.offsetWidth)  : undefined;
-    const newH = ta ? Math.max(10, ta.offsetHeight) : undefined;
 
     if (!content.trim()) {
       // Empty text → delete the placeholder element
@@ -2722,16 +2747,74 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       updateElements((prev) =>
         prev.map((el) => {
           if (el.id !== id || el.type !== "text") return el;
-          return {
-            ...(el as TextElement),
-            content,
-            ...(newW !== undefined ? { w: newW } : {}),
-            ...(newH !== undefined ? { h: newH } : {}),
-          };
+          // Boîte re-mesurée avec les règles du RENDU (et non lue sur la
+          // textarea : offsetWidth arrondi parfois par défaut → la dernière
+          // lettre ne tenait plus et passait à la ligne à l'affichage).
+          // Largeur fixe : la largeur est conservée, seule la hauteur suit.
+          const next: TextElement = { ...(el as TextElement), content };
+          const m = measureText(next);
+          return { ...next, w: m.w, h: m.h };
         })
       );
     }
-  }, [updateElements]);
+  }, [updateElements, measureText]);
+
+  /**
+   * Ajuste la textarea d'édition à son contenu. Largeur auto : elle suit la
+   * plus longue ligne (pas de retour automatique) ; largeur fixe : elle garde
+   * la largeur du bloc et ré-enroule comme le rendu. Mesure = mêmes règles que
+   * le rendu (div cachée hors transformation du canvas).
+   */
+  const autoSizeEditTextarea = useCallback((ta: HTMLTextAreaElement) => {
+    const id = textEditingIdRef.current;
+    const editEl = elementsRef.current.find((e) => e.id === id);
+    if (!editEl || editEl.type !== "text") return;
+    const m = measureTextElement(
+      textMeasureDivRef.current,
+      { ...editEl, content: ta.value || "\u200b" },
+      { trailingLine: true },
+    );
+    // +2 px : place du caret en fin de ligne la plus longue.
+    if (isAutoWidthText(editEl)) ta.style.width = Math.max(editEl.fontSize * 0.6 + TEXT_PAD_X * 2, m.w + 2) + "px";
+    ta.style.height = Math.max(editEl.fontSize * textLineHeight(editEl), m.h) + "px";
+  }, []);
+
+  /** Ref callback STABLE de la textarea : focus + caret en fin une seule fois. */
+  const attachEditTextarea = useCallback((ta: HTMLTextAreaElement | null) => {
+    textareaRef.current = ta;
+    if (!ta) return;
+    // Auto-size immediately so the textarea never shows at wrong dimensions.
+    autoSizeEditTextarea(ta);
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  }, [autoSizeEditTextarea]);
+
+  // Style modifié pendant la saisie (Ctrl+B, taille…) → ré-ajuster la textarea.
+  useEffect(() => {
+    if (textEditingId && textareaRef.current) autoSizeEditTextarea(textareaRef.current);
+  }, [elements, textEditingId, autoSizeEditTextarea]);
+
+  /** Raccourcis de la textarea : Échap, Ctrl+B / I / U, Ctrl+Maj+> / < (bloc entier). */
+  const handleEditTextareaKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    e.stopPropagation(); // prevent global shortcuts while typing
+    if (e.key === "Escape") { e.preventDefault(); commitTextEdit(); return; }
+    if (!(e.ctrlKey || e.metaKey)) return;
+    const id = textEditingIdRef.current;
+    const editEl = elementsRef.current.find((x) => x.id === id);
+    if (!editEl || editEl.type !== "text") return;
+    const apply = (patch: Partial<TextElement>) => handleUpdateMany([{ id: editEl.id, patch }]);
+    const k = e.key.toLowerCase();
+    if (k === "b") { e.preventDefault(); apply({ bold: !editEl.bold }); return; }
+    if (k === "i") { e.preventDefault(); apply({ italic: !editEl.italic }); return; }
+    if (k === "u") { e.preventDefault(); apply({ underline: !editEl.underline }); return; }
+    // Ctrl+Maj+> / < (AZERTY : touche < ; QWERTY : Maj+. / Maj+,)
+    const up = e.key === ">" || (e.shiftKey && e.code === "Period");
+    const down = e.key === "<" || (e.shiftKey && e.code === "Comma");
+    if (up || down) {
+      e.preventDefault();
+      apply({ fontSize: stepFontSize(editEl.fontSize, up ? 1 : -1) });
+    }
+  }, [commitTextEdit, handleUpdateMany]);
 
   // ── Drop position conversion ──
   const screenToCanvas = useCallback(
@@ -3416,9 +3499,11 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                     textEditingIdRef.current = el.id;
                   }
                 }}
-                onResizeStart={() => {
+                onResizeStart={(dir) => {
                   if (el.type === "text") {
-                    resizeStartRef.current = { id: el.id, w: el.w, h: el.h, fontSize: (el as TextElement).fontSize };
+                    // Coin → mise à l'échelle ; côté (left/right) → largeur seule.
+                    const corner = /^(top|bottom)(Left|Right)$/.test(dir);
+                    resizeStartRef.current = { id: el.id, w: el.w, h: el.h, fontSize: (el as TextElement).fontSize, mode: corner ? "scale" : "width" };
                   } else {
                     resizeStartRef.current = null;
                   }
@@ -3467,94 +3552,45 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
             {textEditingId && (() => {
               const editEl = elements.find((e) => e.id === textEditingId) as TextElement | undefined;
               if (!editEl || editEl.type !== "text") return null;
-              // Helper: resize textarea to exactly fit its content (width + height).
-              // Called on every input event and on initial mount.
-              const autoSizeTextarea = (ta: HTMLTextAreaElement) => {
-                const span = measureSpanRef.current;
-                const minW = editEl.fontSize + 8; // padding 2×4px included via boxSizing
-                if (span) {
-                  // Put the full text content in the measurement div so we get the
-                  // pixel width of the widest line (white-space:pre → no auto-wrap).
-                  span.textContent = ta.value || "​"; // zero-width space keeps height
-                  ta.style.width = Math.max(minW, span.offsetWidth) + "px";
-                }
-                // Height: collapse then expand to fit scrollHeight
-                ta.style.height = "0px";
-                ta.style.height = Math.max(editEl.fontSize * 1.4, ta.scrollHeight) + "px";
-              };
-
-              const sharedFontStyle: React.CSSProperties = {
-                fontSize: editEl.fontSize,
-                fontWeight: editEl.bold ? "bold" : "normal",
-                fontStyle: editEl.italic ? "italic" : "normal",
-                fontFamily: "inherit",
-                lineHeight: 1.4,
-                padding: "2px 4px",
-                boxSizing: "border-box",
-              };
-
+              const autoWidth = isAutoWidthText(editEl);
               return (
                 <>
-                  {/* Hidden measurement div — same font as textarea, white-space:pre so it
-                      expands to exactly the widest line's pixel width (no wrapping). */}
-                  <div
-                    ref={measureSpanRef}
-                    aria-hidden
-                    style={{
-                      ...sharedFontStyle,
-                      position: "absolute",
-                      left: -99999,
-                      top: -99999,
-                      visibility: "hidden",
-                      pointerEvents: "none",
-                      whiteSpace: "pre",
-                      display: "inline-block",
-                    }}
-                  />
-
                   <textarea
                     key={textEditingId}
-                    ref={(el) => {
-                      textareaRef.current = el;
-                      if (el) {
-                        // Auto-size immediately so the textarea never shows at wrong dimensions.
-                        // (measureSpanRef is mounted first because it appears earlier in JSX.)
-                        autoSizeTextarea(el);
-                        // Reliable focus: ref callback fires synchronously after DOM insertion.
-                        el.focus();
-                        el.setSelectionRange(el.value.length, el.value.length);
-                      }
-                    }}
+                    ref={attachEditTextarea}
                     defaultValue={editEl.content}
                     style={{
-                      ...sharedFontStyle,
+                      ...textBoxStyle(editEl),
+                      ...textFontStyle(editEl),
                       position: "absolute",
                       left: editEl.x,
                       top: editEl.y,
                       // Width and height are set dynamically by autoSizeTextarea;
                       // editEl.w/h are just the initial fallback before the first paint.
-                      width: editEl.w,
+                      // Largeur fixe : + tolérance de retour à la ligne (cf. rendu).
+                      width: autoWidth ? editEl.w : editEl.w + TEXT_WRAP_SLACK,
                       height: editEl.h,
                       color: editEl.color,
                       textAlign: editEl.textAlign ?? "left",
-                      background: "transparent",
-                      border: "2px solid rgba(99,102,241,0.75)",
-                      outline: "none",
+                      textDecoration: textContentStyle(editEl).textDecoration,
+                      backgroundColor: textBoxStyle(editEl).backgroundColor ?? "transparent",
+                      // Contour en outline (et non border) : une bordure de 2 px
+                      // rétrécissait la zone de saisie → retours à la ligne
+                      // différents du rendu pendant l'édition.
+                      border: "none",
+                      outline: "2px solid rgba(99,102,241,0.75)",
+                      borderRadius: 0,
                       resize: "none",
                       overflow: "hidden",
                       caretColor: editEl.color,
-                      // pre: text only wraps at explicit \n — no auto word-wrap.
-                      // Width grows to fit the longest line.
-                      whiteSpace: "pre",
+                      whiteSpace: autoWidth ? "pre" : "pre-wrap",
+                      overflowWrap: autoWidth ? "normal" : "break-word",
                       zIndex: 999999,
                       pointerEvents: "all",
                     }}
-                    onInput={(e) => autoSizeTextarea(e.currentTarget)}
+                    onInput={(e) => autoSizeEditTextarea(e.currentTarget)}
                     onBlur={() => commitTextEdit()}
-                    onKeyDown={(e) => {
-                      e.stopPropagation(); // prevent global shortcuts while typing
-                      if (e.key === "Escape") { e.preventDefault(); commitTextEdit(); }
-                    }}
+                    onKeyDown={handleEditTextareaKeyDown}
                     onMouseDown={(e) => e.stopPropagation()}
                   />
                 </>
@@ -3795,6 +3831,16 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                   {/* Text color, size, alignment */}
                   {activeTool === "text" && (
                     <>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[10px] text-[var(--text-tertiary)] w-8">Police</span>
+                        <div className="flex-1 min-w-0">
+                          <FontFamilySelect
+                            compact
+                            value={toolFontFamily}
+                            onChange={(id) => { setToolFontFamily(id); toolFontFamilyRef.current = id; }}
+                          />
+                        </div>
+                      </div>
                       <div className="flex items-center gap-1.5">
                         <span className="text-[10px] text-[var(--text-tertiary)] w-8">Coul.</span>
                         <label className="relative cursor-pointer">
@@ -4230,7 +4276,8 @@ interface CanvasItemProps {
   /** Called on double-click — used to enter text edit mode */
   onDoubleClick?: () => void;
   /** Called when resize drag starts — used to capture initial state for proportional scaling */
-  onResizeStart?: () => void;
+  /** `dir` : poignée react-rnd ("right", "bottomLeft"…). */
+  onResizeStart?: (dir: string) => void;
   /** Le clic traverse l'élément (outil de création, épinglage). */
   passThrough?: boolean;
 }
@@ -4343,6 +4390,10 @@ function CanvasItem({
   const dragGrid: [number, number] = [1, 1];
   const resizeGrid: [number, number] = [1, 1];
 
+  // Poignée en cours (texte) : un côté ne doit changer QUE la largeur, un coin
+  // met à l'échelle. react-rnd lit lockAspectRatio à chaque mouvement.
+  const [textResizeDir, setTextResizeDir] = useState<string | null>(null);
+
   // Aspect ratio lock: images, strokes, and text lock by default, Shift unlocks.
   // For text the lock just keeps the resize "feeling" proportional — the actual
   // height is always recomputed from text reflow in handleElemResizeLive/Resize.
@@ -4350,10 +4401,17 @@ function CanvasItem({
   if (!shiftHeld) {
     if (element.type === "image") {
       lockAspectRatio = (element as ImageElement).aspectRatio ?? (element.w / element.h);
-    } else if (element.type === "stroke" || element.type === "text") {
+    } else if (element.type === "stroke") {
+      lockAspectRatio = element.w / element.h;
+    } else if (element.type === "text" && !(textResizeDir === "left" || textResizeDir === "right")) {
       lockAspectRatio = element.w / element.h;
     }
   }
+  const canResize = selected && !element.locked && !isTouchDevice && element.type !== "linear";
+  // Texte : pas de poignées haut/bas (la hauteur découle du contenu).
+  const enableResizing = canResize && element.type === "text"
+    ? { top: false, bottom: false, left: true, right: true, topLeft: true, topRight: true, bottomLeft: true, bottomRight: true }
+    : canResize;
 
   return (
     <Rnd
@@ -4404,17 +4462,21 @@ function CanvasItem({
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       onDragStop={(_e: any, d: any) => onDragStop(d.x, d.y)}
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      onResizeStart={() => { if (onResizeStart) onResizeStart(); }}
+      onResizeStart={(_e: any, dir: any) => {
+        if (element.type === "text") setTextResizeDir(String(dir));
+        if (onResizeStart) onResizeStart(String(dir));
+      }}
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       onResize={(_e: any, _dir: any, ref: any, _delta: any, pos: any) => {
         if (onResizeLive) onResizeLive(pos.x, pos.y, ref.offsetWidth, ref.offsetHeight);
       }}
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       onResizeStop={(_e: any, _dir: any, ref: any, _delta: any, pos: any) => {
+        if (textResizeDir !== null) setTextResizeDir(null);
         onResize(pos.x, pos.y, ref.offsetWidth, ref.offsetHeight);
       }}
       dragAxis={dragAxis}
-      enableResizing={selected && !element.locked && !isTouchDevice && element.type !== "linear"}
+      enableResizing={enableResizing}
       // Espace maintenu = déplacement de la vue : l'élément ne doit pas bouger
       // en même temps ; idem avec un outil de création actif.
       disableDragging={!!element.locked || !!forceDragDisabled || spaceHeld || passThrough}
@@ -4475,6 +4537,15 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       ["L / A", "Ligne / flèche"],
       ["T", "Texte"],
       ["Double-clic", "Modifier un texte"],
+    ],
+  },
+  {
+    label: "Texte",
+    rows: [
+      ["Ctrl + B / I / U", "Gras / italique / souligné"],
+      ["Ctrl + Shift + > / <", "Taille suivante / précédente"],
+      ["Poignée d'angle", "Agrandir (même mise en ligne)"],
+      ["Poignée latérale", "Largeur du bloc (retour à la ligne)"],
     ],
   },
   {
@@ -4652,8 +4723,8 @@ function ElementContent({
         className="w-full h-full"
         style={{
           borderRadius: br,
-          padding: "2px 4px",
-          boxSizing: "border-box",
+          // padding / fond : règles partagées (lib/moodboard/text.ts)
+          ...textBoxStyle(el),
           // Hide static content while the floating textarea overlay is active
           visibility: isEditing ? "hidden" : "visible",
         }}
@@ -4664,14 +4735,7 @@ function ElementContent({
       >
         <div
           style={{
-            fontSize: el.fontSize,
-            color: el.color,
-            fontWeight: el.bold ? "bold" : "normal",
-            fontStyle: el.italic ? "italic" : "normal",
-            lineHeight: 1.4,
-            textAlign: el.textAlign ?? "left",
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
+            ...textContentStyle(el),
             userSelect: "none",
           }}
         >
@@ -4713,6 +4777,7 @@ function ElementContent({
           className="outline-none flex-1 break-words text-sm leading-relaxed"
           style={{
             color: el.textColor,
+            fontFamily: el.fontFamily ? fontFamilyCss(el.fontFamily) : undefined,
             userSelect: selected ? "text" : "none",
           }}
         >
@@ -4797,6 +4862,7 @@ function ElementContent({
             style={{
               fontSize: el.fontSize ?? 14,
               color: el.labelColor ?? "#ffffff",
+              fontFamily: el.fontFamily ? fontFamilyCss(el.fontFamily) : undefined,
               padding: "4px 8px",
               textAlign: "center",
               wordBreak: "break-word",
@@ -4976,7 +5042,7 @@ function LinearEditOverlay({ element, zoom, onChange, onCommit }: LinearEditOver
 // On touch: shown for single AND multi-selection (react-rnd handles don't work well).
 // Handles are in viewport coords; drag deltas are converted to canvas units.
 
-type ResizePatch = { x: number; y: number; w: number; h: number; fontSize?: number };
+type ResizePatch = { x: number; y: number; w: number; h: number; fontSize?: number; autoWidth?: boolean };
 
 interface GroupResizeOverlayProps {
   selectedElements: CanvasElement[];
@@ -5004,6 +5070,11 @@ function GroupResizeOverlay({
 
   const HANDLE = (isTouchDevice ? 20 : 7) / zoom;
 
+  // Texte seul : côtés gauche/droit = largeur de boîte seule (ré-enroulement,
+  // police inchangée), coins = mise à l'échelle ; pas de poignées haut/bas
+  // (la hauteur découle du contenu).
+  const singleText = selectedElements.length === 1 && selectedElements[0].type === "text";
+
   const handles: Array<{ dir: string; cx: number; cy: number; cursor: string }> = [
     { dir: "nw", cx: 0,    cy: 0,    cursor: "nw-resize" },
     { dir: "n",  cx: gw/2, cy: 0,    cursor: "n-resize"  },
@@ -5013,7 +5084,7 @@ function GroupResizeOverlay({
     { dir: "s",  cx: gw/2, cy: gh,   cursor: "s-resize"  },
     { dir: "sw", cx: 0,    cy: gh,   cursor: "sw-resize" },
     { dir: "w",  cx: 0,    cy: gh/2, cursor: "w-resize"  },
-  ];
+  ].filter((hd) => !(singleText && (hd.dir === "n" || hd.dir === "s")));
 
   // Shared resize logic — called by both mouse and touch handlers
   const startResize = (dir: string, startMX: number, startMY: number, isTouch: boolean) => {
@@ -5030,7 +5101,9 @@ function GroupResizeOverlay({
       isText: el.type === "text",
       // Capture original fontSize so we can scale it proportionally during group resize.
       origFontSize: el.type === "text" ? (el as TextElement).fontSize : undefined,
+      origW: el.w,
     }));
+    const widthOnly = singleText && (dir === "e" || dir === "w");
 
     const AR = origGw / Math.max(1, origGh);
 
@@ -5064,21 +5137,27 @@ function GroupResizeOverlay({
         }
       }
 
-      // Width scale factor for the whole group — used to scale text font sizes.
-      const wScale = origGw > 0 ? ngw / origGw : 1;
+      if (widthOnly) {
+        // Largeur seule : la hauteur (re-mesurée) suit le ré-enroulement.
+        const { id, origFontSize } = relData[0];
+        const w = Math.max(TEXT_PAD_X * 2 + 4, ngx2 - ngx);
+        const x = dir === "w" ? origGx + origGw - w : origGx;
+        return [{ id, patch: { x, y: origGy, w, h: origGh, fontSize: origFontSize, autoWidth: false } }];
+      }
 
-      return relData.map(({ id, relX, relY, relW, relH, isText, origFontSize }) => {
+      return relData.map(({ id, relX, relY, relW, relH, isText, origFontSize, origW }) => {
         const patch: ResizePatch = {
           x: ngx + relX * ngw,
           y: ngy + relY * ngh,
           w: Math.max(20, relW * ngw),
           h: Math.max(10, relH * ngh),
         };
-        // For text elements, scale font proportionally to group width change.
-        // The parent handlers (handleGroupResizeUpdate/Commit) will then recompute
-        // the actual height via measureTextHeight so lines reflow correctly.
+        // For text elements, scale font proportionally to the box width change
+        // (zone utile, sans arrondi à l'entier — sinon les retours à la ligne
+        // bougent). The parent handlers (handleGroupResizeUpdate/Commit) then
+        // re-measure the box.
         if (isText && origFontSize !== undefined) {
-          patch.fontSize = Math.max(8, Math.round(origFontSize * wScale));
+          patch.fontSize = scaleFontSizeForWidth(origFontSize, origW, patch.w);
         }
         return { id, patch };
       });

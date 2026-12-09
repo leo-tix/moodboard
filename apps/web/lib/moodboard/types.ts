@@ -52,6 +52,23 @@ export type TextElement = CanvasElementBase & {
   bold: boolean;
   italic: boolean;
   textAlign?: "left" | "center" | "right";
+  /** Police (identifiant de lib/moodboard/fonts.ts) ; absent → "sans" (Geist). */
+  fontFamily?: string;
+  /**
+   * Largeur automatique (texte créé depuis 2026-12) : pas de retour à la ligne
+   * automatique, la boîte suit la ligne la plus longue. Passe à false dès que
+   * l'utilisateur fixe une largeur (poignée latérale) → retour à la ligne à
+   * la largeur `w`. Absent (anciens textes) → largeur fixe.
+   */
+  autoWidth?: boolean;
+  /** Interlignage (multiplicateur de la taille), défaut 1.4. */
+  lineHeight?: number;
+  /** Espacement des lettres, en em (proportionnel à la taille), défaut 0. */
+  letterSpacing?: number;
+  underline?: boolean;
+  strike?: boolean;
+  /** Fond du bloc texte (surlignage) ; absent / "transparent" → aucun. */
+  backgroundColor?: string;
 };
 
 export type ColorElement = CanvasElementBase & {
@@ -64,6 +81,8 @@ export type StickyElement = CanvasElementBase & {
   content: string;
   backgroundColor: string; // fond coloré
   textColor: string;
+  /** Police (identifiant de lib/moodboard/fonts.ts) ; absent → "sans". */
+  fontFamily?: string;
 };
 
 /**
@@ -96,6 +115,8 @@ export type ShapeElement = CanvasElementBase & {
   label?: string;          // optional text inside the shape
   fontSize?: number;
   labelColor?: string;
+  /** Police du label (identifiant de lib/moodboard/fonts.ts) ; absent → "sans". */
+  fontFamily?: string;
 };
 
 export type LinearPoint = { x: number; y: number };

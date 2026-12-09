@@ -19,6 +19,8 @@ import { AudioBlockCard } from "@/components/audio/AudioBlockCard";
 import { CommentsLayer, type CommentsLayerHandle } from "@/components/moodboard/comments/CommentsLayer";
 import { CommentsPanel } from "@/components/moodboard/comments/CommentsPanel";
 import { useMoodboardComments } from "@/components/moodboard/comments/useComments";
+import { textBoxStyle, textContentStyle } from "@/lib/moodboard/text";
+import { fontFamilyCss } from "@/lib/moodboard/fonts";
 
 interface Props {
   data: {
@@ -1035,22 +1037,11 @@ function ViewerElement({
         className="w-full h-full"
         style={{
           borderRadius: br,
-          padding: "2px 4px",
-          boxSizing: "border-box",
+          // Mêmes règles que l'éditeur (police, largeur auto/fixe, fond…).
+          ...textBoxStyle(el),
         }}
       >
-        <div
-          style={{
-            fontSize:   el.fontSize,
-            color:      el.color,
-            fontWeight: el.bold   ? "bold"   : "normal",
-            fontStyle:  el.italic ? "italic" : "normal",
-            lineHeight: 1.4,
-            textAlign:  el.textAlign ?? "left",
-            whiteSpace: "pre-wrap",
-            wordBreak:  "break-word",
-          }}
-        >
+        <div style={textContentStyle(el)}>
           {el.content || " "}
         </div>
       </div>
@@ -1075,7 +1066,10 @@ function ViewerElement({
           boxShadow: "2px 3px 8px rgba(0,0,0,0.18)",
         }}
       >
-        <p className="text-sm leading-relaxed break-words" style={{ color: el.textColor }}>
+        <p
+          className="text-sm leading-relaxed break-words"
+          style={{ color: el.textColor, fontFamily: el.fontFamily ? fontFamilyCss(el.fontFamily) : undefined }}
+        >
           {el.content}
         </p>
       </div>
@@ -1139,6 +1133,7 @@ function ViewerElement({
             style={{
               fontSize: el.fontSize ?? 14,
               color: el.labelColor ?? "#ffffff",
+              fontFamily: el.fontFamily ? fontFamilyCss(el.fontFamily) : undefined,
               padding: "4px 8px",
               textAlign: "center",
               wordBreak: "break-word",

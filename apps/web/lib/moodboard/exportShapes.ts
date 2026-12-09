@@ -5,6 +5,16 @@ import type {
   StickyElement,
   TextElement,
 } from "./types";
+import { resolveFontFamilyForCanvas } from "./fonts";
+import {
+  TEXT_PAD_X,
+  TEXT_PAD_Y,
+  TEXT_WRAP_SLACK,
+  hasTextBackground,
+  isAutoWidthText,
+  textLetterSpacingEm,
+  textLineHeight,
+} from "./text";
 
 // ── Rendu canvas 2D des éléments "vectoriels" de la planche ──────────────────
 //
@@ -123,17 +133,59 @@ function drawLines(
   });
 }
 
+/** Famille réelle pour un identifiant de police d'élément (absent → police du document). */
+function familyFor(d: DrawCtx, fontId: string | undefined): string {
+  return fontId ? resolveFontFamilyForCanvas(fontId) : d.fontFamily;
+}
+
 // ── Texte ────────────────────────────────────────────────────────────────────
 
-/** Bloc texte : padding 2px 4px, line-height 1.4, textAlign, gras/italique. */
+/**
+ * Bloc texte — mêmes règles que le rendu DOM (lib/moodboard/text.ts) :
+ * padding 2px 4px, interlignage, espacement des lettres (em), police,
+ * largeur auto (retours uniquement aux \n) ou fixe (retour à la ligne à la
+ * zone utile + TEXT_WRAP_SLACK), fond, souligné / barré.
+ */
 export function drawTextElement(d: DrawCtx, el: TextElement) {
   const { ctx } = d;
-  const padX = 4, padY = 2;
-  ctx.font = fontString(d.fontFamily, el.fontSize, { bold: el.bold, italic: el.italic });
+  const padX = TEXT_PAD_X, padY = TEXT_PAD_Y;
+
+  if (hasTextBackground(el)) {
+    ctx.fillStyle = el.backgroundColor!;
+    roundRectPath(ctx, el.x, el.y, el.w, el.h, 8);
+    ctx.fill();
+  }
+
+  ctx.font = fontString(familyFor(d, el.fontFamily), el.fontSize, { bold: el.bold, italic: el.italic });
+  const ls = textLetterSpacingEm(el) * el.fontSize;
+  // ctx.letterSpacing : Chrome 99+, Safari 18+, Firefox 115+ — ignoré ailleurs.
+  const lsCtx = ctx as CanvasRenderingContext2D & { letterSpacing?: string };
+  if (ls && "letterSpacing" in lsCtx) lsCtx.letterSpacing = `${ls}px`;
   ctx.fillStyle = el.color;
+
   const innerW = Math.max(1, el.w - padX * 2);
-  const lines = wrapLines(ctx, el.content || "", innerW);
-  drawLines(ctx, lines, el.x + padX, innerW, el.y + padY, el.fontSize * 1.4, el.textAlign ?? "left");
+  const lines = isAutoWidthText(el)
+    ? (el.content || "").split("\n")
+    : wrapLines(ctx, el.content || "", innerW + TEXT_WRAP_SLACK);
+  const lineH = el.fontSize * textLineHeight(el);
+  const align = el.textAlign ?? "left";
+  drawLines(ctx, lines, el.x + padX, innerW, el.y + padY, lineH, align);
+
+  if (el.underline || el.strike) {
+    // Traits à la manière de text-decoration : épaisseur ~ taille / 16.
+    const thick = Math.max(1, el.fontSize / 16);
+    lines.forEach((l, i) => {
+      if (!l) return;
+      const lw = ctx.measureText(l).width;
+      const x0 = align === "center" ? el.x + padX + (innerW - lw) / 2
+        : align === "right" ? el.x + padX + innerW - lw
+        : el.x + padX;
+      const mid = el.y + padY + i * lineH + lineH / 2;
+      if (el.underline) ctx.fillRect(x0, mid + el.fontSize * 0.38, lw, thick);
+      if (el.strike) ctx.fillRect(x0, mid - thick / 2, lw, thick);
+    });
+  }
+  if (ls && "letterSpacing" in lsCtx) lsCtx.letterSpacing = "0px";
 }
 
 // ── Post-it ──────────────────────────────────────────────────────────────────
@@ -155,7 +207,7 @@ export function drawStickyElement(d: DrawCtx, el: StickyElement) {
   ctx.save();
   roundRectPath(ctx, el.x, el.y, el.w, el.h, 8);
   ctx.clip();
-  ctx.font = fontString(d.fontFamily, fs);
+  ctx.font = fontString(familyFor(d, el.fontFamily), fs);
   ctx.fillStyle = el.textColor;
   const innerW = Math.max(1, el.w - pad * 2);
   drawLines(ctx, wrapLines(ctx, el.content || "", innerW), el.x + pad, innerW, el.y + pad, fs * 1.625, "left");
@@ -224,7 +276,7 @@ export function drawShapeElement(d: DrawCtx, el: ShapeElement) {
     // (hérité du preflight Tailwind), couleur par défaut blanche.
     const fs = el.fontSize ?? 14;
     const lh = fs * 1.5;
-    ctx.font = fontString(d.fontFamily, fs);
+    ctx.font = fontString(familyFor(d, el.fontFamily), fs);
     ctx.fillStyle = el.labelColor ?? "#ffffff";
     const innerW = Math.max(1, w - 16);
     const lines = wrapLines(ctx, el.label, innerW);

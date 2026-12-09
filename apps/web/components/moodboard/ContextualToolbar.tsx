@@ -7,7 +7,9 @@ import {
   AlignStartVertical, AlignCenterVertical, AlignEndVertical,
   AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal,
   AlignLeft, AlignCenter, AlignRight, ArrowLeft, ArrowRight,
+  Underline, Strikethrough,
 } from "lucide-react";
+import { FontFamilySelect, FontSizeControl, TextMoreOptions } from "@/components/moodboard/TextStyleControls";
 import type {
   CanvasElement,
   ImageElement,
@@ -649,35 +651,57 @@ export function ContextualToolbar({
               ))}
               <Sep />
               <ToolBtn
-                title="Gras"
+                title="Gras (Ctrl+B)"
                 active={(single as TextElement).bold}
                 onClick={() => upd(single.id, { bold: !(single as TextElement).bold })}
               >
                 <strong className="font-bold">B</strong>
               </ToolBtn>
               <ToolBtn
-                title="Italique"
+                title="Italique (Ctrl+I)"
                 active={(single as TextElement).italic}
                 onClick={() => upd(single.id, { italic: !(single as TextElement).italic })}
               >
                 <em>I</em>
               </ToolBtn>
-              <input
-                type="number"
+              <ToolBtn
+                title="Souligné (Ctrl+U)"
+                active={!!(single as TextElement).underline}
+                onClick={() => upd(single.id, { underline: !(single as TextElement).underline })}
+              >
+                <Underline size={13} strokeWidth={1.75} />
+              </ToolBtn>
+              <ToolBtn
+                title="Barré"
+                active={!!(single as TextElement).strike}
+                onClick={() => upd(single.id, { strike: !(single as TextElement).strike })}
+              >
+                <Strikethrough size={13} strokeWidth={1.75} />
+              </ToolBtn>
+              <Sep />
+              <FontFamilySelect
+                value={(single as TextElement).fontFamily}
+                bold={(single as TextElement).bold}
+                italic={(single as TextElement).italic}
+                isTouch={isTouchDevice}
+                onChange={(id) => upd(single.id, { fontFamily: id })}
+              />
+              <FontSizeControl
                 value={(single as TextElement).fontSize}
-                onChange={(e) =>
-                  upd(single.id, { fontSize: Math.max(6, Math.min(300, Number(e.target.value))) })
-                }
-                onMouseDown={(e) => e.stopPropagation()}
-                className="w-10 bg-transparent text-[11px] text-[var(--text-primary)] text-center outline-none border border-[var(--border-subtle)] rounded h-[22px] mx-0.5"
-                min={6}
-                max={300}
-                title="Taille de police"
+                isTouch={isTouchDevice}
+                onChange={(fs) => upd(single.id, { fontSize: fs })}
               />
               <ColorSwatch
                 value={(single as TextElement).color}
                 onChange={(v) => upd(single.id, { color: v })}
                 title="Couleur du texte"
+              />
+              <TextMoreOptions
+                lineHeight={(single as TextElement).lineHeight}
+                letterSpacing={(single as TextElement).letterSpacing}
+                backgroundColor={(single as TextElement).backgroundColor}
+                isTouch={isTouchDevice}
+                onChange={(patch) => upd(single.id, patch)}
               />
               <Sep />
             </>
@@ -708,6 +732,11 @@ export function ContextualToolbar({
                 onChange={(v) => upd(single.id, { textColor: v })}
                 title="Couleur du texte"
                 label="A"
+              />
+              <FontFamilySelect
+                value={(single as StickyElement).fontFamily}
+                isTouch={isTouchDevice}
+                onChange={(id) => upd(single.id, { fontFamily: id })}
               />
               <Sep />
             </>
@@ -773,6 +802,13 @@ export function ContextualToolbar({
                   onMouseDown={(e) => e.stopPropagation()}
                   className="w-9 bg-transparent text-[11px] text-[var(--text-primary)] text-center outline-none border border-[var(--border-subtle)] rounded h-[22px] mx-0.5"
                   title="Rayon des coins"
+                />
+              )}
+              {(single as ShapeElement).label && (
+                <FontFamilySelect
+                  value={(single as ShapeElement).fontFamily}
+                  isTouch={isTouchDevice}
+                  onChange={(id) => upd(single.id, { fontFamily: id })}
                 />
               )}
               <Sep />
