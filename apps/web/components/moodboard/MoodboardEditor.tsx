@@ -47,7 +47,8 @@ import { exportMoodboardAsPng } from "@/lib/moodboard/export";
 import { RND_HANDLE_CLASSES, LockBadge, SizeBadge, HandleVisual, HANDLE_CURSORS, SELECTION_COLOR_SOFT, rndHandleComponents, rndHandleStyles, selectionOutlineStyle, type HandleDir } from "@/components/moodboard/handles";
 import { ImageCropOverlay, useDoubleTap } from "@/components/moodboard/ImageCropOverlay";
 import { cropImgStyle, getImageCrop, imageLockRatio, resetCropPatch } from "@/lib/moodboard/imageCrop";
-import { strokeToElement, eraseStroke } from "@/lib/moodboard/pencil";
+import { strokeToElement, eraseStrokeElement } from "@/lib/moodboard/pencil";
+import { usePencilSettings } from "@/components/moodboard/usePencilSettings";
 import { VoiceMemoRecorder, type CreatedAudioBlock } from "@/components/visits/VoiceMemoRecorder";
 import { AudioBlockCard } from "@/components/audio/AudioBlockCard";
 import { CommentsLayer, type CommentsLayerHandle } from "@/components/moodboard/comments/CommentsLayer";
@@ -208,9 +209,14 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
   // ── Apple Pencil drawing mode ──
   const [drawingMode,  setDrawingMode]  = useState(false);
-  const [pencilTool,   setPencilTool]   = useState<PencilTool>("pen");
-  const [pencilColor,  setPencilColor]  = useState("#ffffff");
-  const [pencilSize,   setPencilSize]   = useState(5);
+  // Outil, couleur, épaisseur/opacité par outil, mode de gomme : mémorisés
+  // sur l'appareil (voir usePencilSettings).
+  const pencil = usePencilSettings();
+  const { tool: pencilTool, setTool: setPencilTool } = pencil;
+  const eraserModeRef = useRef(pencil.eraserMode);
+  useEffect(() => { eraserModeRef.current = pencil.eraserMode; }, [pencil.eraserMode]);
+  // Rejet de paume : instant du dernier « pan à un doigt » démarré en mode dessin.
+  const fingerPanStartRef = useRef(0);
   // Stable ref so native touch handlers can read drawingMode without being recreated
   const drawingModeRef = useRef(drawingMode);
   useEffect(() => { drawingModeRef.current = drawingMode; }, [drawingMode]);
@@ -624,7 +630,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       prevPencilToolRef.current = prev as Exclude<PencilTool, "eraser">;
       return "eraser";
     });
-  }, []);
+  }, [setPencilTool]);
 
   // ── Delete selected ──
   const deleteSelected = useCallback(() => {
@@ -846,6 +852,15 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         // que les doigts, sinon Pencil + 1 doigt = pinch / « annuler » parasite.
         const fingers = fingerTouches(e.touches);
 
+        // Rejet de paume : tant que le stylet dessine (ou vient de lever),
+        // les doigts posés n'ont aucun effet (ni pan, ni pinch, ni « annuler »).
+        if (pencilLayerRef.current?.isPenBusy()) {
+          pinchRef.current    = null;
+          touchPanRef.current = null;
+          multiTapRef.current = null;
+          return;
+        }
+
         if (fingers.length >= 3) {
           // 3-finger: clear pinch so move handler doesn't mistake it for 2-finger
           pinchRef.current    = null;
@@ -884,6 +899,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
             originX: panRef.current.x,
             originY: panRef.current.y,
           };
+          fingerPanStartRef.current = Date.now();
           multiTapRef.current = null;
           return;
         }
@@ -1082,6 +1098,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       // Drawing mode: allow 1-finger pan and 2-finger pinch/pan
       if (drawingModeRef.current) {
         const fingers = fingerTouches(e.touches);
+        // Paume posée pendant que le stylet dessine : on ne bouge pas la vue.
+        if (pencilLayerRef.current?.isPenBusy()) return;
         if (fingers.length >= 3) {
           // 3-finger move invalidates the redo tap
           if (multiTapRef.current) multiTapRef.current.didMove = true;
@@ -1223,7 +1241,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       }
       // Drawing mode: handle 1-finger pan end + multi-finger taps (undo/redo)
       if (drawingModeRef.current) {
-        if (fingerTouches(e.touches).length === 0 && multiTapRef.current && !multiTapRef.current.didMove) {
+        if (fingerTouches(e.touches).length === 0 && multiTapRef.current && !multiTapRef.current.didMove
+            && !pencilLayerRef.current?.isPenBusy()) {
           const elapsed = Date.now() - multiTapRef.current.startTime;
           if (elapsed < 350) {
             if (multiTapRef.current.count === 2) pencilUndoRef.current();
@@ -2655,15 +2674,6 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
   // ── Pencil stroke handlers ──
 
-  /** Stroke distance check for eraser */
-  const distPointToSegment = (px: number, py: number, ax: number, ay: number, bx: number, by: number) => {
-    const dx = bx - ax, dy = by - ay;
-    const len2 = dx * dx + dy * dy;
-    if (len2 === 0) return Math.hypot(px - ax, py - ay);
-    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
-    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
-  };
-
   /**
    * Commit a finished stroke as a first-class canvas element.
    * Goes through the normal updateElements pipeline → undo/redo + auto-save for free.
@@ -2674,9 +2684,10 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   }, [updateElements]);
 
   /**
-   * Eraser: partially erase any StrokeElement whose path passes within `radius` of (cx, cy).
-   * Splits intersected strokes into sub-strokes around the erased region.
-   * Non-stroke elements are never affected by the pencil eraser.
+   * Gomme : mode « trait » (le trait touché disparaît) ou « zone » (découpe).
+   * Tient compte du déplacement/redimensionnement des traits et ignore les
+   * éléments verrouillés (voir eraseStrokeElement). Les autres types
+   * d'éléments ne sont jamais gommés.
    * History is NOT pushed here — call handleEraseEnd on pencil lift to commit one entry.
    */
   const handleEraseAt = useCallback((cx: number, cy: number, radius: number) => {
@@ -2685,29 +2696,37 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       const next: CanvasElement[] = [];
       for (const el of prev) {
         if (el.type !== "stroke") { next.push(el); continue; }
-        const { points } = el.stroke;
-        // Quick intersection check before running the full split
-        const intersects = points.some((p, i) => {
-          if (Math.hypot(p.x - cx, p.y - cy) <= radius) return true;
-          if (i > 0) {
-            return distPointToSegment(cx, cy, points[i - 1].x, points[i - 1].y, p.x, p.y) <= radius;
-          }
-          return false;
-        });
-        if (!intersects) { next.push(el); continue; }
+        const replaced = eraseStrokeElement(el, cx, cy, radius, eraserModeRef.current);
+        if (!replaced) { next.push(el); continue; }
         changed = true;
-        const subStrokes = eraseStroke(el.stroke, cx, cy, radius);
-        for (const sub of subStrokes) {
-          next.push(strokeToElement(sub, ++nextZRef.current));
-        }
+        next.push(...replaced);
       }
       if (!changed) return prev;
       scheduleSave({ canvasData: next });
-        return next;
+      return next;
     });
-  // distPointToSegment is stable (declared in same scope)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scheduleSave]);
+
+  /** Rejet de paume : un pan à un doigt démarré juste avant que le stylet se
+   *  pose était la paume → on annule ce déplacement parasite. */
+  const handlePenStart = useCallback(() => {
+    const tp = touchPanRef.current;
+    if (tp && Date.now() - fingerPanStartRef.current < 700) {
+      const np = { x: tp.originX, y: tp.originY };
+      panRef.current       = np;
+      panTargetRef.current = np;
+      applyViewTransformRef.current(np.x, np.y, zoomRef.current);
+    }
+    touchPanRef.current = null;
+    pinchRef.current    = null;
+    multiTapRef.current = null;
+  }, []);
+
+  /** Traits de la planche (mémoïsé : PencilLayer ne redessine que s'ils changent). */
+  const strokeElements = useMemo(
+    () => elements.filter((el): el is StrokeElement => el.type === "stroke"),
+    [elements],
+  );
 
   /** Push one history entry after an erasing gesture ends (called on pencil lift). */
   const handleEraseEnd = useCallback(() => {
@@ -3619,11 +3638,11 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           />
         </div>
 
-        {/* Apple Pencil drawing mode toggle — touch/iPad only (menu « Plus » sous sm) */}
-        {isTouchDevice && (
+        {/* Mode dessin — Apple Pencil, stylet ou souris (tous appareils ; menu « Plus » sous sm) */}
+        {
           <button
             onClick={() => { setDrawingMode((v) => !v); }}
-            title={drawingMode ? "Quitter le mode dessin" : "Mode dessin Apple Pencil"}
+            title={drawingMode ? "Quitter le mode dessin" : "Mode dessin (Apple Pencil, stylet ou souris)"}
             aria-label={drawingMode ? "Quitter le mode dessin" : "Mode dessin"}
             aria-pressed={drawingMode}
             className={`hidden sm:flex flex-shrink-0 transition-colors px-2 py-1 rounded border text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 items-center justify-center ${
@@ -3634,7 +3653,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           >
             <PenTool size={16} />
           </button>
-        )}
+        }
 
         {/* Menu « Plus » — sous md uniquement (voir EditorTopBarMenu). */}
         <EditorTopBarMenu
@@ -3648,7 +3667,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           onPrefetchCloud={() => setNuagePrecharge(true)}
           onRecordMemo={() => setShowAudioRecorder(true)}
           drawingMode={drawingMode}
-          onToggleDrawing={isTouchDevice ? () => setDrawingMode((v) => !v) : undefined}
+          onToggleDrawing={() => setDrawingMode((v) => !v)}
         />
       </div>
 
@@ -4110,13 +4129,16 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
             ref={pencilLayerRef}
             active={drawingMode}
             tool={pencilTool}
-            color={pencilColor}
-            width={pencilSize}
-            strokeElements={elements.filter((el) => el.type === "stroke") as StrokeElement[]}
+            color={pencil.color}
+            width={pencil.size}
+            opacity={pencil.opacity}
+            eraserRadius={pencil.eraserRadius}
+            strokeElements={strokeElements}
             onStrokeAdd={handleStrokeAdd}
             onEraseAt={handleEraseAt}
             onEraseEnd={handleEraseEnd}
             onToggleEraser={handleToggleEraser}
+            onPenStart={handlePenStart}
             viewportRef={viewportRef}
           />
 
@@ -4124,14 +4146,20 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           {drawingMode && (
             <PencilToolbar
               tool={pencilTool}
-              color={pencilColor}
-              size={pencilSize}
-              canUndo={elements.some((el) => el.type === "stroke")}
-              canClear={elements.some((el) => el.type === "stroke")}
+              color={pencil.color}
+              size={pencil.tool === "eraser" ? pencil.eraserRadius : pencil.size}
+              opacity={pencil.opacity}
+              eraserMode={pencil.eraserMode}
+              recentColors={pencil.recentColors}
+              canUndo={strokeElements.length > 0}
+              canClear={strokeElements.length > 0}
               onToolChange={setPencilTool}
-              onColorChange={setPencilColor}
-              onSizeChange={setPencilSize}
+              onColorChange={pencil.setColor}
+              onSizeChange={pencil.setSize}
+              onOpacityChange={pencil.setOpacity}
+              onEraserModeChange={pencil.setEraserMode}
               onUndo={handlePencilUndo}
+              onRedo={redo}
               onClear={handlePencilClear}
               onClose={() => setDrawingMode(false)}
             />

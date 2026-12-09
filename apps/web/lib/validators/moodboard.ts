@@ -93,6 +93,32 @@ export function sanitizeVectorFields(rec: Record<string, unknown>): void {
   }
 }
 
+/**
+ * Traits de dessin : les champs optionnels ajoutés avec les pinceaux
+ * (opacity, simPressure, snapped) sont NETTOYÉS plutôt que refusés — une
+ * valeur invalide est retirée (rendu par défaut), jamais un échec du PATCH.
+ * Le reste du trait (points, outil inconnu…) passe tel quel : le rendu
+ * retombe sur le stylo pour un outil inconnu.
+ */
+function sanitizeStrokeFields<T extends Record<string, unknown>>(el: T): T {
+  if (el.type !== "stroke") return el;
+  const stroke = el.stroke;
+  if (!stroke || typeof stroke !== "object" || Array.isArray(stroke)) return el;
+  const st = { ...(stroke as Record<string, unknown>) };
+  let changed = false;
+  if ("opacity" in st) {
+    const o = st.opacity;
+    if (typeof o === "number" && Number.isFinite(o)) {
+      const c = Math.max(0, Math.min(1, o));
+      if (c !== o) { st.opacity = c; changed = true; }
+    } else { delete st.opacity; changed = true; }
+  }
+  for (const k of ["simPressure", "snapped"] as const) {
+    if (k in st && typeof st[k] !== "boolean") { delete st[k]; changed = true; }
+  }
+  return changed ? { ...el, stroke: st } : el;
+}
+
 /** Socle commun à tous les éléments ; le reste des champs passe tel quel. */
 export const canvasElementSchema = z
   .object({
@@ -139,6 +165,7 @@ export const canvasElementSchema = z
     }
     return el;
   })
+  .transform((el) => sanitizeStrokeFields(el))
   .transform((el) => sanitizeTextStyle(el));
 
 /**
