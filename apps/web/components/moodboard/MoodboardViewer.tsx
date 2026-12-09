@@ -14,7 +14,7 @@ import type {
   LinearElement,
   AudioElement,
 } from "@/lib/moodboard/types";
-import { buildCachedStroke, drawCachedStroke } from "@/lib/moodboard/pencil";
+import { getCachedStroke, drawCachedStroke, type CachedStroke } from "@/lib/moodboard/pencil";
 import { AudioBlockCard } from "@/components/audio/AudioBlockCard";
 import { CommentsLayer, type CommentsLayerHandle } from "@/components/moodboard/comments/CommentsLayer";
 import { CommentsPanel } from "@/components/moodboard/comments/CommentsPanel";
@@ -151,7 +151,7 @@ interface StrokeCanvasHandle {
 const StrokeCanvas = forwardRef<StrokeCanvasHandle, { strokeElements: StrokeElement[] }>(
   function StrokeCanvas({ strokeElements }, ref) {
     const canvasRef = useRef<HTMLCanvasElement>(null);
-    const cacheRef  = useRef(new Map<string, ReturnType<typeof buildCachedStroke>>());
+    const cacheRef  = useRef(new Map<string, CachedStroke>());
     const stateRef  = useRef({ pan: { x: 0, y: 0 }, zoom: 1 });
 
     const draw = useCallback(() => {
@@ -166,11 +166,8 @@ const StrokeCanvas = forwardRef<StrokeCanvasHandle, { strokeElements: StrokeElem
 
       const sorted = [...strokeElements].sort((a, b) => a.zIndex - b.zIndex);
       for (const el of sorted) {
-        const sid = el.stroke.id;
-        if (!cacheRef.current.has(sid)) {
-          cacheRef.current.set(sid, buildCachedStroke(el.stroke));
-        }
-        const cached = cacheRef.current.get(sid)!;
+        // Cache par id, reconstruit si l'objet Stroke a changé.
+        const cached = getCachedStroke(cacheRef.current, el.stroke);
 
         const sx = el.originW > 0 ? el.w / el.originW : 1;
         const sy = el.originH > 0 ? el.h / el.originH : 1;

@@ -2,7 +2,23 @@
 
 // ── Apple Pencil stroke types ──────────────────────────────────────────────
 
-export type PencilTool = "pen" | "marker" | "eraser";
+/**
+ * Outils de dessin. "pen" et "marker" (surligneur) existent depuis l'origine ;
+ * les autres pinceaux sont apparus avec le chantier « pinceaux » — un trait
+ * dont l'outil est inconnu du client (version plus récente) est rendu comme
+ * un stylo (voir brushFor dans lib/moodboard/brushes.ts).
+ */
+export type PencilTool =
+  | "pen"        // stylo : sensible à la pression
+  | "fineliner"  // stylo fin : largeur quasi constante
+  | "felt"       // feutre : rond, semi-opaque
+  | "marker"     // surligneur : large, translucide
+  | "pencil"     // crayon : grain, réagit à l'inclinaison du Pencil
+  | "brush"      // plume calligraphique : largeur selon la direction
+  | "eraser";
+
+/** Gomme : trait entier (supprime tout trait touché) ou partielle (découpe). */
+export type EraserMode = "stroke" | "partial";
 
 export interface StrokePoint {
   x: number;        // moodboard canvas coordinates
@@ -18,6 +34,13 @@ export interface Stroke {
   color: string;
   width: number;    // base width in canvas units
   points: StrokePoint[];
+  // ── Champs optionnels (chantier pinceaux) — absents des anciens traits ──
+  /** Opacité du pinceau 0–1 ; absent → opacité par défaut de l'outil. */
+  opacity?: number;
+  /** Saisie sans pression réelle (souris) : pression simulée par la vitesse. */
+  simPressure?: boolean;
+  /** Forme géométrique reconnue (maintien en fin de trait) : pas d'effilement. */
+  snapped?: boolean;
 }
 
 export type CanvasElementBase = {
