@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
+import { idsParMotCleIaSuggere, clauseMotCleIa } from "@/lib/search/aiSuggestedTags";
 import { getCurrentUser } from "@/lib/auth/current";
 import { InspirationGrid, type InspirationGridItem } from "@/components/inspiration/InspirationGrid";
 import { LibraryClient } from "@/components/inspiration/LibraryClient";
@@ -53,6 +54,9 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
 
   const hasFilters = q || categoryId || tags.length > 0 || yearFrom || yearTo || isColorSearch;
 
+  // Mots-clés IA pas encore validés (voir lib/search/aiSuggestedTags).
+  const suggestedIds = await idsParMotCleIaSuggere(userId, q);
+
   const textWhere: Prisma.InspirationWhereInput = {
     userId,
     status:     "READY",
@@ -65,6 +69,7 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
         { description: { contains: q, mode: "insensitive" } },
         { country: { contains: q, mode: "insensitive" } },
         { tags: { some: { tag: { name: { contains: q, mode: "insensitive" } } } } },
+        ...clauseMotCleIa(suggestedIds),
       ],
     }),
     ...(categoryId && { categories: { some: { categoryId } } }),

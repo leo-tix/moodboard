@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
+import { idsParMotCleIaSuggere, clauseMotCleIa } from "@/lib/search/aiSuggestedTags";
 import type { Prisma } from "@prisma/client";
 
 export async function GET(req: NextRequest) {
@@ -17,6 +18,9 @@ export async function GET(req: NextRequest) {
   const page = parseInt(searchParams.get("page") ?? "1");
   const limit = parseInt(searchParams.get("limit") ?? "48");
 
+  // Mots-clés IA pas encore validés (voir lib/search/aiSuggestedTags).
+  const suggestedIds = await idsParMotCleIaSuggere(session.user.id, q);
+
   // Construction des filtres Prisma
   const where: Prisma.InspirationWhereInput = {
     userId:     session.user.id,
@@ -32,6 +36,7 @@ export async function GET(req: NextRequest) {
         { description: { contains: q, mode: "insensitive" } },
         { country: { contains: q, mode: "insensitive" } },
         { tags: { some: { tag: { name: { contains: q, mode: "insensitive" } } } } },
+        ...clauseMotCleIa(suggestedIds),
       ],
     }),
 
