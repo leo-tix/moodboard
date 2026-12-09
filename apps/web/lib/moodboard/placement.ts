@@ -50,3 +50,52 @@ export function placerAuPremierCreux(
   // préférable à un ajout qui échoue en silence.
   return depart;
 }
+
+/**
+ * Dispose plusieurs boîtes en grille propre (lignes alignées en haut, colonnes
+ * de largeur commune), le bloc entier centré sur `autour`.
+ *
+ * `eviter` (boîtes déjà sur la planche) : si fourni, le BLOC est déplacé au
+ * premier creux libre comme une seule boîte — la grille reste intacte, on ne
+ * l'éparpille pas autour des images existantes. Sans `eviter` (dépôt au
+ * curseur), on respecte l'endroit choisi par l'utilisateur.
+ *
+ * Renvoie les positions (coin haut-gauche) dans l'ordre des tailles reçues.
+ */
+export function disposerEnGrille(
+  tailles: { w: number; h: number }[],
+  autour: { x: number; y: number },
+  eviter?: Boite[],
+  ecart = 24,
+): { x: number; y: number }[] {
+  const n = tailles.length;
+  if (n === 0) return [];
+  // Plus large que haut : un écran est en paysage, et la lecture se fait en
+  // lignes. 2 → 2×1, 4 → 2×2, 5-6 → 3×2, 7-9 → 3×3, 10-12 → 4×3…
+  const cols = Math.min(n, Math.ceil(Math.sqrt(n * 1.33)));
+  const rows = Math.ceil(n / cols);
+  const largeurCol = Math.max(...tailles.map((t) => t.w));
+  const hauteursLignes = Array.from({ length: rows }, (_, r) =>
+    Math.max(...tailles.slice(r * cols, r * cols + cols).map((t) => t.h)),
+  );
+  const largeurBloc = cols * largeurCol + (cols - 1) * ecart;
+  const hauteurBloc = hauteursLignes.reduce((s, h) => s + h, 0) + (rows - 1) * ecart;
+
+  const coin = eviter
+    ? placerAuPremierCreux(eviter, { w: largeurBloc, h: hauteurBloc }, autour)
+    : { x: autour.x - largeurBloc / 2, y: autour.y - hauteurBloc / 2 };
+
+  const positions: { x: number; y: number }[] = [];
+  let y = coin.y;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const i = r * cols + c;
+      if (i >= n) break;
+      // Chaque image centrée horizontalement dans sa colonne.
+      const x = coin.x + c * (largeurCol + ecart) + (largeurCol - tailles[i].w) / 2;
+      positions.push({ x, y });
+    }
+    y += hauteursLignes[r] + ecart;
+  }
+  return positions;
+}

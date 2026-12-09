@@ -1,6 +1,8 @@
 import sharp from "sharp";
 import { getImageUrl } from "@/lib/storage/urls";
-import type { CanvasElement } from "@/lib/moodboard/types";
+import { cropSourceRect, getImageCrop } from "@/lib/moodboard/imageCrop";
+import type { CanvasElement, StrokeElement } from "@/lib/moodboard/types";
+import { brushFor } from "@/lib/moodboard/brushes";
 
 // Génère une VIGNETTE (webp) d'une planche côté serveur, sans navigateur ni
 // canvas : on récupère les miniatures R2 et on les composite avec sharp. Le
@@ -37,6 +39,51 @@ async function fetchBuffer(url: string): Promise<Buffer | null> {
   } catch {
     return null;
   }
+}
+
+const SAFE_COLOR_RE = /^(#[0-9a-f]{3,8}|rgba?\([\d.,%\s/]+\))$/i;
+
+/**
+ * Trait de dessin → SVG plein cadre (polyligne arrondie, épaisseur moyenne
+ * du pinceau, opacité du pinceau × opacité d'élément). Approximation légère
+ * du rendu canvas (pas de pression) suffisante pour une vignette.
+ */
+function strokeSvg(
+  el: StrokeElement,
+  toPreview: (x: number, y: number) => [number, number],
+  scale: number,
+): Buffer | null {
+  const st = el.stroke;
+  const pts = Array.isArray(st?.points) ? st.points : [];
+  if (pts.length === 0) return null;
+  const sx = el.originW > 0 ? el.w / el.originW : 1;
+  const sy = el.originH > 0 ? el.h / el.originH : 1;
+  const tx = el.x - el.originX * sx;
+  const ty = el.y - el.originY * sy;
+  const step = Math.max(1, Math.ceil(pts.length / 400));
+  const coords: string[] = [];
+  const push = (px: number, py: number) => {
+    const [x, y] = toPreview(px * sx + tx, py * sy + ty);
+    if (Number.isFinite(x) && Number.isFinite(y)) coords.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+  };
+  for (let i = 0; i < pts.length; i += step) {
+    const p = pts[i];
+    if (typeof p?.x === "number" && typeof p?.y === "number") push(p.x, p.y);
+  }
+  const last = pts[pts.length - 1];
+  if (step > 1 && typeof last?.x === "number" && typeof last?.y === "number") push(last.x, last.y);
+  if (coords.length === 0) return null;
+  if (coords.length === 1) coords.push(coords[0]);
+  const brush = brushFor(st.tool);
+  const width = Math.max(0.6, (st.width || 1) * brush.sizeFactor * 0.75 * Math.sqrt(Math.abs(sx * sy)) * scale);
+  const color = typeof st.color === "string" && SAFE_COLOR_RE.test(st.color.trim()) ? st.color.trim() : "#ffffff";
+  const brushOpacity = typeof st.opacity === "number" && Number.isFinite(st.opacity) ? st.opacity : brush.defaultOpacity;
+  const opacity = Math.max(0, Math.min(1, brushOpacity * (el.opacity ?? 1)));
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${OUT_W}" height="${OUT_H}">` +
+    `<polyline points="${coords.join(" ")}" fill="none" stroke="${color}" stroke-opacity="${opacity.toFixed(2)}" ` +
+    `stroke-width="${width.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  return Buffer.from(svg);
 }
 
 /** Retourne le webp de l'aperçu, ou null si la planche est vide / échec total. */
@@ -80,10 +127,35 @@ export async function generateBoardPreview(canvasData: CanvasElement[], backgrou
   const layers = await Promise.all(
     sorted.map(async (el, i): Promise<(sharp.OverlayOptions & { z: number }) | null> => {
       const { px, py, pw, ph } = box(el);
+      if (el.type === "stroke") {
+        const svg = strokeSvg(
+          el,
+          (x, y) => [(x - minX) * scale + offsetX, (y - minY) * scale + offsetY],
+          scale,
+        );
+        return svg ? { input: svg, left: 0, top: 0, z: i } : null;
+      }
       if (el.type === "image") {
         const buf = await fetchBuffer(getImageUrl(el.thumbnailKey ?? el.storageKey));
         if (!buf) return null;
         try {
+          // Recadrage : on extrait d'abord la zone visible (prime sur objectFit).
+          const crop = getImageCrop(el);
+          if (crop) {
+            // Décodage brut, orientation EXIF appliquée avant mesure.
+            const { info, data } = await sharp(buf).rotate().raw().toBuffer({ resolveWithObject: true });
+            const r = cropSourceRect(crop, info.width, info.height, el.w, el.h);
+            const left = Math.max(0, Math.min(info.width - 1, Math.round(r.sx)));
+            const top = Math.max(0, Math.min(info.height - 1, Math.round(r.sy)));
+            const width = Math.max(1, Math.min(info.width - left, Math.round(r.sw)));
+            const height = Math.max(1, Math.min(info.height - top, Math.round(r.sh)));
+            const resized = await sharp(data, { raw: { width: info.width, height: info.height, channels: info.channels } })
+              .extract({ left, top, width, height })
+              .resize(pw, ph, { fit: "cover" })
+              .png()
+              .toBuffer();
+            return { input: resized, left: px, top: py, z: i };
+          }
           const resized = await sharp(buf).resize(pw, ph, { fit: el.objectFit === "contain" ? "contain" : "cover", background: { r: 0, g: 0, b: 0, alpha: 0 } }).toBuffer();
           return { input: resized, left: px, top: py, z: i };
         } catch { return null; }
