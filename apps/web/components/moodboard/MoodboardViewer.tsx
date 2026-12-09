@@ -20,6 +20,14 @@ import { CommentsLayer, type CommentsLayerHandle } from "@/components/moodboard/
 import { CommentsPanel } from "@/components/moodboard/comments/CommentsPanel";
 import { useMoodboardComments } from "@/components/moodboard/comments/useComments";
 import { useViewerLibraryMenu } from "@/components/moodboard/ViewerLibraryMenu";
+import {
+  computeFitView,
+  isDoubleTap,
+  useCanvasPageLock,
+  DOUBLE_TAP_MS,
+  type TapRecord,
+} from "@/components/moodboard/mobile/useMobileCanvas";
+import { ImageLightbox } from "@/components/moodboard/mobile/ImageLightbox";
 
 interface Props {
   data: {
@@ -84,6 +92,8 @@ const GUIDE_ROWS: [string, string][] = [
   ["1 doigt · Glisser", "Déplacer la vue"],
   ["2 doigts · Pincer", "Zoom avant / arrière"],
   ["2 doigts · Glisser", "Déplacer la vue"],
+  ["Double-tap", "Zoom avant · tout afficher"],
+  ["Tap sur une image", "Plein écran"],
   ["Molette / Trackpad", "Déplacer · Ctrl+molette = zoom"],
   ["F", "Tout afficher"],
 ];
@@ -387,29 +397,49 @@ export function MoodboardViewer({ data, comments, libraryAccess }: Props) {
     kickZoomAnimation();
   }, [kickZoomAnimation]);
 
-  const zoomToFit = useCallback(() => {
+  // Cadrage « tout afficher » : marge adaptée à l'écran (téléphone compris) et
+  // jamais au-delà de 100 % (une planche presque vide ne s'ouvre pas à 500 %).
+  const computeFit = useCallback(() => {
     const vp = viewportRef.current;
-    if (!vp || data.canvasData.length === 0) return;
+    if (!vp) return null;
     const { width, height } = vp.getBoundingClientRect();
-    const minX = Math.min(...data.canvasData.map((el) => el.x));
-    const minY = Math.min(...data.canvasData.map((el) => el.y));
-    const maxX = Math.max(...data.canvasData.map((el) => el.x + el.w));
-    const maxY = Math.max(...data.canvasData.map((el) => el.y + el.h));
-    const bw   = maxX - minX;
-    const bh   = maxY - minY;
-    const PAD  = 80;
-    const newZoom = Math.min(
-      ZOOM_MAX, Math.max(ZOOM_MIN,
-        Math.min((width - PAD * 2) / Math.max(1, bw), (height - PAD * 2) / Math.max(1, bh))
-      )
-    );
-    zoomTargetRef.current = newZoom;
-    panTargetRef.current  = {
-      x: (width  - bw * newZoom) / 2 - minX * newZoom,
-      y: (height - bh * newZoom) / 2 - minY * newZoom,
-    };
+    return computeFitView(data.canvasData, width, height, { zoomMin: ZOOM_MIN, zoomMax: 1 });
+  }, [data.canvasData]);
+
+  const zoomToFit = useCallback(() => {
+    const fit = computeFit();
+    if (!fit) return;
+    zoomTargetRef.current = fit.zoom;
+    panTargetRef.current  = fit.pan;
     kickZoomAnimation();
-  }, [data.canvasData, kickZoomAnimation]);
+  }, [computeFit, kickZoomAnimation]);
+
+  // ── Plein écran d'une image (tap sur une image) ──
+  const [lightbox, setLightbox] = useState<ImageElement | null>(null);
+  const closeLightbox = useCallback(() => setLightbox(null), []);
+  // Appelés par les gestionnaires tactiles natifs (montés une fois) : refs.
+  const doubleTapZoomRef = useRef<(vx: number, vy: number) => void>(() => {});
+  const openImageAtRef   = useRef<(vx: number, vy: number) => void>(() => {});
+  useEffect(() => {
+    // Double-tap : zoom ×2 sous le doigt, ou retour au cadrage global si l'on
+    // est déjà nettement plus zoomé que lui.
+    doubleTapZoomRef.current = (vx, vy) => {
+      const fit = computeFit();
+      if (fit && zoomRef.current > fit.zoom * 1.25) zoomToFit();
+      else applyZoom(Math.max(zoomRef.current * 2, (fit?.zoom ?? 0.5) * 2), vx, vy);
+    };
+    // Tap simple : l'image la plus haute sous le doigt passe en plein écran
+    // (un mémo posé dessus la masque, comme à l'écran).
+    openImageAtRef.current = (vx, vy) => {
+      const cx = (vx - panRef.current.x) / zoomRef.current;
+      const cy = (vy - panRef.current.y) / zoomRef.current;
+      const z = (el: CanvasElement) => (el.type === "sticky" ? el.zIndex + 100000 : el.zIndex);
+      const top = data.canvasData
+        .filter((el) => el.type !== "stroke" && cx >= el.x && cx <= el.x + el.w && cy >= el.y && cy <= el.y + el.h)
+        .sort((a, b) => z(b) - z(a))[0];
+      if (top?.type === "image") setLightbox(top as ImageElement);
+    };
+  }, [computeFit, zoomToFit, applyZoom, data.canvasData]);
 
   // ── Cancel rAF on unmount ──
   useEffect(() => {
@@ -436,9 +466,24 @@ export function MoodboardViewer({ data, comments, libraryAccess }: Props) {
     if (didFitRef.current) return;
     didFitRef.current = true;
     // Wait one tick so getBoundingClientRect() returns actual dimensions.
-    const t = setTimeout(zoomToFit, 60);
+    // Cadrage immédiat (pas d'animation depuis 100 %) : sur téléphone la
+    // planche apparaît directement en entier.
+    const t = setTimeout(() => {
+      const fit = computeFit();
+      if (!fit) return;
+      zoomRef.current = fit.zoom;
+      panRef.current = { ...fit.pan };
+      zoomTargetRef.current = fit.zoom;
+      panTargetRef.current = { ...fit.pan };
+      applyViewTransform(fit.pan.x, fit.pan.y, fit.zoom);
+      setDisplayZoom(fit.zoom);
+    }, 60);
     return () => clearTimeout(t);
-  }, [zoomToFit]);
+  }, [computeFit, applyViewTransform]);
+
+  // Page figée pendant la consultation : pas de zoom auto iOS sur les champs
+  // de commentaire, pas de rebond / rafraîchissement au glisser.
+  useCanvasPageLock();
 
   // ── Wheel handler (must be non-passive to call preventDefault) ──
   useEffect(() => {
@@ -490,8 +535,15 @@ export function MoodboardViewer({ data, comments, libraryAccess }: Props) {
     // Point de départ du tap à un doigt + a-t-il bougé au-delà du seuil ?
     const tapRef        = { current: null as { x: number; y: number; moved: boolean } | null };
     const TAP_SLOP = 8;
+    // Double-tap vs tap simple (plein écran d'image) : le tap simple attend
+    // DOUBLE_TAP_MS pour s'assurer qu'aucun second tap ne suit.
+    const lastTapRef    = { current: null as TapRecord | null };
+    let singleTapTimer: ReturnType<typeof setTimeout> | null = null;
 
     const onTouchStart = (e: TouchEvent) => {
+      // Un nouveau contact annule le plein écran en attente (2ᵉ tap d'un
+      // double-tap, ou début d'un glisser).
+      if (singleTapTimer) { clearTimeout(singleTapTimer); singleTapTimer = null; }
       // Les contrôles (zoom, commentaires, guide, pastilles…) vivent dans le
       // viewport : sans cette sortie, le preventDefault ci-dessous annulerait
       // le clic synthétique et les rendrait intapables.
@@ -590,6 +642,27 @@ export function MoodboardViewer({ data, comments, libraryAccess }: Props) {
         });
         setPlacingComment(false);
         setSelectedThreadId(null);
+      } else if (
+        e.type === "touchend" &&
+        e.touches.length === 0 &&
+        tap && !tap.moved && !multiTouchRef.current
+      ) {
+        const rect = viewport.getBoundingClientRect();
+        const rec: TapRecord = { t: Date.now(), x: tap.x, y: tap.y, id: null };
+        if (isDoubleTap(lastTapRef.current, rec)) {
+          lastTapRef.current = null;
+          if (singleTapTimer) { clearTimeout(singleTapTimer); singleTapTimer = null; }
+          doubleTapZoomRef.current(rec.x - rect.left, rec.y - rect.top);
+        } else {
+          lastTapRef.current = rec;
+          if (singleTapTimer) clearTimeout(singleTapTimer);
+          singleTapTimer = setTimeout(() => {
+            singleTapTimer = null;
+            openImageAtRef.current(rec.x - rect.left, rec.y - rect.top);
+          }, DOUBLE_TAP_MS);
+        }
+      } else if (e.touches.length === 0 && (tap?.moved || multiTouchRef.current)) {
+        lastTapRef.current = null;
       }
       tapRef.current = null;
       touchPanRef.current = null;
@@ -603,6 +676,7 @@ export function MoodboardViewer({ data, comments, libraryAccess }: Props) {
     viewport.addEventListener("touchend",    onTouchEnd);
     viewport.addEventListener("touchcancel", onTouchEnd);
     return () => {
+      if (singleTapTimer) clearTimeout(singleTapTimer);
       viewport.removeEventListener("touchstart",  onTouchStart);
       viewport.removeEventListener("touchmove",   onTouchMove);
       viewport.removeEventListener("touchend",    onTouchEnd);
@@ -829,7 +903,7 @@ export function MoodboardViewer({ data, comments, libraryAccess }: Props) {
         className="flex-1 relative overflow-hidden"
         // isolation : même raison que dans l'éditeur — les calques du canvas
         // restent empilés entre eux et jamais au-dessus du reste de la page.
-        style={{ ...gridStyle, touchAction: "none", isolation: "isolate" }}
+        style={{ ...gridStyle, touchAction: "none", isolation: "isolate", WebkitTouchCallout: "none", overscrollBehavior: "none" }}
         onMouseDown={handleViewportMouseDown}
         onContextMenu={libraryMenu.onContextMenu}
       >
@@ -979,6 +1053,15 @@ export function MoodboardViewer({ data, comments, libraryAccess }: Props) {
       )}
 
       </div>
+
+      {lightbox && (
+        <ImageLightbox
+          src={getImageUrl(lightbox.storageKey)}
+          placeholderSrc={lightbox.thumbnailKey ? getThumbnailUrl(lightbox.thumbnailKey) : null}
+          alt={lightbox.title ?? ""}
+          onClose={closeLightbox}
+        />
+      )}
     </div>
   );
 }
