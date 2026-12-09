@@ -60,10 +60,7 @@ export default async function MoodboardsPage({ searchParams }: { searchParams: P
   return (
     <div className="p-6">
       <LibraryTabs base="/moodboards" active="mine" mineLabel="Mes planches" sharedCount={sharedCount} />
-      <MoodboardGrid
-        initialMoodboards={serialized}
-        initialFolders={folders.map((f) => ({ id: f.id, name: f.name, order: f.order, parentId: f.parentId, updatedAt: f.updatedAt.toISOString() }))}
-      />
+      <MoodboardGrid initialMoodboards={serialized} initialFolders={folders} />
     </div>
   );
 }

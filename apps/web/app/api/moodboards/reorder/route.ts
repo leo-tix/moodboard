@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
-import { boardReorderSchema } from "@/lib/validators/moodboardFolders";
+
+interface ReorderItem {
+  id: string;
+  order: number;
+  folderId?: string | null;
+}
 
 // POST /api/moodboards/reorder
 // Body: { items: [{ id, order, folderId? }] } — bulk-persists drag-and-drop
@@ -11,11 +16,11 @@ export async function POST(req: NextRequest) {
   if (!session?.user?.id) return NextResponse.json({ error: "Non autorisé" }, { status: 401 });
   const userId = session.user.id;
 
-  const parsed = boardReorderSchema.safeParse(await req.json().catch(() => ({})));
-  if (!parsed.success) {
-    return NextResponse.json({ error: "items manquant ou invalide" }, { status: 400 });
+  const body = await req.json().catch(() => ({}));
+  const items = body.items as ReorderItem[] | undefined;
+  if (!Array.isArray(items) || items.length === 0) {
+    return NextResponse.json({ error: "items manquant" }, { status: 400 });
   }
-  const items = parsed.data.items;
 
   // Chaque dossier cible doit appartenir à l'utilisateur : sans ce contrôle, on
   // pourrait rattacher sa planche au dossier (id deviné) d'un autre compte.

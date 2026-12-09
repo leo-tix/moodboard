@@ -139,9 +139,6 @@ export default async function SharePage({ params }: Props) {
               }
             : undefined
         }
-        // Connecté → ses propres images de la planche ouvrent leur fiche
-        // bibliothèque au clic droit ; anonyme → rien (pas de requête).
-        libraryAccess={!!session?.user?.id}
       />
     </div>
   );

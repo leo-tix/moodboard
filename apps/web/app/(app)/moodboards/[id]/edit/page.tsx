@@ -57,7 +57,6 @@ export default async function MoodboardEditPage({ params }: Props) {
         <MoodboardViewer
           data={{ id: moodboard.id, title: moodboard.title, canvasData: mergedCanvasData, background: moodboard.background }}
           comments={{ shareToken: null, allowComments: moodboard.allowComments, viewerName: commenterName, isOwner: false }}
-          libraryAccess
         />
       </div>
     );

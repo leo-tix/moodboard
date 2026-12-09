@@ -76,14 +76,6 @@ body {
   -webkit-user-select: none;
   user-select: none;
 }
-/* Survol léger des éléments non sélectionnés (souris uniquement) ; épaisseur
-   écran constante via --mb-hover-w posée par l'éditeur (1.5px / zoom). */
-@media (hover: hover) {
-  .canvas-item.canvas-item--hover:hover {
-    outline: var(--mb-hover-w, 1.5px) solid rgba(91, 157, 255, 0.55);
-    outline-offset: 0;
-  }
-}
 /* …mais le texte en cours d'édition doit rester sélectionnable. */
 .canvas-item [contenteditable="true"],
 .canvas-item textarea,

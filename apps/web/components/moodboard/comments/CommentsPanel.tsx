@@ -12,7 +12,6 @@ import {
   type CommentThread,
 } from "@/lib/moodboard/comments";
 import type { CommentsController } from "@/components/moodboard/comments/useComments";
-import { useKeyboardViewport } from "@/components/moodboard/mobile/useMobileCanvas";
 
 // Panneau latéral des commentaires. Un seul composant sert l'éditeur et la
 // visionneuse publique : ce qui change entre les deux, c'est l'identité de
@@ -59,7 +58,7 @@ function NameField({ value, onChange }: { value: string; onChange: (v: string) =
       onChange={(e) => onChange(e.target.value)}
       maxLength={COMMENT_NAME_MAX_LENGTH}
       placeholder="Ton nom"
-      className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:border-[var(--border-default)] rounded-md px-2.5 py-1.5 text-xs pointer-coarse:text-base text-[var(--text-primary)] outline-none placeholder:text-[var(--text-tertiary)]"
+      className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:border-[var(--border-default)] rounded-md px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-tertiary)]"
     />
   );
 }
@@ -111,7 +110,7 @@ function CommentBody({
               onChange={(e) => setDraft(e.target.value)}
               maxLength={COMMENT_MAX_LENGTH}
               rows={3}
-              className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-md px-2.5 py-1.5 text-xs pointer-coarse:text-base text-[var(--text-primary)] outline-none resize-none"
+              className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-md px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none resize-none"
             />
             <div className="flex gap-2">
               <button onClick={save} disabled={busy} className="text-[11px] pointer-coarse:text-xs pointer-coarse:min-h-9 text-[var(--accent,#a78bfa)] disabled:opacity-50">
@@ -269,7 +268,7 @@ function Thread({
             maxLength={COMMENT_MAX_LENGTH}
             rows={2}
             placeholder="Répondre…"
-            className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:border-[var(--border-default)] rounded-md px-2.5 py-1.5 text-xs pointer-coarse:text-base text-[var(--text-primary)] outline-none resize-none placeholder:text-[var(--text-tertiary)]"
+            className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:border-[var(--border-default)] rounded-md px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none resize-none placeholder:text-[var(--text-tertiary)]"
           />
           {err && <p className="text-[10px] text-red-400">{err}</p>}
           <button
@@ -309,7 +308,6 @@ export function CommentsPanel({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const draftRef = useRef<HTMLTextAreaElement>(null);
-  const kb = useKeyboardViewport();
 
   // Le composeur s'ouvre avec l'ancre : on donne le focus tout de suite.
   useEffect(() => { if (pendingPin) draftRef.current?.focus(); }, [pendingPin]);
@@ -347,14 +345,9 @@ export function CommentsPanel({
     // en-tête pour libérer la planche où l'on doit taper. Au-dessus de md :
     // panneau latéral classique, dans le flux flex du parent (éditeur ou
     // visionneuse, sans changement de leur côté).
-    // Clavier virtuel ouvert (téléphone) : la feuille remonte au-dessus de lui
-    // et se limite à la zone visible, pour que le champ de saisie et le bouton
-    // d'envoi restent accessibles (variables lues seulement sous md).
     <aside
-      style={kb.inset > 0 ? ({ "--kb-inset": `${kb.inset}px`, "--kb-vh": `${kb.height}px` } as React.CSSProperties) : undefined}
       className={[
         "fixed inset-x-0 bottom-0 z-[90] rounded-t-2xl border-t shadow-2xl pb-[env(safe-area-inset-bottom)]",
-        "max-md:bottom-[var(--kb-inset,0px)] max-md:max-h-[calc(var(--kb-vh,100dvh)-12px)]",
         placing ? "h-auto" : "h-[70dvh]",
         "md:static md:z-auto md:h-auto md:w-72 md:flex-shrink-0 md:border-t-0 md:border-l md:rounded-none md:shadow-none md:pb-0",
         "border-[var(--border-subtle)] bg-[var(--bg-base)] flex flex-col overflow-hidden",
@@ -406,7 +399,7 @@ export function CommentsPanel({
             maxLength={COMMENT_MAX_LENGTH}
             rows={3}
             placeholder="Ton commentaire…"
-            className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:border-[var(--border-default)] rounded-md px-2.5 py-1.5 text-xs pointer-coarse:text-base text-[var(--text-primary)] outline-none resize-none placeholder:text-[var(--text-tertiary)]"
+            className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:border-[var(--border-default)] rounded-md px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none resize-none placeholder:text-[var(--text-tertiary)]"
           />
           {err && <p className="text-[10px] text-red-400">{err}</p>}
           <div className="flex gap-2">

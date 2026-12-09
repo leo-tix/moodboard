@@ -1,6 +1,5 @@
 import type { CanvasElement } from "@/lib/moodboard/types";
 import { getImageUrl, getThumbnailUrl } from "@/lib/storage/urls";
-import { cropImgStyle } from "@/lib/moodboard/imageCrop";
 
 // Vignette statique d'une planche (rendu fidèle en miniature). Sans interactivité
 // → utilisable côté serveur (feed, aperçus de message) comme client (grille).
@@ -56,9 +55,8 @@ export function MoodboardPreview({ canvasData, background }: { canvasData: Canva
           const previewSrc = el.thumbnailKey ? getThumbnailUrl(el.thumbnailKey) : getImageUrl(el.storageKey);
           return (
             <div key={el.id} style={baseStyle}>
-              {/* Recadrage : il prime sur objectFit (même rendu que l'éditeur). */}
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={previewSrc} alt="" loading="lazy" decoding="async" draggable={false} style={cropImgStyle(el) ?? { width: "100%", height: "100%", objectFit: el.objectFit ?? "cover", display: "block" }} />
+              <img src={previewSrc} alt="" loading="lazy" decoding="async" draggable={false} style={{ width: "100%", height: "100%", objectFit: el.objectFit ?? "cover", display: "block" }} />
             </div>
           );
         }

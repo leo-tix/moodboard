@@ -1,72 +1,61 @@
 "use client";
 
 /**
- * PencilLayer — calque de dessin de la planche (Apple Pencil, stylet, souris).
+ * PencilLayer — Apple Pencil drawing overlay for the moodboard canvas.
  *
- * Saisie (Pointer Events) :
- *  · pointerType "pen"   → Apple Pencil / stylet : pression, inclinaison
- *  · pointerType "mouse" → dessin à la souris sur ordinateur (pression simulée)
- *  · pointerType "touch" → IGNORÉ : les doigts restent au pan / pinch géré par
- *    l'éditeur. isPenBusy() permet à l'éditeur de rejeter la paume posée
- *    pendant que le stylet dessine.
- *  · getCoalescedEvents() → tous les échantillons (240 Hz sur iPad)
- *  · getPredictedEvents() → points prédits affichés (jamais stockés) pour
- *    réduire la latence perçue (Chrome ; ignoré si non supporté)
- *  · pressure === 0 (pen) / aucun bouton (mouse) → curseur de survol
+ * Uses the Web PointerEvents API to capture Apple Pencil input:
+ *  · pointerType === "pen"       → Pencil only (palm rejection built-in)
+ *  · pressure                   → variable stroke width (0–1)
+ *  · tiltX / tiltY              → brush angle (marker simulation)
+ *  · twist                      → barrel rotation (Pencil Pro)
+ *  · getCoalescedEvents()       → sub-frame accuracy for smooth curves
+ *  · pressure === 0 (hover)     → cursor preview before contact
  *
- * Rendu :
- *  · committedCanvas — tous les traits validés (Path2D en cache, 1 fill/trait,
- *    bitmap déplacé en CSS pendant pan/zoom puis redessiné net au repos).
- *  · liveCanvas — trait en cours, contexte `desynchronized` (faible latence),
- *    redessiné une fois par frame (rAF), même géométrie que le trait validé.
- *  · Curseur de survol piloté directement dans le DOM (aucun rendu React).
+ * NOTE: Apple PencilKit native brushes are not available in web browsers.
+ * This layer implements custom pressure-sensitive brushes via Canvas 2D API.
  *
- * Un trait = UNE modification : onStrokeAdd n'est appelé qu'au lever du
- * stylet (historique + sauvegarde côté éditeur).
+ * ── Performance architecture ───────────────────────────────────────────────────
+ *  · committedCanvas  — all finished strokes.
+ *                       Redraws use a Path2D CACHE so all geometry (Catmull-Rom,
+ *                       smoothing, outline polygon) is computed ONCE at commit
+ *                       time, not on every pan/zoom frame.
+ *                       Each stroke = 1 ctx.fill() call (pen) or 1 ctx.stroke()
+ *                       call (marker), regardless of point count.
+ *  · liveCanvas       — current in-progress stroke (cleared/redrawn each rAF).
+ *                       Uses a fast single-bezier preview (no smoothing, 1 draw
+ *                       call).  Full quality kicks in when the stroke is committed.
+ *  · Hover div        — cursor preview driven by React state (pointer pressure=0)
  */
 
-import { useRef, useEffect, useLayoutEffect, useCallback, forwardRef, useImperativeHandle } from "react";
+import { useRef, useEffect, useLayoutEffect, useCallback, useState, forwardRef, useImperativeHandle } from "react";
 import type { PencilTool, StrokePoint, Stroke, StrokeElement } from "@/lib/moodboard/types";
 import {
-  getCachedStroke,
+  buildCachedStroke,
   drawCachedStroke,
   drawStrokeLive,
   detectShape,
-  dedupePoints,
-  buildCachedStroke,
   type CachedStroke,
 } from "@/lib/moodboard/pencil";
-import { brushFor } from "@/lib/moodboard/brushes";
 
 // Re-export for consumers that import from this file
 export type { PencilTool, StrokePoint, Stroke, StrokeElement };
 
 export interface PencilLayerHandle {
   notifyPanZoom: (pan: { x: number; y: number }, zoom: number) => void;
-  /**
-   * Vrai si le stylet touche l'écran ou l'a quitté il y a moins de ~400 ms :
-   * l'éditeur ignore alors les doigts (paume posée) et les « taps » à deux
-   * doigts (annuler parasite).
-   */
-  isPenBusy: () => boolean;
 }
 
 interface Props {
-  /** Whether drawing mode is active (pen/mouse events are captured) */
+  /** Whether drawing mode is active (pen events are captured) */
   active: boolean;
   tool: PencilTool;
   color: string;
   /** Base stroke width in canvas units */
   width: number;
-  /** Opacité du pinceau (0–1) ; undefined → opacité par défaut de l'outil */
-  opacity?: number;
-  /** Rayon de la gomme en pixels ÉCRAN */
-  eraserRadius: number;
-  /** All committed stroke elements */
+  /** All committed stroke elements (replaces the old Stroke[] array) */
   strokeElements: StrokeElement[];
   /** Called when a new stroke is committed — parent converts to StrokeElement */
   onStrokeAdd: (stroke: Stroke) => void;
-  /** Called continuously while eraser moves over the canvas (canvas coords) */
+  /** Called continuously while eraser moves over the canvas */
   onEraseAt: (canvasX: number, canvasY: number, radius: number) => void;
   /** Called once when the erasing gesture ends (pencil lift) — use to push history */
   onEraseEnd?: () => void;
@@ -75,30 +64,31 @@ interface Props {
    * Use this to toggle between the active tool and the eraser.
    */
   onToggleEraser: () => void;
-  /** Appelé quand le stylet se pose pour dessiner (rejet de paume côté éditeur). */
-  onPenStart?: () => void;
   /** The viewport element to attach pointer listeners to */
   viewportRef: React.RefObject<HTMLDivElement | null>;
 }
 
 // ── Utilities ──────────────────────────────────────────────────────────────
 
-/** Zones d'interface posées sur le canvas : jamais de dessin dessus. */
-const UI_SELECTOR =
-  '[data-role="pencil-toolbar"], [data-role="toolbar"], [data-role="ui"], [data-role="context-menu"]';
+/**
+ * Round point values before storage to reduce JSON payload size.
+ * x/y: integer (sub-pixel precision unnecessary for drawing)
+ * pressure: 2 decimals (0.01 granularity sufficient for brush width)
+ * tilt: integer degrees
+ * Result: ~35 bytes/pt vs ~65 bytes/pt uncompressed (≈46% smaller)
+ */
+function compressPoint(pos: { x: number; y: number }, e: { pressure: number; tiltX?: number; tiltY?: number }) {
+  return {
+    x: Math.round(pos.x),
+    y: Math.round(pos.y),
+    pressure: Math.round((e.pressure || 0.5) * 100) / 100,
+    tiltX: e.tiltX !== undefined ? Math.round(e.tiltX) : undefined,
+    tiltY: e.tiltY !== undefined ? Math.round(e.tiltY) : undefined,
+  };
+}
 
 function makeId() {
   return Math.random().toString(36).slice(2, 9);
-}
-
-/**
- * Arrondi des points avant stockage (taille du JSON). La précision suit le
- * zoom : un trait fait à fort zoom garde des décimales, sinon il serait
- * crénelé (l'ancien arrondi à l'unité donnait des « marches » au zoom).
- */
-function quantize(v: number, decimals: number) {
-  const q = decimals === 0 ? 1 : decimals === 1 ? 10 : decimals === 2 ? 100 : 1000;
-  return Math.round(v * q) / q;
 }
 
 /** Apply canvas transform (DPR + pan + zoom) to a 2D context. */
@@ -111,13 +101,16 @@ function applyCanvasTransform(
   ctx.setTransform(zoom * dpr, 0, 0, zoom * dpr, pan.x * dpr, pan.y * dpr);
 }
 
+
 /**
  * Redraw all committed stroke elements using pre-built Path2D cache.
  *
  * Each stroke element supports independent move/resize via a per-element
  * matrix transform derived from (x,y,w,h) vs (originX,originY,originW,originH).
- * L'opacité d'élément (el.opacity) est appliquée comme dans la visionneuse
- * et l'export (elle était ignorée ici auparavant).
+ * The Path2D is built once at commit time and never invalidated on move/resize —
+ * only the transform matrix changes.
+ *
+ * Each stroke = 1 ctx.fill() or 1 ctx.stroke() call regardless of point count.
  */
 function redrawCommittedCanvas(
   canvas: HTMLCanvasElement,
@@ -129,18 +122,16 @@ function redrawCommittedCanvas(
   const ctx = canvas.getContext("2d");
   if (!ctx || canvas.width === 0) return;
   const dpr = window.devicePixelRatio || 1;
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
   // Prune stale cache entries (key = stroke id)
-  if (cache.size > strokeElements.length) {
-    const currentIds = new Set(strokeElements.map((el) => el.stroke.id));
-    for (const key of cache.keys()) {
-      if (!currentIds.has(key)) cache.delete(key);
-    }
+  const currentIds = new Set(strokeElements.map((el) => el.stroke.id));
+  for (const key of cache.keys()) {
+    if (!currentIds.has(key)) cache.delete(key);
   }
 
   // Visible region in canvas coordinates — used for viewport culling below.
+  // Small padding avoids edge-popping when a stroke's bbox grazes the viewport.
   const PAD   = 64;
   const vpW   = canvas.width  / dpr;
   const vpH   = canvas.height / dpr;
@@ -153,11 +144,12 @@ function redrawCommittedCanvas(
   const sorted = [...strokeElements].sort((a, b) => a.zIndex - b.zIndex);
 
   for (const el of sorted) {
+    // Viewport culling: skip strokes whose bbox is entirely outside the visible region.
     if (el.x + el.w < visX1 || el.x > visX2 || el.y + el.h < visY1 || el.y > visY2) continue;
-    const opacity = el.opacity ?? 1;
-    if (opacity <= 0) continue;
 
-    const cached = getCachedStroke(cache, el.stroke);
+    if (!cache.has(el.stroke.id)) {
+      cache.set(el.stroke.id, buildCachedStroke(el.stroke, 0));
+    }
 
     // Per-element transform: scale from origin bbox, then apply pan+zoom
     const sx = el.originW > 0 ? el.w / el.originW : 1;
@@ -172,11 +164,10 @@ function redrawCommittedCanvas(
       (pan.x + tx * zoom) * dpr,
       (pan.y + ty * zoom) * dpr,
     );
-    ctx.globalAlpha = opacity;
-    drawCachedStroke(ctx, cached);
+
+    drawCachedStroke(ctx, cache.get(el.stroke.id)!);
   }
 
-  ctx.globalAlpha = 1;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
@@ -187,20 +178,15 @@ export const PencilLayer = forwardRef<PencilLayerHandle, Props>(function PencilL
   tool,
   color,
   width,
-  opacity,
-  eraserRadius,
   strokeElements,
   onStrokeAdd,
   onEraseAt,
   onEraseEnd,
   onToggleEraser,
-  onPenStart,
   viewportRef,
 }, ref) {
   const committedRef = useRef<HTMLCanvasElement>(null);
   const liveRef      = useRef<HTMLCanvasElement>(null);
-  const liveCtxRef   = useRef<CanvasRenderingContext2D | null>(null);
-  const hoverRef     = useRef<HTMLDivElement>(null);
 
   // Stable refs so event handlers always see the latest values without
   // being recreated (avoids removing/re-adding listeners on every render).
@@ -209,64 +195,41 @@ export const PencilLayer = forwardRef<PencilLayerHandle, Props>(function PencilL
   const toolRef    = useRef(tool);
   const colorRef   = useRef(color);
   const widthRef   = useRef(width);
-  const opacityRef = useRef(opacity);
-  const eraserRadiusRef   = useRef(eraserRadius);
   const strokeElementsRef = useRef(strokeElements);
   const activeRef         = useRef(active);
   const onToggleEraserRef = useRef(onToggleEraser);
   const onEraseEndRef     = useRef(onEraseEnd);
-  const onEraseAtRef      = useRef(onEraseAt);
-  const onStrokeAddRef    = useRef(onStrokeAdd);
-  const onPenStartRef     = useRef(onPenStart);
 
   useEffect(() => { toolRef.current             = tool;           }, [tool]);
   useEffect(() => { colorRef.current            = color;          }, [color]);
   useEffect(() => { widthRef.current            = width;          }, [width]);
-  useEffect(() => { opacityRef.current          = opacity;        }, [opacity]);
-  useEffect(() => { eraserRadiusRef.current     = eraserRadius;   }, [eraserRadius]);
   useEffect(() => { strokeElementsRef.current   = strokeElements; }, [strokeElements]);
   useEffect(() => { activeRef.current           = active;         }, [active]);
   useEffect(() => { onToggleEraserRef.current   = onToggleEraser; }, [onToggleEraser]);
   useEffect(() => { onEraseEndRef.current       = onEraseEnd;     }, [onEraseEnd]);
-  useEffect(() => { onEraseAtRef.current        = onEraseAt;      }, [onEraseAt]);
-  useEffect(() => { onStrokeAddRef.current      = onStrokeAdd;    }, [onStrokeAdd]);
-  useEffect(() => { onPenStartRef.current       = onPenStart;     }, [onPenStart]);
 
   const currentStroke    = useRef<Stroke | null>(null);
-  /** Points prédits du dernier pointermove (affichage seulement). */
-  const predictedRef     = useRef<StrokePoint[]>([]);
-  /** Pointeur qui dessine / gomme (un seul à la fois). */
-  const activePointerRef = useRef<{ id: number; type: string } | null>(null);
-  /** Pression du 1er point à corriger (iPad envoie parfois 0 au pointerdown). */
-  const pendingFirstPressureRef = useRef(false);
-  /** Dernière position de gomme (interpolation des mouvements rapides). */
-  const lastErasePosRef  = useRef<{ x: number; y: number } | null>(null);
-  const erasingRef       = useRef(false);
-  /** Activité du stylet (rejet de paume). */
-  const penDownRef       = useRef(false);
-  const lastPenTimeRef   = useRef(0);
-  const lastPointerTypeRef = useRef<string>("");
-  /** Le trait vient d'être validé : effacer le live APRÈS le redessin du calque validé. */
-  const clearLiveOnCommitRef = useRef(false);
-
   const rafId            = useRef<number | null>(null);   // live canvas rAF
   const committedRafRef  = useRef<number | null>(null);   // committed canvas rAF
   // Prevents the toggle firing multiple times per single Pencil Pro squeeze / double-tap
   const squeezeFiredRef = useRef(false);
-  // Shape hold-to-snap : le minuteur repart dès que le stylet s'éloigne de
-  // l'ancre de plus de 4 px écran ; il ne se déclenche qu'après 600 ms
-  // réellement immobiles (l'ancien test « 2 derniers points < 3 px » se
-  // déclenchait en plein trait lent, les échantillons à 240 Hz étant serrés).
+  // Shape hold-to-snap: timer fires after 600ms stationary, snappedRef prevents double-commit
   const shapeHoldTimerRef = useRef<number | null>(null);
-  const holdAnchorRef     = useRef<{ x: number; y: number } | null>(null);
   const snappedRef        = useRef(false);
   // Toolbar tap via Pencil: track the element where pointerdown landed so we can
   // fire a synthetic click on pointerup (browser click synthesis can be unreliable
   // for pen events inside a viewport with touch-action:none / preventDefault calls).
   const penToolbarDownRef = useRef<HTMLElement | null>(null);
 
-  /** Path2D cache: stroke.id → CachedStroke (reconstruit si le Stroke change). */
+  /**
+   * Path2D cache: stroke.id → CachedStroke (pre-built outline polygon / bezier path).
+   * Populated lazily in redrawCommittedCanvas; pruned when strokes are removed.
+   * Avoids re-running Catmull-Rom + smoothing on every pan/zoom redraw.
+   */
   const strokeCacheRef = useRef<Map<string, CachedStroke>>(new Map());
+
+  // Hover cursor state: viewport coords (already offset by rect)
+  const [hoverVP, setHoverVP] = useState<{ vx: number; vy: number } | null>(null);
 
   // ── Canvas resize ────────────────────────────────────────────────────────
 
@@ -284,70 +247,50 @@ export const PencilLayer = forwardRef<PencilLayerHandle, Props>(function PencilL
     }
   }, [viewportRef]);
 
-  const getLiveCtx = useCallback((): CanvasRenderingContext2D | null => {
-    if (liveCtxRef.current) return liveCtxRef.current;
-    const c = liveRef.current;
-    if (!c) return null;
-    // `desynchronized` : chemin d'affichage à faible latence (Chrome/Edge ;
-    // ignoré ailleurs). Doit être passé au PREMIER getContext du canvas.
-    liveCtxRef.current = c.getContext("2d", { desynchronized: true }) as CanvasRenderingContext2D | null;
-    return liveCtxRef.current;
-  }, []);
-
-  const clearLive = useCallback(() => {
-    const c = liveRef.current;
-    const ctx = getLiveCtx();
-    if (c && ctx) {
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, c.width, c.height);
-    }
-  }, [getLiveCtx]);
-
-  // ── Live canvas (rAF-throttled) ──────────────────────────────────────────
-
-  const redrawLive = useCallback(() => {
-    rafId.current = null;
-    const canvas = liveRef.current;
-    if (!canvas || canvas.width === 0) return;
-    const ctx = getLiveCtx();
-    if (!ctx) return;
-    const dpr = window.devicePixelRatio || 1;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (!currentStroke.current) return;
-    applyCanvasTransform(ctx, panRef.current, zoomRef.current, dpr);
-    drawStrokeLive(ctx, currentStroke.current, predictedRef.current);
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-  }, [getLiveCtx]);
-
-  const scheduleLiveRedraw = useCallback(() => {
-    if (!rafId.current) {
-      rafId.current = requestAnimationFrame(redrawLive);
-    }
-  }, [redrawLive]);
-
   useEffect(() => {
     const vp = viewportRef.current;
     if (!vp) return;
     resizeToViewport();
     const ro = new ResizeObserver(() => {
       resizeToViewport();
+      // Redraw after resize
       if (committedRef.current) {
         redrawCommittedCanvas(committedRef.current, strokeElementsRef.current, panRef.current, zoomRef.current, strokeCacheRef.current);
       }
-      if (currentStroke.current) scheduleLiveRedraw();
     });
     ro.observe(vp);
     return () => ro.disconnect();
-  }, [viewportRef, resizeToViewport, scheduleLiveRedraw]);
+  }, [viewportRef, resizeToViewport]);
+
+  // ── Committed canvas redraw ──────────────────────────────────────────────
+  //
+  // Strategy: rAF-throttled useEffect.
+  //
+  // • useEffect (not useLayoutEffect): avoids blocking the main thread before
+  //   every paint. useLayoutEffect ran synchronously on every pan event and
+  //   stalled the frame budget with many strokes.
+  //
+  // • rAF coalescing: if multiple React renders happen inside one frame (rapid
+  //   pan events), we cancel the pending rAF and reschedule — so only ONE
+  //   redraw fires per frame, always with the freshest pan/zoom/strokes via refs.
+  //
+  // • Cache pre-warming: build Path2D for any new stroke BEFORE the rAF fires
+  //   so redrawCommittedCanvas never has to run buildCachedStroke mid-draw.
 
   // ── Bitmap-cache pan + zoom (Excalidraw technique) ───────────────────────
   //
-  // Pan et zoom appliquent instantanément une matrix() CSS au calque validé
-  // (composition GPU), puis un vrai redessin net :
-  //  • zoom → au repos (50 ms sans changement) ;
-  //  • pan seul → à la frame suivante.
-  //  • nouveau trait → redessin immédiat.
+  // For BOTH pan and zoom we instantly apply a CSS matrix() to the committed
+  // canvas (GPU composite, zero Path2D work). The bitmap is approximate until
+  // a proper redraw fires:
+  //
+  // • Zoom → debounce 80 ms. The smooth-zoom rAF lerp fires many frames;
+  //   the settle timer keeps resetting and fires once after the animation ends.
+  //   No conflict with smooth zoom: the CSS transform tracks each lerp step.
+  //
+  // • Pan only (s = 1) → redraw next rAF (~16 ms). CSS translate lasts ≤ 1
+  //   frame so edge exposure is at most ~10–15 px — imperceptible.
+  //
+  // • New stroke → immediate redraw, abort settle timer.
   const renderedZoomRef       = useRef(1);
   const renderedPanRef        = useRef({ x: 80, y: 60 });
   const zoomSettleRef         = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -365,70 +308,26 @@ export const PencilLayer = forwardRef<PencilLayerHandle, Props>(function PencilL
       redrawCommittedCanvas(c, strokeElementsRef.current, panRef.current, zoomRef.current, strokeCacheRef.current);
       renderedZoomRef.current = zoomRef.current;
       renderedPanRef.current  = { x: panRef.current.x, y: panRef.current.y };
-      // Le trait validé est maintenant visible sur le calque validé : on peut
-      // effacer sa version « live » sans clignotement.
-      if (clearLiveOnCommitRef.current) {
-        clearLiveOnCommitRef.current = false;
-        if (!currentStroke.current) clearLive();
-      }
     });
-  }, [clearLive]);
+  }, []);
 
   // Stroke-only effect: fires when strokeElements changes (not on pan/zoom).
   useLayoutEffect(() => {
     const strokesChanged = strokeElements !== prevStrokeElementsRef.current;
     prevStrokeElementsRef.current = strokeElements;
     if (strokesChanged) {
+      for (const el of strokeElements) {
+        if (!strokeCacheRef.current.has(el.stroke.id)) {
+          strokeCacheRef.current.set(el.stroke.id, buildCachedStroke(el.stroke, 0));
+        }
+      }
       if (zoomSettleRef.current) { clearTimeout(zoomSettleRef.current); zoomSettleRef.current = null; }
       doFullRedraw();
     }
-  }, [strokeElements, doFullRedraw]);
-
-  useEffect(() => () => {
-    if (committedRafRef.current !== null) cancelAnimationFrame(committedRafRef.current);
-    if (rafId.current !== null) cancelAnimationFrame(rafId.current);
-    if (zoomSettleRef.current) clearTimeout(zoomSettleRef.current);
-    if (shapeHoldTimerRef.current !== null) clearTimeout(shapeHoldTimerRef.current);
-  }, []);
-
-  // ── Curseur de survol (DOM direct, pas d'état React) ─────────────────────
-
-  const hoverSizeRef = useRef<() => { d: number; eraser: boolean }>(() => ({ d: 0, eraser: false }));
-  useEffect(() => {
-    hoverSizeRef.current = () => {
-      if (tool === "eraser") return { d: eraserRadius * 2, eraser: true };
-      const b = brushFor(tool);
-      return { d: Math.max(3, width * b.sizeFactor * zoomRef.current), eraser: false };
+    return () => {
+      if (committedRafRef.current !== null) { cancelAnimationFrame(committedRafRef.current); committedRafRef.current = null; }
     };
-  }, [tool, width, eraserRadius]);
-
-  const hideHover = useCallback(() => {
-    const h = hoverRef.current;
-    if (h) h.style.display = "none";
-  }, []);
-
-  const showHover = useCallback((vx: number, vy: number) => {
-    const h = hoverRef.current;
-    if (!h || !activeRef.current) return;
-    const { d, eraser } = hoverSizeRef.current();
-    h.style.display = "block";
-    h.style.width  = `${d}px`;
-    h.style.height = `${d}px`;
-    h.style.transform = `translate(${vx - d / 2}px, ${vy - d / 2}px)`;
-    if (eraser) {
-      h.style.backgroundColor = "transparent";
-      h.style.border = "1.5px solid rgba(255,255,255,0.8)";
-      h.style.boxShadow = "0 0 0 1px rgba(0,0,0,0.45)";
-      h.style.opacity = "1";
-    } else {
-      h.style.backgroundColor = colorRef.current;
-      h.style.border = "1px solid rgba(255,255,255,0.55)";
-      h.style.boxShadow = "0 0 0 1px rgba(0,0,0,0.35)";
-      h.style.opacity = String(Math.min(0.85, opacityRef.current ?? brushFor(toolRef.current).defaultOpacity));
-    }
-  }, []);
-
-  useEffect(() => { if (!active) hideHover(); }, [active, hideHover]);
+  }, [strokeElements, doFullRedraw]);
 
   // Imperative handle: parent calls notifyPanZoom() on every pan/zoom frame
   // (no React re-render — direct DOM mutation via ref).
@@ -453,13 +352,31 @@ export const PencilLayer = forwardRef<PencilLayerHandle, Props>(function PencilL
       } else {
         doFullRedraw();
       }
-      // Trait en cours pendant un pan/zoom aux doigts : il suit la planche.
-      if (currentStroke.current) scheduleLiveRedraw();
     },
-    isPenBusy() {
-      return penDownRef.current || performance.now() - lastPenTimeRef.current < 400;
-    },
-  }), [doFullRedraw, scheduleLiveRedraw]);
+  }), [doFullRedraw]);
+
+  // ── Live canvas helpers (rAF-throttled) ──────────────────────────────────
+
+  const redrawLive = useCallback(() => {
+    rafId.current = null;
+    const canvas = liveRef.current;
+    if (!canvas || canvas.width === 0) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const dpr = window.devicePixelRatio || 1;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!currentStroke.current) return;
+    applyCanvasTransform(ctx, panRef.current, zoomRef.current, dpr);
+    // Fast preview path: single quadratic-bezier, 1 draw call, no heavy processing
+    drawStrokeLive(ctx, currentStroke.current);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }, []);
+
+  const scheduleLiveRedraw = useCallback(() => {
+    if (!rafId.current) {
+      rafId.current = requestAnimationFrame(redrawLive);
+    }
+  }, [redrawLive]);
 
   // ── Pointer event listeners ──────────────────────────────────────────────
 
@@ -476,265 +393,168 @@ export const PencilLayer = forwardRef<PencilLayerHandle, Props>(function PencilL
       };
     };
 
-    const decimals = () => {
-      const k = zoomRef.current * (window.devicePixelRatio || 1);
-      return k >= 8 ? 2 : 1;
-    };
-
-    const makePoint = (ev: PointerEvent, isMouse: boolean): StrokePoint => {
-      const pos = toCanvas(ev.clientX, ev.clientY);
-      const d = decimals();
-      const pt: StrokePoint = {
-        x: quantize(pos.x, d),
-        y: quantize(pos.y, d),
-        pressure: isMouse ? 0.5 : Math.round(Math.min(1, Math.max(0, ev.pressure)) * 100) / 100,
-      };
-      if (!isMouse && (ev.tiltX || ev.tiltY)) {
-        pt.tiltX = Math.round(ev.tiltX);
-        pt.tiltY = Math.round(ev.tiltY);
-      }
-      return pt;
-    };
-
-    const fireToggleEraser = () => {
-      if (squeezeFiredRef.current) return;
-      squeezeFiredRef.current = true;
-      onToggleEraserRef.current();
-      // Reset debounce after 600ms so rapid re-fires are treated as new events
-      setTimeout(() => { squeezeFiredRef.current = false; }, 600);
-    };
-
-    const cancelHoldTimer = () => {
-      if (shapeHoldTimerRef.current !== null) {
-        clearTimeout(shapeHoldTimerRef.current);
-        shapeHoldTimerRef.current = null;
-      }
-    };
-
-    /** (Re)lance le minuteur « maintenir pour une forme nette ». */
-    const armHoldTimer = () => {
-      cancelHoldTimer();
-      shapeHoldTimerRef.current = window.setTimeout(() => {
-        shapeHoldTimerRef.current = null;
-        const stroke = currentStroke.current;
-        if (!stroke || stroke.points.length < 4) return;
-        const detected = detectShape(stroke);
-        if (!detected) return; // ambiguous — let user lift normally
-        const shaped: Stroke = { ...stroke, points: detected.points, snapped: true };
-        delete shaped.simPressure;
-        currentStroke.current = null;
-        predictedRef.current = [];
-        snappedRef.current = true;
-        strokeCacheRef.current.set(shaped.id, buildCachedStroke(shaped));
-        clearLiveOnCommitRef.current = true;
-        onStrokeAddRef.current(shaped);
-      }, 600);
-    };
-
-    const eraseTo = (ev: PointerEvent) => {
-      const pos = toCanvas(ev.clientX, ev.clientY);
-      const radius = eraserRadiusRef.current / zoomRef.current;
-      const last = lastErasePosRef.current;
-      // Interpolation : un geste rapide ne « saute » pas de traits.
-      if (last) {
-        const dist = Math.hypot(pos.x - last.x, pos.y - last.y);
-        const step = Math.max(radius * 0.6, 0.5);
-        const n = Math.min(50, Math.floor(dist / step));
-        for (let k = 1; k <= n; k++) {
-          const t = k / (n + 1);
-          onEraseAtRef.current(last.x + (pos.x - last.x) * t, last.y + (pos.y - last.y) * t, radius);
-        }
-      }
-      onEraseAtRef.current(pos.x, pos.y, radius);
-      lastErasePosRef.current = pos;
-    };
-
     const onPointerDown = (e: PointerEvent) => {
-      const isPen = e.pointerType === "pen";
-      const isMouse = e.pointerType === "mouse";
-      if (!isPen && !isMouse) return;
-      lastPointerTypeRef.current = e.pointerType;
-      const target = e.target as HTMLElement;
+      if (e.pointerType !== "pen") return;
 
       // ── Toolbar interaction: pencil tap on toolbar buttons ──────────────
       // Browser click synthesis for pen events inside a touch-action:none viewport
       // can be unreliable on iPadOS Safari. We take over: preventDefault to suppress
-      // the native click, store the target, and fire a synthetic click on pointerup.
-      if (isPen && target.closest('[data-role="pencil-toolbar"]')) {
-        // Curseurs (opacité, épaisseur) et sélecteurs : interaction native.
-        if (target.closest("input, select, textarea")) return;
-        penToolbarDownRef.current = target;
-        e.preventDefault();
+      // the native click, store the target, and fire a synthetic MouseEvent on pointerup.
+      if ((e.target as HTMLElement).closest('[data-role="pencil-toolbar"]')) {
+        penToolbarDownRef.current = e.target as HTMLElement;
+        e.preventDefault(); // suppress browser click synthesis; we'll fire it manually
         return;
       }
       penToolbarDownRef.current = null;
-      // Autres interfaces (barres, menus, panneaux) : comportement normal.
-      if (target.closest(UI_SELECTOR)) return;
 
       // ── Apple Pencil Pro barrel / squeeze / double-tap button ────────────
-      if (isPen && e.button >= 1) {
+      // Any non-primary button on a pen device triggers the eraser toggle.
+      // Apple Pencil Pro squeeze fires as button 2 or 5 depending on
+      // iPadOS/Safari version. Using e.button >= 1 catches all cases.
+      if (e.button >= 1) {
         e.preventDefault();
-        fireToggleEraser();
+        if (!squeezeFiredRef.current) {
+          squeezeFiredRef.current = true;
+          onToggleEraserRef.current();
+          // Reset debounce after 600ms so rapid re-fires are treated as new events
+          setTimeout(() => { squeezeFiredRef.current = false; }, 600);
+        }
         return;
       }
-      // Souris : seul le bouton principal dessine.
-      if (isMouse && e.button !== 0) return;
 
       if (!activeRef.current) return;
-      if (activePointerRef.current) return; // un seul pointeur dessine à la fois
       e.preventDefault();
       e.stopPropagation();
-      try { vp.setPointerCapture(e.pointerId); } catch { /* pointeur déjà relâché */ }
-      activePointerRef.current = { id: e.pointerId, type: e.pointerType };
-      hideHover();
+      vp.setPointerCapture(e.pointerId);
+      setHoverVP(null);
 
-      if (isPen) {
-        penDownRef.current = true;
-        lastPenTimeRef.current = performance.now();
-        onPenStartRef.current?.();
-      }
+      const pos = toCanvas(e.clientX, e.clientY);
 
       if (toolRef.current === "eraser") {
-        erasingRef.current = true;
-        lastErasePosRef.current = null;
-        eraseTo(e);
+        const radius = (widthRef.current * 20) / zoomRef.current;
+        onEraseAt(pos.x, pos.y, radius);
         return;
       }
 
-      const first = makePoint(e, isMouse);
-      // iPadOS envoie parfois pressure = 0 au pointerdown : l'ancien repli à
-      // 0,5 produisait un « pâté » en début de trait. On attend le 1er
-      // échantillon réel pour fixer la pression de départ.
-      pendingFirstPressureRef.current = isPen && first.pressure === 0;
-      if (pendingFirstPressureRef.current) first.pressure = 0.1;
-
-      const stroke: Stroke = {
+      currentStroke.current = {
         id: makeId(),
         tool:  toolRef.current,
         color: colorRef.current,
         width: widthRef.current,
-        points: [first],
+        points: [compressPoint(pos, e)],
       };
-      const op = opacityRef.current;
-      if (typeof op === "number" && op !== brushFor(toolRef.current).defaultOpacity) stroke.opacity = op;
-      if (isMouse) stroke.simPressure = true;
-      currentStroke.current = stroke;
-      predictedRef.current = [];
-      snappedRef.current = false;
-      holdAnchorRef.current = { x: e.clientX, y: e.clientY };
-      armHoldTimer();
       scheduleLiveRedraw();
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      const isPen = e.pointerType === "pen";
-      const isMouse = e.pointerType === "mouse";
-      if (!isPen && !isMouse) return;
+      if (e.pointerType !== "pen") return;
       if (!activeRef.current) return;
-      const ap = activePointerRef.current;
 
-      // ── Survol (aucun pointeur actif) ──────────────────────────────────
-      if (!ap) {
-        const target = e.target as HTMLElement;
-        if (target.closest(UI_SELECTOR)) { hideHover(); return; }
-        // Apple Pencil Pro double-tap (hover + side button) : certains iPadOS
-        // envoient pointermove avec pressure 0 et un bouton secondaire.
-        if (isPen && e.pressure === 0 && e.buttons > 1) {
-          e.preventDefault();
-          fireToggleEraser();
-          return;
-        }
-        if ((isPen && e.pressure === 0) || (isMouse && e.buttons === 0)) {
-          const rect = vp.getBoundingClientRect();
-          showHover(e.clientX - rect.left, e.clientY - rect.top);
+      // Don't draw / show cursor when hovering over toolbar buttons
+      if ((e.target as HTMLElement).closest('[data-role="pencil-toolbar"]')) {
+        setHoverVP(null);
+        return;
+      }
+
+      // ── Apple Pencil Pro double-tap (hover + side button) ─────────────────
+      // Some iPadOS/Safari versions fire pointermove with pressure===0 and
+      // e.buttons having a non-primary bit set when the double-tap gesture
+      // is detected while the Pencil is hovering above the screen.
+      if (e.pressure === 0 && e.buttons > 1) {
+        e.preventDefault();
+        if (!squeezeFiredRef.current) {
+          squeezeFiredRef.current = true;
+          onToggleEraserRef.current();
+          setTimeout(() => { squeezeFiredRef.current = false; }, 600);
         }
         return;
       }
-      if (e.pointerId !== ap.id) return;
+
+      // Hover (pencil above surface, not touching)
+      if (e.pressure === 0) {
+        const rect = vp.getBoundingClientRect();
+        setHoverVP({ vx: e.clientX - rect.left, vy: e.clientY - rect.top });
+        return;
+      }
+
+      setHoverVP(null);
       e.preventDefault();
-      if (isPen) lastPenTimeRef.current = performance.now();
 
-      if (erasingRef.current) {
-        eraseTo(e);
+      if (toolRef.current === "eraser") {
+        const pos = toCanvas(e.clientX, e.clientY);
+        const radius = (widthRef.current * 20) / zoomRef.current;
+        onEraseAt(pos.x, pos.y, radius);
         return;
       }
 
-      const stroke = currentStroke.current;
-      if (!stroke) return;
+      if (!currentStroke.current) return;
 
-      // getCoalescedEvents() : tous les échantillons depuis la dernière frame.
-      const coalesced = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
-      const evts = coalesced.length ? coalesced : [e];
+      // getCoalescedEvents() gives sub-frame accuracy (higher point density)
+      const evts: PointerEvent[] = e.getCoalescedEvents
+        ? e.getCoalescedEvents()
+        : [e];
+
       for (const ev of evts) {
-        const pt = makePoint(ev, isMouse);
-        if (pendingFirstPressureRef.current && pt.pressure > 0) {
-          stroke.points[0].pressure = pt.pressure;
-          pendingFirstPressureRef.current = false;
-        }
-        const last = stroke.points[stroke.points.length - 1];
-        if (last.x === pt.x && last.y === pt.y) {
-          // Point immobile : on garde la pression max, sauf au 1er point
-          // (sinon la montée en pression à l'attaque ferait un « pâté »).
-          if (stroke.points.length > 1 && pt.pressure > last.pressure) last.pressure = pt.pressure;
-          continue;
-        }
-        stroke.points.push(pt);
+        const pos = toCanvas(ev.clientX, ev.clientY);
+        currentStroke.current.points.push(compressPoint(pos, ev));
       }
-
-      // getPredictedEvents() : affichage anticipé (jamais stocké).
-      const predicted = typeof e.getPredictedEvents === "function" ? e.getPredictedEvents() : [];
-      predictedRef.current = predicted.length
-        ? predicted.slice(0, 3).map((ev) => makePoint(ev, isMouse))
-        : [];
 
       scheduleLiveRedraw();
 
-      // Maintien immobile → forme nette (ligne, rectangle, ellipse).
-      const anchor = holdAnchorRef.current;
-      if (!anchor || Math.hypot(e.clientX - anchor.x, e.clientY - anchor.y) > 4) {
-        holdAnchorRef.current = { x: e.clientX, y: e.clientY };
-        armHoldTimer();
+      // ── Shape hold-to-snap ──────────────────────────────────────────────────
+      // If the pencil stays stationary (< 3px movement) for 600ms at the end of
+      // a stroke, detect a geometric shape and snap to it.
+      const pts = currentStroke.current.points;
+      if (pts.length >= 2) {
+        const last = pts[pts.length - 1];
+        const prev = pts[pts.length - 2];
+        if (Math.hypot(last.x - prev.x, last.y - prev.y) < 3) {
+          if (shapeHoldTimerRef.current === null) {
+            shapeHoldTimerRef.current = window.setTimeout(() => {
+              shapeHoldTimerRef.current = null;
+              const stroke = currentStroke.current;
+              if (!stroke || stroke.points.length < 4) return;
+              const detected = detectShape(stroke);
+              if (!detected) return; // ambiguous — let user lift normally
+              const shaped: Stroke = { ...stroke, points: detected.points };
+              // Clear live canvas immediately
+              const lc = liveRef.current;
+              if (lc) lc.getContext("2d")?.clearRect(0, 0, lc.width, lc.height);
+              // Pre-warm cache then commit (committed canvas redraws on next rAF)
+              strokeCacheRef.current.set(shaped.id, buildCachedStroke(shaped, 0));
+              onStrokeAdd(shaped);
+              currentStroke.current = null;
+              snappedRef.current = true;
+            }, 600);
+          }
+        } else if (shapeHoldTimerRef.current !== null) {
+          clearTimeout(shapeHoldTimerRef.current);
+          shapeHoldTimerRef.current = null;
+        }
       }
     };
 
-    const finishPointer = (e: PointerEvent, cancelled: boolean) => {
-      const isPen = e.pointerType === "pen";
-      if (e.pointerType !== "pen" && e.pointerType !== "mouse") return;
+    const onPointerUp = (e: PointerEvent) => {
+      if (e.pointerType !== "pen") return;
+      setHoverVP(null);
 
       // ── Toolbar tap: fire synthetic click on the button/label ────────────
+      // pointerdown on toolbar called preventDefault, so we dispatch the click here.
       const toolbarDown = penToolbarDownRef.current;
-      if (isPen && toolbarDown) {
-        penToolbarDownRef.current = null;
-        if (!cancelled && (e.target as HTMLElement).closest('[data-role="pencil-toolbar"]')) {
-          const interactive = toolbarDown.closest("button, label, input") as HTMLElement | null;
+      penToolbarDownRef.current = null;
+      if (toolbarDown) {
+        // Only fire if pen is still inside the toolbar on pointerup
+        if ((e.target as HTMLElement).closest('[data-role="pencil-toolbar"]')) {
+          const interactive = toolbarDown.closest('button, label') as HTMLElement | null;
           if (interactive) interactive.click();
         }
         return;
       }
 
-      const ap = activePointerRef.current;
-      if (!ap || ap.id !== e.pointerId) return;
-      activePointerRef.current = null;
-      if (isPen) {
-        penDownRef.current = false;
-        lastPenTimeRef.current = performance.now();
-      }
-      cancelHoldTimer();
-      try { vp.releasePointerCapture(e.pointerId); } catch { /* déjà relâché */ }
-      if (e.pointerType === "mouse") {
-        // Le « click » qui suit un trait à la souris ne doit pas sélectionner
-        // l'élément situé sous la fin du trait.
-        const swallow = (ev: MouseEvent) => { ev.stopPropagation(); ev.preventDefault(); };
-        window.addEventListener("click", swallow, { capture: true, once: true });
-        setTimeout(() => window.removeEventListener("click", swallow, { capture: true }), 60);
-      }
-
-      if (erasingRef.current) {
-        erasingRef.current = false;
-        lastErasePosRef.current = null;
-        // Eraser gesture ended — signal parent to push one history entry
-        onEraseEndRef.current?.();
-        return;
+      // Cancel any pending shape-hold timer
+      if (shapeHoldTimerRef.current !== null) {
+        clearTimeout(shapeHoldTimerRef.current);
+        shapeHoldTimerRef.current = null;
       }
 
       // Shape was already committed during the hold — pencil-up is a no-op
@@ -745,40 +565,46 @@ export const PencilLayer = forwardRef<PencilLayerHandle, Props>(function PencilL
 
       const stroke = currentStroke.current;
       currentStroke.current = null;
-      predictedRef.current = [];
 
-      if (!stroke || stroke.points.length === 0 || (cancelled && stroke.points.length < 2)) {
-        clearLive();
-        return;
+      // Clear live canvas
+      const live = liveRef.current;
+      if (live) {
+        live.getContext("2d")?.clearRect(0, 0, live.width, live.height);
       }
-      // Points quasi superposés supprimés (JSON plus léger, rendu identique).
-      const finalStroke: Stroke = {
-        ...stroke,
-        points: dedupePoints(stroke.points, 0.3 / zoomRef.current),
-      };
-      // Le calque live garde le trait jusqu'au redessin du calque validé.
-      strokeCacheRef.current.set(finalStroke.id, buildCachedStroke(finalStroke));
-      clearLiveOnCommitRef.current = true;
-      onStrokeAddRef.current(finalStroke);
+
+      if (stroke && stroke.points.length > 0 && stroke.tool !== "eraser") {
+        // Pre-warm the cache synchronously before calling onStrokeAdd.
+        // This way the Path2D is ready before the committed canvas redraws,
+        // so the first post-commit redraw costs O(1) draw calls, not O(N_points).
+        strokeCacheRef.current.set(stroke.id, buildCachedStroke(stroke, 0));
+        onStrokeAdd(stroke);
+      } else if (toolRef.current === "eraser") {
+        // Eraser gesture ended — signal parent to push one history entry
+        onEraseEndRef.current?.();
+      }
     };
 
-    const onPointerUp = (e: PointerEvent) => finishPointer(e, false);
-    const onPointerCancel = (e: PointerEvent) => finishPointer(e, true);
-    const onPointerLeave = () => hideHover();
+    const onPointerLeave = () => setHoverVP(null);
 
     // ── Apple Pencil Pro squeeze → contextmenu (Safari 17.4+) ───────────────
-    // Uniquement si le dernier pointeur était le stylet : un clic droit souris
-    // garde son comportement normal.
+    // Starting with Safari 17.4 / iPadOS 17.4, the Apple Pencil Pro squeeze
+    // gesture fires a `contextmenu` event on the target element.  We suppress
+    // the browser menu and use it to toggle the eraser, same as the button
+    // detection above.  Guard with activeRef so this only fires in drawing mode.
     const onContextMenuPen = (e: Event) => {
-      if (!activeRef.current || lastPointerTypeRef.current !== "pen") return;
+      if (!activeRef.current) return;
       e.preventDefault();
-      fireToggleEraser();
+      if (!squeezeFiredRef.current) {
+        squeezeFiredRef.current = true;
+        onToggleEraserRef.current();
+        setTimeout(() => { squeezeFiredRef.current = false; }, 600);
+      }
     };
 
     vp.addEventListener("pointerdown",  onPointerDown,  { passive: false });
     vp.addEventListener("pointermove",  onPointerMove,  { passive: false });
     vp.addEventListener("pointerup",    onPointerUp);
-    vp.addEventListener("pointercancel", onPointerCancel);
+    vp.addEventListener("pointercancel", onPointerUp);
     vp.addEventListener("pointerleave", onPointerLeave);
     vp.addEventListener("contextmenu",  onContextMenuPen);
 
@@ -786,11 +612,14 @@ export const PencilLayer = forwardRef<PencilLayerHandle, Props>(function PencilL
       vp.removeEventListener("pointerdown",  onPointerDown);
       vp.removeEventListener("pointermove",  onPointerMove);
       vp.removeEventListener("pointerup",    onPointerUp);
-      vp.removeEventListener("pointercancel", onPointerCancel);
+      vp.removeEventListener("pointercancel", onPointerUp);
       vp.removeEventListener("pointerleave", onPointerLeave);
       vp.removeEventListener("contextmenu",  onContextMenuPen);
     };
-  }, [viewportRef, scheduleLiveRedraw, clearLive, hideHover, showHover]);
+  }, [viewportRef, onStrokeAdd, onEraseAt, scheduleLiveRedraw]);
+
+  // ── Eraser cursor size in viewport pixels ────────────────────────────────
+  const eraserRadius = widthRef.current * 20; // approx viewport px
 
   return (
     <>
@@ -808,12 +637,44 @@ export const PencilLayer = forwardRef<PencilLayerHandle, Props>(function PencilL
         className="absolute inset-0 pointer-events-none"
         style={{ zIndex: 41 }}
       />
-      {/* Curseur de survol (stylet au-dessus de l'écran ou souris) */}
-      <div
-        ref={hoverRef}
-        className="absolute left-0 top-0 pointer-events-none rounded-full"
-        style={{ zIndex: 42, display: "none" }}
-      />
+      {/* Hover cursor — shown when Pencil is hovering above screen */}
+      {hoverVP && active && (
+        <div
+          className="absolute pointer-events-none"
+          style={{
+            zIndex: 42,
+            left: hoverVP.vx,
+            top:  hoverVP.vy,
+            transform: "translate(-50%, -50%)",
+          }}
+        >
+          {tool === "eraser" ? (
+            // Eraser: larger hollow circle
+            <div
+              style={{
+                width:  eraserRadius * 2,
+                height: eraserRadius * 2,
+                borderRadius: "50%",
+                border: "1.5px solid rgba(255,255,255,0.7)",
+                boxShadow: "0 0 0 1px rgba(0,0,0,0.4)",
+              }}
+            />
+          ) : (
+            // Pen/marker: small dot with tool color
+            <div
+              style={{
+                width:  tool === "marker" ? width * zoomRef.current * 5 : width * zoomRef.current,
+                height: tool === "marker" ? width * zoomRef.current * 5 : width * zoomRef.current,
+                borderRadius: "50%",
+                backgroundColor: color,
+                opacity: tool === "marker" ? 0.4 : 0.85,
+                border: "1px solid rgba(255,255,255,0.5)",
+                boxShadow: "0 0 0 1px rgba(0,0,0,0.3)",
+              }}
+            />
+          )}
+        </div>
+      )}
     </>
   );
 });

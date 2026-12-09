@@ -2,23 +2,7 @@
 
 // ── Apple Pencil stroke types ──────────────────────────────────────────────
 
-/**
- * Outils de dessin. "pen" et "marker" (surligneur) existent depuis l'origine ;
- * les autres pinceaux sont apparus avec le chantier « pinceaux » — un trait
- * dont l'outil est inconnu du client (version plus récente) est rendu comme
- * un stylo (voir brushFor dans lib/moodboard/brushes.ts).
- */
-export type PencilTool =
-  | "pen"        // stylo : sensible à la pression
-  | "fineliner"  // stylo fin : largeur quasi constante
-  | "felt"       // feutre : rond, semi-opaque
-  | "marker"     // surligneur : large, translucide
-  | "pencil"     // crayon : grain, réagit à l'inclinaison du Pencil
-  | "brush"      // plume calligraphique : largeur selon la direction
-  | "eraser";
-
-/** Gomme : trait entier (supprime tout trait touché) ou partielle (découpe). */
-export type EraserMode = "stroke" | "partial";
+export type PencilTool = "pen" | "marker" | "eraser";
 
 export interface StrokePoint {
   x: number;        // moodboard canvas coordinates
@@ -34,13 +18,6 @@ export interface Stroke {
   color: string;
   width: number;    // base width in canvas units
   points: StrokePoint[];
-  // ── Champs optionnels (chantier pinceaux) — absents des anciens traits ──
-  /** Opacité du pinceau 0–1 ; absent → opacité par défaut de l'outil. */
-  opacity?: number;
-  /** Saisie sans pression réelle (souris) : pression simulée par la vitesse. */
-  simPressure?: boolean;
-  /** Forme géométrique reconnue (maintien en fin de trait) : pas d'effilement. */
-  snapped?: boolean;
 }
 
 export type CanvasElementBase = {
@@ -65,16 +42,7 @@ export type ImageElement = CanvasElementBase & {
   objectFit?: "cover" | "contain"; // default "cover"
   aspectRatio?: number; // naturalWidth / naturalHeight, used for lockAspectRatio
   isAnimated?: boolean; // true → use <img> instead of Next.js <Image>
-  /**
-   * Recadrage (optionnel) : zone VISIBLE de l'image source, normalisée 0–1.
-   * x/y/w/h de l'élément = cette zone sur la planche. Prime sur objectFit
-   * (rendu « cover » de la zone). Voir lib/moodboard/imageCrop.ts.
-   */
-  crop?: ImageCrop;
 };
-
-/** Zone d'une image source, normalisée 0–1 (voir ImageElement.crop). */
-export type ImageCrop = { x: number; y: number; w: number; h: number };
 
 export type TextElement = CanvasElementBase & {
   type: "text";
@@ -84,23 +52,6 @@ export type TextElement = CanvasElementBase & {
   bold: boolean;
   italic: boolean;
   textAlign?: "left" | "center" | "right";
-  /** Police (identifiant de lib/moodboard/fonts.ts) ; absent → "sans" (Geist). */
-  fontFamily?: string;
-  /**
-   * Largeur automatique (texte créé depuis 2026-12) : pas de retour à la ligne
-   * automatique, la boîte suit la ligne la plus longue. Passe à false dès que
-   * l'utilisateur fixe une largeur (poignée latérale) → retour à la ligne à
-   * la largeur `w`. Absent (anciens textes) → largeur fixe.
-   */
-  autoWidth?: boolean;
-  /** Interlignage (multiplicateur de la taille), défaut 1.4. */
-  lineHeight?: number;
-  /** Espacement des lettres, en em (proportionnel à la taille), défaut 0. */
-  letterSpacing?: number;
-  underline?: boolean;
-  strike?: boolean;
-  /** Fond du bloc texte (surlignage) ; absent / "transparent" → aucun. */
-  backgroundColor?: string;
 };
 
 export type ColorElement = CanvasElementBase & {
@@ -113,8 +64,6 @@ export type StickyElement = CanvasElementBase & {
   content: string;
   backgroundColor: string; // fond coloré
   textColor: string;
-  /** Police (identifiant de lib/moodboard/fonts.ts) ; absent → "sans". */
-  fontFamily?: string;
 };
 
 /**
@@ -135,11 +84,10 @@ export type StrokeElement = CanvasElementBase & {
   originH: number;
 };
 
-/** A geometric shape drawn on the canvas (rectangle, ellipse, diamond, triangle, star). */
+/** A geometric shape drawn on the canvas (rectangle, ellipse, diamond). */
 export type ShapeElement = CanvasElementBase & {
   type: "shape";
-  /** triangle / star : ajoutés 2026-12 (géométrie dans lib/moodboard/shapeGeometry.ts). */
-  shape: "rectangle" | "ellipse" | "diamond" | "triangle" | "star";
+  shape: "rectangle" | "ellipse" | "diamond";
   fillColor: string;       // "transparent" = no fill
   strokeColor: string;
   strokeWidth: number;     // px in canvas units
@@ -148,8 +96,6 @@ export type ShapeElement = CanvasElementBase & {
   label?: string;          // optional text inside the shape
   fontSize?: number;
   labelColor?: string;
-  /** Police du label (identifiant de lib/moodboard/fonts.ts) ; absent → "sans". */
-  fontFamily?: string;
 };
 
 export type LinearPoint = { x: number; y: number };
@@ -168,11 +114,8 @@ export type LinearElement = CanvasElementBase & {
   strokeColor: string;
   strokeWidth: number;
   strokeStyle: "solid" | "dashed" | "dotted";
-  /** "triangle" (pleine) et "dot" ajoutés 2026-12 ; "bar" est désormais rendu. */
-  startArrowhead: "none" | "arrow" | "triangle" | "bar" | "dot";
-  endArrowhead: "none" | "arrow" | "triangle" | "bar" | "dot";
-  /** Tracé entre les points (2026-12) — absent = "straight" (rétro-compat). */
-  route?: "straight" | "curved" | "elbow";
+  startArrowhead: "none" | "arrow" | "bar";
+  endArrowhead: "none" | "arrow" | "bar";
 };
 
 /**
@@ -229,8 +172,4 @@ export interface MoodboardFolderData {
   id: string;
   name: string;
   order: number;
-  /** Dossier parent (null = racine). Arborescence « façon Finder ». */
-  parentId: string | null;
-  /** ISO — tri « date de modification » de l'explorateur. */
-  updatedAt?: string;
 }

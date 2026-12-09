@@ -5,26 +5,6 @@ import type {
   StickyElement,
   TextElement,
 } from "./types";
-import {
-  applyCommands,
-  arrowheadShape,
-  dashArray,
-  endAngles,
-  linearCommands,
-  shapePolygon,
-  trimForArrowheads,
-  type ArrowheadKind,
-} from "./shapeGeometry";
-import { resolveFontFamilyForCanvas } from "./fonts";
-import {
-  TEXT_PAD_X,
-  TEXT_PAD_Y,
-  TEXT_WRAP_SLACK,
-  hasTextBackground,
-  isAutoWidthText,
-  textLetterSpacingEm,
-  textLineHeight,
-} from "./text";
 
 // ── Rendu canvas 2D des éléments "vectoriels" de la planche ──────────────────
 //
@@ -53,7 +33,9 @@ export interface DrawCtx {
 
 /** Motif de pointillés identique au `strokeDasharray` de l'éditeur. */
 export function dashFor(style: "solid" | "dashed" | "dotted", sw: number): number[] {
-  return dashArray(style, sw);
+  if (style === "dashed") return [sw * 4, sw * 2];
+  if (style === "dotted") return [sw, sw * 2];
+  return [];
 }
 
 /** Chaîne `ctx.font` (style, graisse, taille, famille). */
@@ -141,59 +123,17 @@ function drawLines(
   });
 }
 
-/** Famille réelle pour un identifiant de police d'élément (absent → police du document). */
-function familyFor(d: DrawCtx, fontId: string | undefined): string {
-  return fontId ? resolveFontFamilyForCanvas(fontId) : d.fontFamily;
-}
-
 // ── Texte ────────────────────────────────────────────────────────────────────
 
-/**
- * Bloc texte — mêmes règles que le rendu DOM (lib/moodboard/text.ts) :
- * padding 2px 4px, interlignage, espacement des lettres (em), police,
- * largeur auto (retours uniquement aux \n) ou fixe (retour à la ligne à la
- * zone utile + TEXT_WRAP_SLACK), fond, souligné / barré.
- */
+/** Bloc texte : padding 2px 4px, line-height 1.4, textAlign, gras/italique. */
 export function drawTextElement(d: DrawCtx, el: TextElement) {
   const { ctx } = d;
-  const padX = TEXT_PAD_X, padY = TEXT_PAD_Y;
-
-  if (hasTextBackground(el)) {
-    ctx.fillStyle = el.backgroundColor!;
-    roundRectPath(ctx, el.x, el.y, el.w, el.h, 8);
-    ctx.fill();
-  }
-
-  ctx.font = fontString(familyFor(d, el.fontFamily), el.fontSize, { bold: el.bold, italic: el.italic });
-  const ls = textLetterSpacingEm(el) * el.fontSize;
-  // ctx.letterSpacing : Chrome 99+, Safari 18+, Firefox 115+ — ignoré ailleurs.
-  const lsCtx = ctx as CanvasRenderingContext2D & { letterSpacing?: string };
-  if (ls && "letterSpacing" in lsCtx) lsCtx.letterSpacing = `${ls}px`;
+  const padX = 4, padY = 2;
+  ctx.font = fontString(d.fontFamily, el.fontSize, { bold: el.bold, italic: el.italic });
   ctx.fillStyle = el.color;
-
   const innerW = Math.max(1, el.w - padX * 2);
-  const lines = isAutoWidthText(el)
-    ? (el.content || "").split("\n")
-    : wrapLines(ctx, el.content || "", innerW + TEXT_WRAP_SLACK);
-  const lineH = el.fontSize * textLineHeight(el);
-  const align = el.textAlign ?? "left";
-  drawLines(ctx, lines, el.x + padX, innerW, el.y + padY, lineH, align);
-
-  if (el.underline || el.strike) {
-    // Traits à la manière de text-decoration : épaisseur ~ taille / 16.
-    const thick = Math.max(1, el.fontSize / 16);
-    lines.forEach((l, i) => {
-      if (!l) return;
-      const lw = ctx.measureText(l).width;
-      const x0 = align === "center" ? el.x + padX + (innerW - lw) / 2
-        : align === "right" ? el.x + padX + innerW - lw
-        : el.x + padX;
-      const mid = el.y + padY + i * lineH + lineH / 2;
-      if (el.underline) ctx.fillRect(x0, mid + el.fontSize * 0.38, lw, thick);
-      if (el.strike) ctx.fillRect(x0, mid - thick / 2, lw, thick);
-    });
-  }
-  if (ls && "letterSpacing" in lsCtx) lsCtx.letterSpacing = "0px";
+  const lines = wrapLines(ctx, el.content || "", innerW);
+  drawLines(ctx, lines, el.x + padX, innerW, el.y + padY, el.fontSize * 1.4, el.textAlign ?? "left");
 }
 
 // ── Post-it ──────────────────────────────────────────────────────────────────
@@ -215,7 +155,7 @@ export function drawStickyElement(d: DrawCtx, el: StickyElement) {
   ctx.save();
   roundRectPath(ctx, el.x, el.y, el.w, el.h, 8);
   ctx.clip();
-  ctx.font = fontString(familyFor(d, el.fontFamily), fs);
+  ctx.font = fontString(d.fontFamily, fs);
   ctx.fillStyle = el.textColor;
   const innerW = Math.max(1, el.w - pad * 2);
   drawLines(ctx, wrapLines(ctx, el.content || "", innerW), el.x + pad, innerW, el.y + pad, fs * 1.625, "left");
@@ -224,7 +164,7 @@ export function drawStickyElement(d: DrawCtx, el: StickyElement) {
 
 // ── Formes ───────────────────────────────────────────────────────────────────
 
-/** Rectangle / ellipse / losange / triangle / étoile, avec remplissage, contour stylé et label. */
+/** Rectangle / ellipse / losange, avec remplissage, contour stylé et label. */
 export function drawShapeElement(d: DrawCtx, el: ShapeElement) {
   const { ctx } = d;
   const sw = el.strokeWidth;
@@ -256,9 +196,11 @@ export function drawShapeElement(d: DrawCtx, el: ShapeElement) {
     const erx = Math.max(0, w / 2 - half), ery = Math.max(0, h / 2 - half);
     path.ellipse(x + w / 2, y + h / 2, erx, ery, 0, 0, Math.PI * 2);
   } else {
-    // Polygones (losange, triangle, étoile) : mêmes sommets que le SVG.
-    const poly = shapePolygon(el.shape, w, h, sw) ?? [];
-    poly.forEach((p, i) => (i === 0 ? path.moveTo(x + p.x, y + p.y) : path.lineTo(x + p.x, y + p.y)));
+    // SVG : <polygon points="50%,0 100%,50% 50%,100% 0,50%">
+    path.moveTo(x + w / 2, y);
+    path.lineTo(x + w, y + h / 2);
+    path.lineTo(x + w / 2, y + h);
+    path.lineTo(x, y + h / 2);
     path.closePath();
   }
 
@@ -271,7 +213,7 @@ export function drawShapeElement(d: DrawCtx, el: ShapeElement) {
     ctx.lineWidth = sw;
     ctx.strokeStyle = el.strokeColor;
     ctx.lineCap = "butt";
-    ctx.lineJoin = el.shape !== "rectangle" && el.shape !== "ellipse" && (el.cornerRadius ?? 0) > 0 ? "round" : "miter";
+    ctx.lineJoin = "miter";
     ctx.setLineDash(dashFor(el.strokeStyle, sw));
     ctx.stroke(path);
     ctx.setLineDash([]);
@@ -282,67 +224,79 @@ export function drawShapeElement(d: DrawCtx, el: ShapeElement) {
     // (hérité du preflight Tailwind), couleur par défaut blanche.
     const fs = el.fontSize ?? 14;
     const lh = fs * 1.5;
-    ctx.font = fontString(familyFor(d, el.fontFamily), fs);
+    ctx.font = fontString(d.fontFamily, fs);
     ctx.fillStyle = el.labelColor ?? "#ffffff";
     const innerW = Math.max(1, w - 16);
     const lines = wrapLines(ctx, el.label, innerW);
-    // Triangle : zone de texte limitée aux 65 % bas de la boîte (cf. ShapeSvg).
-    const cy = el.shape === "triangle" ? y + h * 0.35 + (h * 0.65) / 2 : y + h / 2;
-    const top = cy - (lines.length * lh) / 2;
+    const top = y + h / 2 - (lines.length * lh) / 2;
     drawLines(ctx, lines, x + 8, innerW, top, lh, "center");
   }
 }
 
 // ── Lignes et flèches ────────────────────────────────────────────────────────
 
-/** Pointe de flèche (géométrie partagée avec le SVG, lib/moodboard/shapeGeometry). */
-function drawArrowhead(
-  ctx: CanvasRenderingContext2D,
-  kind: ArrowheadKind,
-  tip: { x: number; y: number },
-  angle: number | null,
-  sw: number,
-  color: string,
-) {
-  if (angle === null) return;
-  const g = arrowheadShape(kind, tip, angle, sw);
-  if (!g) return;
-  ctx.save();
-  ctx.setLineDash([]);
-  ctx.strokeStyle = color;
-  ctx.fillStyle = color;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  if (g.kind === "circle") {
-    ctx.beginPath();
-    ctx.arc(g.cx, g.cy, g.r, 0, Math.PI * 2);
-    ctx.fill();
+/** Angle (radians) du segment utile partant de `from` vers `to`, en sautant les points confondus. */
+function segmentAngle(pts: { x: number; y: number }[], atEnd: boolean): number | null {
+  if (atEnd) {
+    const last = pts[pts.length - 1];
+    for (let i = pts.length - 2; i >= 0; i--) {
+      const dx = last.x - pts[i].x, dy = last.y - pts[i].y;
+      if (dx !== 0 || dy !== 0) return Math.atan2(dy, dx);
+    }
   } else {
-    ctx.beginPath();
-    g.points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
-    if (g.kind === "polygon") {
-      ctx.closePath();
-      ctx.fill();
-      ctx.lineWidth = sw * 0.5;
-      ctx.stroke();
-    } else {
-      ctx.lineWidth = sw;
-      ctx.stroke();
+    const first = pts[0];
+    for (let i = 1; i < pts.length; i++) {
+      const dx = pts[i].x - first.x, dy = pts[i].y - first.y;
+      if (dx !== 0 || dy !== 0) return Math.atan2(dy, dx);
     }
   }
+  return null;
+}
+
+/**
+ * Reproduit un <marker> SVG de l'éditeur. `markerUnits` vaut "strokeWidth"
+ * par défaut : tout le contenu du marqueur (géométrie ET épaisseur de trait)
+ * est multiplié par l'épaisseur de la ligne, et il est rogné à la boîte
+ * markerWidth × markerHeight (overflow hidden par défaut sur un marker).
+ */
+function drawMarker(
+  ctx: CanvasRenderingContext2D,
+  at: { x: number; y: number },
+  angle: number,
+  sw: number,
+  markerW: number, markerH: number,
+  refX: number, refY: number,
+  build: (p: Path2D) => void,
+  color: string,
+) {
+  ctx.save();
+  ctx.translate(at.x, at.y);
+  ctx.rotate(angle);
+  ctx.scale(sw, sw);
+  ctx.translate(-refX, -refY);
+  ctx.beginPath();
+  ctx.rect(0, 0, markerW, markerH);
+  ctx.clip();
+  const p = new Path2D();
+  build(p);
+  ctx.setLineDash([]);
+  ctx.lineWidth = sw * 0.85;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = color;
+  ctx.stroke(p);
   ctx.restore();
 }
 
-/** Ligne / flèche multipoints (droite, courbe ou coudée), pointes identiques au SVG. */
+/** Ligne / flèche multipoints, pointes de flèche identiques au SVG de l'éditeur. */
 export function drawLinearElement(d: DrawCtx, el: LinearElement) {
   const { ctx } = d;
-  if (el.points.length < 2) return;
+  const pts = el.points.map((p) => ({ x: el.x + p.x, y: el.y + p.y }));
+  if (pts.length < 2) return;
   const sw = el.strokeWidth;
-  const trimmed = trimForArrowheads(el.points, el.startArrowhead, el.endArrowhead, sw);
-  const { start, end } = endAngles(linearCommands(el.points, el.route));
 
   const path = new Path2D();
-  applyCommands(path, linearCommands(trimmed, el.route), el.x, el.y);
+  pts.forEach((p, i) => (i === 0 ? path.moveTo(p.x, p.y) : path.lineTo(p.x, p.y)));
   ctx.lineWidth = sw;
   ctx.strokeStyle = el.strokeColor;
   ctx.lineCap = "round";
@@ -351,11 +305,33 @@ export function drawLinearElement(d: DrawCtx, el: LinearElement) {
   ctx.stroke(path);
   ctx.setLineDash([]);
 
-  const first = { x: el.x + el.points[0].x, y: el.y + el.points[0].y };
-  const lastP = el.points[el.points.length - 1];
-  const last = { x: el.x + lastP.x, y: el.y + lastP.y };
-  drawArrowhead(ctx, el.startArrowhead, first, start, sw, el.strokeColor);
-  drawArrowhead(ctx, el.endArrowhead, last, end, sw, el.strokeColor);
+  const arrowW = sw * 3.5;
+  const arrowH = sw * 3;
+
+  if (el.endArrowhead === "arrow") {
+    // orient="auto" : axe +x du marqueur = direction du dernier segment.
+    const a = segmentAngle(pts, true);
+    if (a !== null) {
+      drawMarker(ctx, pts[pts.length - 1], a, sw, arrowW, arrowH, arrowW - 0.5, arrowH / 2, (p) => {
+        p.moveTo(0, 0);
+        p.lineTo(arrowW, arrowH / 2);
+        p.lineTo(0, arrowH);
+      }, el.strokeColor);
+    }
+  }
+  if (el.startArrowhead === "arrow") {
+    // orient="auto-start-reverse" : direction du premier segment + 180°,
+    // avec le chemin du marqueur de départ de l'éditeur tel quel.
+    const a = segmentAngle(pts, false);
+    if (a !== null) {
+      drawMarker(ctx, pts[0], a + Math.PI, sw, arrowW, arrowH, 0.5, arrowH / 2, (p) => {
+        p.moveTo(arrowW, 0);
+        p.lineTo(0, arrowH / 2);
+        p.lineTo(arrowW, arrowH);
+      }, el.strokeColor);
+    }
+  }
+  // "bar" : aucune pointe n'est rendue par l'éditeur → rien non plus ici.
 }
 
 // ── Mémo audio ───────────────────────────────────────────────────────────────
