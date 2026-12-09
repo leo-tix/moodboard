@@ -5,6 +5,7 @@
 // diverger (ex. pointe de départ inversée, losange invisible dans l'éditeur).
 
 import type { LinearElement, ShapeElement } from "@/lib/moodboard/types";
+import { fontFamilyCss } from "@/lib/moodboard/fonts";
 import {
   arrowheadShape,
   commandsToD,

@@ -1,5 +1,6 @@
 import type { CanvasElement } from "./types";
 import { buildCachedStroke, drawCachedStroke } from "./pencil";
+import { ensureMoodboardFontLoaded } from "./fonts";
 import {
   FALLBACK_FONT_FAMILY,
   drawAudioElement,
@@ -77,6 +78,18 @@ export async function exportMoodboardAsPng(
   // ── Police : celle du <body> (Geist via next/font), comme l'éditeur ──────
   const fontFamily = resolveFontFamily();
   await ensureFontsLoaded(fontFamily);
+  // Polices choisies par élément (texte, post-it, label de forme) : chargées
+  // à la demande (preload: false) → attendre leurs fichiers avant de dessiner,
+  // sinon le canvas retombe silencieusement sur la police de repli.
+  const fontJobs = new Map<string, Array<{ bold?: boolean; italic?: boolean }>>();
+  for (const el of elements) {
+    if ((el.type === "text" || el.type === "sticky" || el.type === "shape") && el.fontFamily) {
+      const v = fontJobs.get(el.fontFamily) ?? [{}];
+      if (el.type === "text") v.push({ bold: el.bold, italic: el.italic });
+      fontJobs.set(el.fontFamily, v);
+    }
+  }
+  await Promise.all([...fontJobs].map(([id, variants]) => ensureMoodboardFontLoaded(id, variants)));
 
   // ── Images : chargées en parallèle, un échec ne bloque pas l'export ───────
   const images = new Map<string, HTMLImageElement | null>();

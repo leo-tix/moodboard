@@ -8,6 +8,8 @@ import type { ShapeElement } from "@/lib/moodboard/types";
 // le même calque que l'éditeur de bloc texte. Entrée valide, Maj+Entrée va à
 // la ligne, Échap annule ; un clic ailleurs (blur) valide.
 
+import { fontFamilyCss } from "@/lib/moodboard/fonts";
+
 export function ShapeLabelEditor({
   element,
   onCommit,
@@ -94,7 +96,7 @@ export function ShapeLabelEditor({
           resize: "none",
           overflow: "hidden",
           textAlign: "center",
-          fontFamily: "inherit",
+          fontFamily: element.fontFamily ? fontFamilyCss(element.fontFamily) : "inherit",
           padding: 0,
         }}
       />
