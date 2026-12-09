@@ -84,10 +84,11 @@ export type StrokeElement = CanvasElementBase & {
   originH: number;
 };
 
-/** A geometric shape drawn on the canvas (rectangle, ellipse, diamond). */
+/** A geometric shape drawn on the canvas (rectangle, ellipse, diamond, triangle, star). */
 export type ShapeElement = CanvasElementBase & {
   type: "shape";
-  shape: "rectangle" | "ellipse" | "diamond";
+  /** triangle / star : ajoutés 2026-12 (géométrie dans lib/moodboard/shapeGeometry.ts). */
+  shape: "rectangle" | "ellipse" | "diamond" | "triangle" | "star";
   fillColor: string;       // "transparent" = no fill
   strokeColor: string;
   strokeWidth: number;     // px in canvas units
@@ -114,8 +115,11 @@ export type LinearElement = CanvasElementBase & {
   strokeColor: string;
   strokeWidth: number;
   strokeStyle: "solid" | "dashed" | "dotted";
-  startArrowhead: "none" | "arrow" | "bar";
-  endArrowhead: "none" | "arrow" | "bar";
+  /** "triangle" (pleine) et "dot" ajoutés 2026-12 ; "bar" est désormais rendu. */
+  startArrowhead: "none" | "arrow" | "triangle" | "bar" | "dot";
+  endArrowhead: "none" | "arrow" | "triangle" | "bar" | "dot";
+  /** Tracé entre les points (2026-12) — absent = "straight" (rétro-compat). */
+  route?: "straight" | "curved" | "elbow";
 };
 
 /**

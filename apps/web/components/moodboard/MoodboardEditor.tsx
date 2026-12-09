@@ -9,7 +9,7 @@ import {
 } from "react";
 import { Rnd } from "react-rnd";
 import { useRouter } from "next/navigation";
-import { Images, ArrowLeft, ArrowRight, Ban, Mic, Orbit, MessageSquare, Check, AlertTriangle, WifiOff, History, ImageOff, PenTool } from "lucide-react";
+import { Images, ArrowLeft, Mic, Orbit, MessageSquare, Check, AlertTriangle, WifiOff, History, ImageOff, PenTool, Loader2, Maximize } from "lucide-react";
 import { getImageUrl, getThumbnailUrl } from "@/lib/storage/urls";
 import type {
   MoodboardData,
@@ -28,6 +28,15 @@ import { ImageCloudModal, type CloudPick } from "@/components/moodboard/ImageClo
 import { placerAuPremierCreux } from "@/lib/moodboard/placement";
 import { ShareButton } from "@/components/social/ShareButton";
 import { ContextualToolbar } from "@/components/moodboard/ContextualToolbar";
+import { EditorToolbar, isShapeTool, DEFAULT_TOOL_EXTRAS, type EditorTool, type ToolExtras } from "@/components/moodboard/EditorToolbar";
+import { EditorTopBarMenu } from "@/components/moodboard/EditorTopBarMenu";
+import { useScrollFade } from "@/components/moodboard/useScrollFade";
+import { LinearSvg, ShapeSvg } from "@/components/moodboard/shapes/ShapeRender";
+import { ShapeLabelEditor } from "@/components/moodboard/shapes/ShapeLabelEditor";
+import {
+  arrowheadShape, commandsToD, dashArray, endAngles, linearCommands, pointsAttr, shapePolygon, snapAngle45,
+  type ArrowheadKind,
+} from "@/lib/moodboard/shapeGeometry";
 import { PencilLayer, type Stroke, type PencilTool, type StrokeElement, type PencilLayerHandle } from "@/components/moodboard/PencilLayer";
 import { PencilToolbar } from "@/components/moodboard/PencilToolbar";
 import { exportMoodboardAsPng } from "@/lib/moodboard/export";
@@ -53,6 +62,9 @@ function fingerTouches(list: TouchList): Touch[] {
 }
 
 const GRID_PX = 24;   // logical grid size (canvas coords)
+/** Bouton de la barre du haut : 32 px à la souris, 44 px au doigt (cible iOS). */
+const TOPBAR_BTN =
+  "text-xs transition-colors px-1.5 py-1 rounded flex-shrink-0 flex items-center justify-center gap-1 min-h-8 min-w-8 pointer-coarse:min-h-11 pointer-coarse:min-w-11";
 const SNAP_PX = 8;    // minimum shape size reference (snap disabled)
 const ZOOM_MIN = 0.08;
 const ZOOM_MAX = 5;
@@ -175,7 +187,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   useEffect(() => { drawingModeRef.current = drawingMode; }, [drawingMode]);
 
   // ── Shape / Vector tool system ───────────────────────────────────────────────
-  type ActiveTool = "select" | "rectangle" | "ellipse" | "diamond" | "line" | "arrow" | "text";
+  // EditorTool : "select" | forme (rectangle, ellipse, losange, triangle, étoile) | ligne | flèche | texte.
+  type ActiveTool = EditorTool;
   const [activeTool, setActiveTool] = useState<ActiveTool>("select");
   const activeToolRef = useRef<ActiveTool>("select");
   useEffect(() => { activeToolRef.current = activeTool; }, [activeTool]);
@@ -185,8 +198,19 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   const [toolStrokeColor, setToolStrokeColor] = useState("#ffffff");
   const [toolStrokeWidth, setToolStrokeWidth] = useState(2);
   const [toolStrokeStyle, setToolStrokeStyle] = useState<"solid"|"dashed"|"dotted">("solid");
-  const [toolArrowStart,  setToolArrowStart]  = useState<"none"|"arrow">("none");
-  const [toolArrowEnd,    setToolArrowEnd]    = useState<"none"|"arrow">("arrow");
+  const [toolArrowStart,  setToolArrowStart]  = useState<ArrowheadKind>("none");
+  const [toolArrowEnd,    setToolArrowEnd]    = useState<ArrowheadKind>("arrow");
+  // Réglages ajoutés en 2026-12 (rayon des coins, tracé des lignes, opacité) —
+  // regroupés pour limiter le nombre d'états ; ref miroir pour les handlers.
+  const [toolExtras, setToolExtrasState] = useState<ToolExtras>(DEFAULT_TOOL_EXTRAS);
+  const toolExtrasRef = useRef<ToolExtras>(DEFAULT_TOOL_EXTRAS);
+  const setToolExtras = useCallback((patch: Partial<ToolExtras>) => {
+    setToolExtrasState((prev) => {
+      const next = { ...prev, ...patch };
+      toolExtrasRef.current = next;
+      return next;
+    });
+  }, []);
   const [toolFontSize,    setToolFontSize]    = useState(40);
   const [toolTextColor,   setToolTextColor]   = useState("#ffffff");
   const [toolTextAlign,   setToolTextAlign]   = useState<"left"|"center"|"right">("left");
@@ -194,7 +218,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   const toolPropsRef = useRef({
     fillColor: "transparent", strokeColor: "#ffffff", strokeWidth: 2,
     strokeStyle: "solid" as "solid"|"dashed"|"dotted",
-    arrowStart: "none" as "none"|"arrow", arrowEnd: "arrow" as "none"|"arrow",
+    arrowStart: "none" as ArrowheadKind, arrowEnd: "arrow" as ArrowheadKind,
     fontSize: 40, textColor: "#ffffff", textAlign: "left" as "left"|"center"|"right",
   });
   useEffect(() => {
@@ -220,6 +244,9 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   const linearLastClickRef  = useRef(0);
   // Linear point being dragged in the edit overlay (live preview only)
   const [linearDragPreview, setLinearDragPreview] = useState<LinearElement | null>(null);
+
+  // ── Texte d'une forme (double-clic / bouton « Texte » de la barre contextuelle)
+  const [shapeLabelEditingId, setShapeLabelEditingId] = useState<string | null>(null);
 
   // ── Text editing (Excalidraw-style floating textarea) ────────────────────────
   const [textEditingId, setTextEditingId] = useState<string | null>(null);
@@ -884,7 +911,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           }
 
           // ── Shape tools: init touch-draw (move updates preview, lift commits) ──
-          if (tool === "rectangle" || tool === "ellipse" || tool === "diamond") {
+          if (isShapeTool(tool)) {
             const sx = (viewX - panRef.current.x) / zoomRef.current;
             const sy = (viewY - panRef.current.y) / zoomRef.current;
             touchShapeStartRef.current = { x: sx, y: sy };
@@ -1750,7 +1777,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         const toolMap: Record<string, typeof activeToolRef.current> = {
-          v: "select", r: "rectangle", e: "ellipse",
+          v: "select", r: "rectangle", e: "ellipse", d: "diamond",
           l: "line", a: "arrow", t: "text",
         };
         const mapped = toolMap[e.key.toLowerCase()];
@@ -1883,7 +1910,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       }
 
       // ── Shape tools: drag to draw ──
-      if (tool === "rectangle" || tool === "ellipse" || tool === "diamond") {
+      if (isShapeTool(tool)) {
         e.preventDefault();
         const start = screenToCanvasRaw(e.clientX, e.clientY);
         const initState = { startX: start.x, startY: start.y, endX: start.x, endY: start.y, shiftLock: false };
@@ -1937,7 +1964,12 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       // ── Linear tools: click to add points, double-click to commit ──
       if (tool === "line" || tool === "arrow") {
         e.preventDefault();
-        const pos = screenToCanvasRaw(e.clientX, e.clientY);
+        // Maj : le nouveau point s'aligne à 45° sur le précédent.
+        const rawPos = screenToCanvasRaw(e.clientX, e.clientY);
+        const prevPts = linearInProgressRef.current?.points;
+        const pos = e.shiftKey && prevPts && prevPts.length > 0
+          ? snapAngle45(prevPts[prevPts.length - 1], rawPos)
+          : rawPos;
         const now = Date.now();
         // Double-click = second click within 500ms AND at least 2 points already placed.
         // Requiring ≥ 2 points prevents silently cancelling a fresh line when the user
@@ -1965,9 +1997,10 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           setLinearInProgress(state);
 
           const onMove = (ev: MouseEvent) => {
-            const cur = screenToCanvasRaw(ev.clientX, ev.clientY);
+            const raw = screenToCanvasRaw(ev.clientX, ev.clientY);
             if (!linearInProgressRef.current) return;
-            const pts = [...linearInProgressRef.current.points, cur];
+            const placed = linearInProgressRef.current.points;
+            const cur = ev.shiftKey && placed.length > 0 ? snapAngle45(placed[placed.length - 1], raw) : raw;
             // Replace the "ghost" last point with cursor
             const state = { points: linearInProgressRef.current.points, cursor: cur };
             linearInProgressRef.current = state;
@@ -2598,7 +2631,9 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   // ── Shape commit helper ──
   const commitShape = useCallback(
     (startX: number, startY: number, rawEndX: number, rawEndY: number) => {
-      const shapeType = activeToolRef.current as "rectangle" | "ellipse" | "diamond";
+      const tool = activeToolRef.current;
+      const shapeType: ShapeElement["shape"] = isShapeTool(tool) ? tool : "rectangle";
+      const extras = toolExtrasRef.current;
       const x = snap(Math.min(startX, rawEndX));
       const y = snap(Math.min(startY, rawEndY));
       const w = snap(Math.max(SNAP_PX * 2, Math.abs(rawEndX - startX)));
@@ -2610,6 +2645,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         zIndex: ++nextZRef.current,
         fillColor: tp.fillColor, strokeColor: tp.strokeColor,
         strokeWidth: tp.strokeWidth, strokeStyle: tp.strokeStyle,
+        ...(shapeType === "rectangle" && extras.cornerRadius > 0 ? { cornerRadius: extras.cornerRadius } : {}),
+        ...(extras.opacity < 1 ? { opacity: extras.opacity } : {}),
       };
       updateElements((prev) => [...prev, el]);
       const nextIds = [el.id];
@@ -2650,6 +2687,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         strokeColor: tp.strokeColor, strokeWidth: tp.strokeWidth, strokeStyle: tp.strokeStyle,
         startArrowhead: sub === "arrow" ? tp.arrowStart : "none",
         endArrowhead:   sub === "arrow" ? tp.arrowEnd   : "none",
+        ...(toolExtrasRef.current.route !== "straight" ? { route: toolExtrasRef.current.route } : {}),
+        ...(toolExtrasRef.current.opacity < 1 ? { opacity: toolExtrasRef.current.opacity } : {}),
       };
       updateElements((prev) => [...prev, el]);
       const nextIds = [el.id];
@@ -3056,6 +3095,10 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     applyViewTransform(panRef.current.x, panRef.current.y, zoomRef.current);
   }, [applyViewTransform]);
 
+  // ── Barre du haut : fondu sur le bord qui cache des boutons (défilement) ──
+  const topBarRef = useRef<HTMLDivElement>(null);
+  useScrollFade(topBarRef);
+
   // ── Dot grid background ──
   const gridStyle: React.CSSProperties = {
     backgroundColor: background,
@@ -3081,17 +3124,30 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         </div>
       )}
 
-      {/* ── Top bar ── */}
-      <div className="flex-shrink-0 h-11 border-b border-[var(--border-subtle)] flex items-center gap-2 px-4 select-none overflow-x-auto scrollbar-none" style={{ touchAction: "pan-x" }}>
+      {/* ── Top bar ──
+          Mise en page par largeur (sidebar de l'app déduite : 56 px de md à xl) :
+          - < md (téléphone, Split View étroit) : retour, titre, état, Biblio,
+            Retours, Partager (+ mode dessin dès sm) ; Nuage, Mémo, fond et
+            export passent dans le menu « Plus » (EditorTopBarMenu) ;
+          - md → lg (iPad portrait, ~778 px utiles) : tout en ligne, icônes seules ;
+          - ≥ lg (iPad paysage, desktop) : icônes + libellés.
+          Cibles de 44 px au doigt (pointer-coarse), zones de sécurité latérales.
+          Filet de sécurité : défilement horizontal avec fondu (useScrollFade). */}
+      <div
+        ref={topBarRef}
+        className="flex-shrink-0 h-11 pointer-coarse:h-14 border-b border-[var(--border-subtle)] flex items-center gap-1 sm:gap-1.5 lg:gap-2 select-none overflow-x-auto scrollbar-none pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] sm:pl-[max(1rem,env(safe-area-inset-left))] sm:pr-[max(1rem,env(safe-area-inset-right))]"
+        style={{ touchAction: "pan-x" }}
+      >
         <button
           onClick={() => router.push("/moodboards")}
-          className="text-xs text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors flex-shrink-0 flex items-center gap-1 pointer-coarse:min-h-10 pointer-coarse:min-w-10 justify-center"
+          className={`${TOPBAR_BTN} text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]`}
           title="Retour aux planches"
+          aria-label="Retour aux planches"
         >
-          <ArrowLeft size={14} /> <span className="hidden sm:inline">Planches</span>
+          <ArrowLeft size={16} /> <span className="hidden lg:inline">Planches</span>
         </button>
 
-        <span className="text-[var(--border-default)] text-xs flex-shrink-0 hidden sm:inline">|</span>
+        <span className="text-[var(--border-default)] text-xs flex-shrink-0 hidden lg:inline">|</span>
 
         <input
           value={title}
@@ -3099,7 +3155,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           aria-label="Titre de la planche"
           maxLength={200}
           // min-w : sur téléphone le titre était écrasé à 0 px par les boutons.
-          className="flex-1 min-w-[7rem] bg-transparent text-sm text-[var(--text-primary)] outline-none placeholder:text-[var(--text-tertiary)]"
+          className="flex-1 min-w-[4.5rem] sm:min-w-[7rem] bg-transparent text-sm text-[var(--text-primary)] outline-none placeholder:text-[var(--text-tertiary)] text-ellipsis"
           placeholder="Sans titre"
         />
 
@@ -3110,10 +3166,10 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           onRetry={sync.flushNow}
         />
 
-        <div className="w-px h-4 bg-[var(--border-subtle)]" />
+        <div className="hidden md:block w-px h-4 bg-[var(--border-subtle)] flex-shrink-0" />
 
-        {/* Background color */}
-        <label className="relative cursor-pointer flex-shrink-0" title="Couleur de fond">
+        {/* Background color (dans le menu « Plus » sous md) */}
+        <label className={`${TOPBAR_BTN} hidden md:flex cursor-pointer relative`} title="Couleur de fond">
           <span
             className="block w-5 h-5 pointer-coarse:w-7 pointer-coarse:h-7 rounded border border-[var(--border-default)]"
             style={{ backgroundColor: background }}
@@ -3122,22 +3178,25 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
             type="color"
             value={background}
             onChange={(e) => handleBackgroundChange(e.target.value)}
+            aria-label="Couleur de fond"
             className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
           />
         </label>
 
-        <div className="w-px h-4 bg-[var(--border-subtle)]" />
+        <div className="hidden md:block w-px h-4 bg-[var(--border-subtle)] flex-shrink-0" />
 
         <button
           onClick={() => setShowLibrary((v) => !v)}
-          className={`text-xs transition-colors px-1.5 py-1 rounded flex-shrink-0 pointer-coarse:min-h-10 pointer-coarse:min-w-10 pointer-coarse:flex pointer-coarse:items-center pointer-coarse:justify-center ${
+          className={`${TOPBAR_BTN} ${
             showLibrary
               ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
               : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
           }`}
           title="Bibliothèque d'images"
+          aria-label="Bibliothèque d'images"
+          aria-pressed={showLibrary}
         >
-          <span className="flex items-center gap-1"><Images size={13} strokeWidth={1.75} /> <span className="hidden sm:inline">Biblio</span></span>
+          <Images size={15} strokeWidth={1.75} /> <span className="hidden lg:inline">Biblio</span>
         </button>
 
         <button
@@ -3146,29 +3205,31 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           // scène se monte en 100 ms, autant la couvrir par le geste.
           onMouseEnter={() => setNuagePrecharge(true)}
           onFocus={() => setNuagePrecharge(true)}
-          className="text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors px-1.5 py-1 rounded flex-shrink-0 pointer-coarse:min-h-10 pointer-coarse:min-w-10 pointer-coarse:flex pointer-coarse:items-center pointer-coarse:justify-center"
+          className={`${TOPBAR_BTN} hidden md:flex text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]`}
           title="Explorer la bibliothèque en nuage 3D"
+          aria-label="Nuage 3D de la bibliothèque"
         >
-          <span className="flex items-center gap-1"><Orbit size={13} strokeWidth={1.75} /> <span className="hidden sm:inline">Nuage</span></span>
+          <Orbit size={15} strokeWidth={1.75} /> <span className="hidden lg:inline">Nuage</span>
         </button>
 
         <button
           onClick={() => setShowAudioRecorder(true)}
-          className="text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors px-1.5 py-1 rounded flex-shrink-0 pointer-coarse:min-h-10 pointer-coarse:min-w-10 pointer-coarse:flex pointer-coarse:items-center pointer-coarse:justify-center"
+          className={`${TOPBAR_BTN} hidden md:flex text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]`}
           title="Enregistrer un mémo audio"
+          aria-label="Enregistrer un mémo audio"
         >
-          <span className="flex items-center gap-1"><Mic size={13} strokeWidth={1.75} /> <span className="hidden sm:inline">Mémo</span></span>
+          <Mic size={15} strokeWidth={1.75} /> <span className="hidden lg:inline">Mémo</span>
         </button>
 
-        <div className="w-px h-4 bg-[var(--border-subtle)]" />
+        <div className="hidden md:block w-px h-4 bg-[var(--border-subtle)] flex-shrink-0" />
 
-        {/* Export group — split button: [↓ PNG | ◫ transparent toggle] */}
-        <div className="flex items-center flex-shrink-0 rounded-md border border-[var(--border-subtle)] overflow-hidden select-none">
+        {/* Export group — split button: [↓ PNG | ◫ transparent toggle] (menu « Plus » sous md) */}
+        <div className="hidden md:flex items-center flex-shrink-0 rounded-md border border-[var(--border-subtle)] overflow-hidden select-none">
           {/* Download button */}
           <button
             onClick={handleExport}
             disabled={exporting}
-            className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            className="flex items-center gap-1.5 px-2.5 py-1 pointer-coarse:min-h-11 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
             title="Exporter en PNG haute résolution"
           >
             {exporting ? (
@@ -3190,7 +3251,9 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           <button
             onClick={() => setExportTransparent((v) => !v)}
             title={exportTransparent ? "Fond transparent — cliquer pour opaque" : "Fond opaque — cliquer pour transparent"}
-            className={`px-2 py-1 transition-colors ${
+            aria-label="Fond transparent à l'export"
+            aria-pressed={exportTransparent}
+            className={`px-2 py-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11 flex items-center justify-center transition-colors ${
               exportTransparent
                 ? "text-[var(--accent,#a78bfa)] bg-[var(--accent,#a78bfa)]/10 hover:bg-[var(--accent,#a78bfa)]/20"
                 : "text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
@@ -3211,20 +3274,20 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         <button
           onClick={() => setShowComments((v) => !v)}
           title="Commentaires de la planche"
-          className={`text-xs transition-colors px-1.5 py-1 rounded flex-shrink-0 pointer-coarse:min-h-10 pointer-coarse:min-w-10 pointer-coarse:flex pointer-coarse:items-center pointer-coarse:justify-center ${
+          aria-label={`Commentaires de la planche${openThreadCount > 0 ? ` (${openThreadCount} ouverts)` : ""}`}
+          aria-pressed={showComments}
+          className={`${TOPBAR_BTN} ${
             showComments
               ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
               : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
           }`}
         >
-          <span className="flex items-center gap-1">
-            <MessageSquare size={13} strokeWidth={1.75} /> <span className="hidden sm:inline">Retours</span>
-            {openThreadCount > 0 && (
-              <span className="min-w-[15px] h-[15px] px-1 rounded-full bg-[var(--accent,#a78bfa)] text-[#1a1a1a] text-[9px] font-bold flex items-center justify-center tabular-nums">
-                {openThreadCount}
-              </span>
-            )}
-          </span>
+          <MessageSquare size={15} strokeWidth={1.75} /> <span className="hidden lg:inline">Retours</span>
+          {openThreadCount > 0 && (
+            <span className="min-w-[15px] h-[15px] px-1 rounded-full bg-[var(--accent,#a78bfa)] text-[#1a1a1a] text-[9px] font-bold flex items-center justify-center tabular-nums">
+              {openThreadCount}
+            </span>
+          )}
         </button>
 
         {/* Partage unifié (visibilité + membres + lien public) — remplace l'ancien
@@ -3232,23 +3295,47 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         <div className="flex-shrink-0">
           {/* Seul le propriétaire gère le partage : un éditeur voyait un panneau
               vide dont toutes les actions échouaient en silence. */}
-          <ShareButton resource="moodboards" id={initialData.id} allowEditor canManage={commenter.isOwner} />
+          <ShareButton
+            resource="moodboards"
+            id={initialData.id}
+            allowEditor
+            canManage={commenter.isOwner}
+            labelClassName="hidden lg:inline"
+            buttonClassName="px-2 lg:px-3 min-h-8 min-w-8 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+          />
         </div>
 
-        {/* Apple Pencil drawing mode toggle — touch/iPad only */}
+        {/* Apple Pencil drawing mode toggle — touch/iPad only (menu « Plus » sous sm) */}
         {isTouchDevice && (
           <button
             onClick={() => { setDrawingMode((v) => !v); }}
             title={drawingMode ? "Quitter le mode dessin" : "Mode dessin Apple Pencil"}
-            className={`flex-shrink-0 transition-colors px-2 py-1 rounded border text-xs pointer-coarse:min-h-10 pointer-coarse:min-w-10 flex items-center justify-center ${
+            aria-label={drawingMode ? "Quitter le mode dessin" : "Mode dessin"}
+            aria-pressed={drawingMode}
+            className={`hidden sm:flex flex-shrink-0 transition-colors px-2 py-1 rounded border text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 items-center justify-center ${
               drawingMode
                 ? "bg-[var(--accent,#a78bfa)]/15 border-[var(--accent,#a78bfa)]/50 text-[var(--accent,#a78bfa)]"
                 : "border-[var(--border-subtle)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:border-[var(--border-default)]"
             }`}
           >
-            <PenTool size={14} />
+            <PenTool size={16} />
           </button>
         )}
+
+        {/* Menu « Plus » — sous md uniquement (voir EditorTopBarMenu). */}
+        <EditorTopBarMenu
+          background={background}
+          onBackgroundChange={handleBackgroundChange}
+          onExport={handleExport}
+          exporting={exporting}
+          exportTransparent={exportTransparent}
+          onToggleTransparent={() => setExportTransparent((v) => !v)}
+          onOpenCloud={() => setNuageOuvert(true)}
+          onPrefetchCloud={() => setNuagePrecharge(true)}
+          onRecordMemo={() => setShowAudioRecorder(true)}
+          drawingMode={drawingMode}
+          onToggleDrawing={isTouchDevice ? () => setDrawingMode((v) => !v) : undefined}
+        />
       </div>
 
       {/* ── Copie locale non enregistrée retrouvée ── */}
@@ -3408,12 +3495,14 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                 onDragStop={(x, y) => handleElemDragStop(el.id, x, y)}
                 onResize={(x, y, w, h) => handleElemResize(el.id, x, y, w, h)}
                 onResizeLive={(x, y, w, h) => handleElemResizeLive(el.id, x, y, w, h)}
-                isEditing={el.type === "text" && el.id === textEditingId}
+                isEditing={(el.type === "text" && el.id === textEditingId) || el.id === shapeLabelEditingId}
                 passThrough={activeTool !== "select" || placingComment}
                 onDoubleClick={() => {
                   if (el.type === "text" && !el.locked) {
                     setTextEditingId(el.id);
                     textEditingIdRef.current = el.id;
+                  } else if (el.type === "shape" && !el.locked) {
+                    setShapeLabelEditingId(el.id);
                   }
                 }}
                 onResizeStart={() => {
@@ -3435,16 +3524,15 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
               const h = Math.max(1, Math.abs(shapeDrawing.endY - shapeDrawing.startY));
               const sw = toolStrokeWidth;
               const fill = toolFillColor === "transparent" ? "none" : toolFillColor;
-              const dash =
-                toolStrokeStyle === "dashed" ? `${sw * 4},${sw * 2}` :
-                toolStrokeStyle === "dotted" ? `${sw},${sw * 2}` : undefined;
+              const dash = dashArray(toolStrokeStyle, sw).join(",") || undefined;
+              const poly = isShapeTool(activeTool) ? shapePolygon(activeTool, w, h, sw) : null;
               return (
-                <div style={{ position: "absolute", left: x, top: y, width: w, height: h, pointerEvents: "none", zIndex: 99999 }}>
+                <div style={{ position: "absolute", left: x, top: y, width: w, height: h, pointerEvents: "none", zIndex: 99999, opacity: toolExtras.opacity }}>
                   <svg width="100%" height="100%" style={{ overflow: "visible", display: "block" }}>
                     {activeTool === "rectangle" && (
                       <rect x={sw/2} y={sw/2} width={`calc(100% - ${sw}px)`} height={`calc(100% - ${sw}px)`}
                         fill={fill} stroke={toolStrokeColor} strokeWidth={sw}
-                        strokeDasharray={dash} strokeOpacity={0.75} />
+                        strokeDasharray={dash} strokeOpacity={0.75} rx={toolExtras.cornerRadius} />
                     )}
                     {activeTool === "ellipse" && (
                       <ellipse cx="50%" cy="50%"
@@ -3452,14 +3540,31 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                         fill={fill} stroke={toolStrokeColor} strokeWidth={sw}
                         strokeDasharray={dash} strokeOpacity={0.75} />
                     )}
-                    {activeTool === "diamond" && (() => {
-                      const cx = w / 2, cy = h / 2;
-                      const pts = `${cx},${sw/2} ${w - sw/2},${cy} ${cx},${h - sw/2} ${sw/2},${cy}`;
-                      return <polygon points={pts} fill={fill} stroke={toolStrokeColor}
-                        strokeWidth={sw} strokeDasharray={dash} strokeOpacity={0.75} />;
-                    })()}
+                    {poly && (
+                      <polygon points={pointsAttr(poly)} fill={fill} stroke={toolStrokeColor}
+                        strokeWidth={sw} strokeDasharray={dash} strokeOpacity={0.75} />
+                    )}
                   </svg>
                 </div>
+              );
+            })()}
+
+            {/* ── Édition du texte d'une forme (canvas-space coords) ── */}
+            {shapeLabelEditingId && (() => {
+              const shapeEl = elements.find((e) => e.id === shapeLabelEditingId);
+              if (!shapeEl || shapeEl.type !== "shape") return null;
+              return (
+                <ShapeLabelEditor
+                  key={shapeEl.id}
+                  element={shapeEl}
+                  onCommit={(label) => {
+                    setShapeLabelEditingId(null);
+                    if ((shapeEl.label ?? "") !== label) {
+                      handleElemChange({ ...shapeEl, label: label || undefined });
+                    }
+                  }}
+                  onCancel={() => setShapeLabelEditingId(null)}
+                />
               );
             })()}
 
@@ -3587,7 +3692,10 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
               vy: p.y * zoom + pan.y,
             });
             const allVP = [...linearInProgress.points, linearInProgress.cursor].map(toVP);
-            const pathD = allVP.map((p, i) => `${i === 0 ? "M" : "L"} ${p.vx} ${p.vy}`).join(" ");
+            // Même géométrie que le rendu final (tracé droit / courbe / coudé).
+            const vpPts = allVP.map((p) => ({ x: p.vx, y: p.vy }));
+            const previewCmds = linearCommands(vpPts, toolExtras.route);
+            const pathD = commandsToD(previewCmds);
             const sw = toolStrokeWidth * zoom;
             return (
               <svg
@@ -3626,174 +3734,46 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                   );
                 })}
                 {activeTool === "arrow" && allVP.length >= 2 && (() => {
-                  const last = allVP[allVP.length - 1];
-                  const prev = allVP[allVP.length - 2];
-                  const angle = Math.atan2(last.vy - prev.vy, last.vx - prev.vx);
-                  const aLen = Math.max(10, sw * 3);
-                  return (
-                    <g
-                      stroke={toolStrokeColor}
-                      strokeWidth={sw}
-                      strokeLinecap="round"
-                      fill="none"
-                      strokeOpacity={0.85}
-                    >
-                      <line
-                        x1={last.vx} y1={last.vy}
-                        x2={last.vx - Math.cos(angle - 0.4) * aLen}
-                        y2={last.vy - Math.sin(angle - 0.4) * aLen}
-                      />
-                      <line
-                        x1={last.vx} y1={last.vy}
-                        x2={last.vx - Math.cos(angle + 0.4) * aLen}
-                        y2={last.vy - Math.sin(angle + 0.4) * aLen}
-                      />
-                    </g>
+                  const { start, end } = endAngles(previewCmds);
+                  const heads = [
+                    start !== null ? arrowheadShape(toolArrowStart, vpPts[0], start, sw) : null,
+                    end !== null ? arrowheadShape(toolArrowEnd, vpPts[vpPts.length - 1], end, sw) : null,
+                  ];
+                  return heads.map((g, i) =>
+                    !g ? null
+                    : g.kind === "circle" ? <circle key={i} cx={g.cx} cy={g.cy} r={g.r} fill={toolStrokeColor} fillOpacity={0.85} />
+                    : g.kind === "polygon" ? <polygon key={i} points={pointsAttr(g.points)} fill={toolStrokeColor} fillOpacity={0.85} />
+                    : <polyline key={i} points={pointsAttr(g.points)} fill="none" stroke={toolStrokeColor} strokeWidth={sw}
+                        strokeLinecap="round" strokeLinejoin="round" strokeOpacity={0.85} />,
                   );
                 })()}
               </svg>
             );
           })()}
 
-          {/* ── Left tool toolbar (Excalidraw-style) ── */}
+          {/* ── Barre d'outils latérale + options de l'outil actif ──
+              Extraite dans components/moodboard/EditorToolbar.tsx (mêmes états,
+              passés en props). Les options de l'outil texte restent ici. */}
           {!drawingMode && (
-            <div
-              className="absolute left-3 z-50 flex flex-col gap-0"
-              style={{ top: "50%", transform: "translateY(-50%)" }}
-              onMouseDown={(e) => e.stopPropagation()}
-              onTouchStart={(e) => e.stopPropagation()}
-            >
-              {/* Tool buttons */}
-              <div className="flex flex-col items-center gap-0.5 bg-[var(--bg-elevated)]/95 backdrop-blur border border-[var(--border-default)] rounded-xl shadow-xl p-1.5">
-                {(
-                  [
-                    { tool: "select",    icon: <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><path d="M2 1l10 6-5 1.5L5 13z"/></svg>,            title: "Sélection (V)" },
-                    null, // sep
-                    { tool: "rectangle", icon: <svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" strokeWidth="1.4"><rect x="1" y="1" width="11" height="11" rx="1.5"/></svg>, title: "Rectangle (R)" },
-                    { tool: "ellipse",   icon: <svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" strokeWidth="1.4"><ellipse cx="6.5" cy="6.5" rx="5.5" ry="5.5"/></svg>,   title: "Ellipse (E)"   },
-                    null, // sep
-                    { tool: "line",      icon: <svg width="13" height="13" viewBox="0 0 13 13" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><line x1="1.5" y1="11.5" x2="11.5" y2="1.5"/></svg>, title: "Ligne (L)" },
-                    { tool: "arrow",     icon: <svg width="13" height="13" viewBox="0 0 13 13" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><line x1="1.5" y1="11.5" x2="11.5" y2="1.5"/><path d="M7 2l4.5-.5-.5 4.5" fill="none"/></svg>, title: "Flèche (A)" },
-                    null, // sep
-                    { tool: "text",      icon: <svg width="13" height="13" viewBox="0 0 13 13" fill="currentColor"><text x="1" y="11" fontSize="11" fontFamily="serif" fontWeight="bold">T</text></svg>,    title: "Texte (T)"   },
-                  ] as Array<{ tool: string; icon: React.ReactNode; title: string } | null>
-                ).map((item, i) => {
-                  if (item === null) return <div key={i} className={`${isTouchDevice ? "w-9" : "w-6"} h-px bg-[var(--border-subtle)] my-0.5`} />;
-                  const isActive = activeTool === item.tool;
-                  return (
-                    <button
-                      key={item.tool}
-                      title={item.title}
-                      onClick={() => {
-                        // Cancel any in-progress drawing
-                        linearInProgressRef.current = null; setLinearInProgress(null);
-                        shapeDrawingRef.current = null; setShapeDrawing(null);
-                        setActiveTool(item.tool as Parameters<typeof setActiveTool>[0]);
-                        activeToolRef.current = item.tool as typeof activeToolRef.current;
-                      }}
-                      className={`${isTouchDevice ? "w-11 h-11" : "w-8 h-8"} rounded-lg flex items-center justify-center transition-colors ${
-                        isActive
-                          ? "bg-[var(--accent,#a78bfa)]/20 text-[var(--accent,#a78bfa)]"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {item.icon}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Tool properties panel — shown when a drawing tool is active */}
-              {activeTool !== "select" && (
-                <div className="mt-2 bg-[var(--bg-elevated)]/95 backdrop-blur border border-[var(--border-default)] rounded-xl shadow-xl p-2 flex flex-col gap-2 min-w-[120px]">
-                  <p className="text-[9px] uppercase tracking-widest text-[var(--text-tertiary)] font-semibold">Style</p>
-
-                  {/* Fill — shapes only */}
-                  {(activeTool === "rectangle" || activeTool === "ellipse") && (
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[10px] text-[var(--text-tertiary)] w-8">Fill</span>
-                      <label className="relative cursor-pointer">
-                        <div
-                          className="w-5 h-5 rounded border border-[var(--border-default)]"
-                          style={{ backgroundColor: toolFillColor === "transparent" ? "transparent" : toolFillColor,
-                                   backgroundImage: toolFillColor === "transparent"
-                                     ? "repeating-conic-gradient(#aaa 0% 25%, transparent 0% 50%)"
-                                     : undefined,
-                                   backgroundSize: "6px 6px" }}
-                        />
-                        <input type="color"
-                          value={toolFillColor === "transparent" ? "#000000" : toolFillColor}
-                          onChange={(e) => setToolFillColor(e.target.value)}
-                          className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                        />
-                      </label>
-                      <button
-                        title="Pas de remplissage"
-                        onClick={() => setToolFillColor("transparent")}
-                        className={`text-[10px] px-1.5 py-0.5 rounded border transition-colors ${
-                          toolFillColor === "transparent"
-                            ? "border-[var(--accent,#a78bfa)] text-[var(--accent,#a78bfa)]"
-                            : "border-[var(--border-subtle)] text-[var(--text-tertiary)] hover:border-[var(--border-default)]"
-                        }`}
-                      ><Ban size={12} strokeWidth={1.75} /></button>
-                    </div>
-                  )}
-
-                  {/* Stroke */}
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] text-[var(--text-tertiary)] w-8">Trait</span>
-                    <label className="relative cursor-pointer">
-                      <div className="w-5 h-5 rounded border border-[var(--border-default)]" style={{ backgroundColor: toolStrokeColor }} />
-                      <input type="color" value={toolStrokeColor}
-                        onChange={(e) => setToolStrokeColor(e.target.value)}
-                        className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                      />
-                    </label>
-                    <input
-                      type="number" value={toolStrokeWidth} min={1} max={40}
-                      onChange={(e) => setToolStrokeWidth(Math.max(1, Number(e.target.value)))}
-                      onMouseDown={(e) => e.stopPropagation()}
-                      className="w-9 bg-transparent text-[10px] text-[var(--text-primary)] text-center outline-none border border-[var(--border-subtle)] rounded h-5"
-                    />
-                  </div>
-
-                  {/* Stroke style */}
-                  {activeTool !== "text" && (
-                    <div className="flex items-center gap-1">
-                      {(["solid", "dashed", "dotted"] as const).map((s) => (
-                        <button key={s} title={s} onClick={() => setToolStrokeStyle(s)}
-                          className={`flex-1 h-5 rounded text-[11px] transition-colors border ${
-                            toolStrokeStyle === s
-                              ? "border-[var(--accent,#a78bfa)] text-[var(--accent,#a78bfa)]"
-                              : "border-[var(--border-subtle)] text-[var(--text-tertiary)] hover:border-[var(--border-default)]"
-                          }`}
-                        >
-                          {s === "solid" ? "—" : s === "dashed" ? "╌" : "⋯"}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Arrow directions */}
-                  {activeTool === "arrow" && (
-                    <div className="flex items-center gap-1">
-                      <button title="Pointe départ" onClick={() => setToolArrowStart(v => v === "none" ? "arrow" : "none")}
-                        className={`flex-1 h-5 rounded text-[11px] border transition-colors ${
-                          toolArrowStart !== "none"
-                            ? "border-[var(--accent,#a78bfa)] text-[var(--accent,#a78bfa)]"
-                            : "border-[var(--border-subtle)] text-[var(--text-tertiary)]"
-                        }`}><ArrowLeft size={13} strokeWidth={1.75} className="mx-auto" /></button>
-                      <button title="Pointe fin" onClick={() => setToolArrowEnd(v => v === "none" ? "arrow" : "none")}
-                        className={`flex-1 h-5 rounded text-[11px] border transition-colors ${
-                          toolArrowEnd !== "none"
-                            ? "border-[var(--accent,#a78bfa)] text-[var(--accent,#a78bfa)]"
-                            : "border-[var(--border-subtle)] text-[var(--text-tertiary)]"
-                        }`}><ArrowRight size={13} strokeWidth={1.75} className="mx-auto" /></button>
-                    </div>
-                  )}
-
-                  {/* Text color, size, alignment */}
-                  {activeTool === "text" && (
+            <EditorToolbar
+              activeTool={activeTool}
+              onToolChange={(tool) => {
+                // Cancel any in-progress drawing
+                linearInProgressRef.current = null; setLinearInProgress(null);
+                shapeDrawingRef.current = null; setShapeDrawing(null);
+                setActiveTool(tool);
+                activeToolRef.current = tool;
+              }}
+              isTouchDevice={isTouchDevice}
+              toolFillColor={toolFillColor} setToolFillColor={setToolFillColor}
+              toolStrokeColor={toolStrokeColor} setToolStrokeColor={setToolStrokeColor}
+              toolStrokeWidth={toolStrokeWidth} setToolStrokeWidth={setToolStrokeWidth}
+              toolStrokeStyle={toolStrokeStyle} setToolStrokeStyle={setToolStrokeStyle}
+              toolArrowStart={toolArrowStart} setToolArrowStart={setToolArrowStart}
+              toolArrowEnd={toolArrowEnd} setToolArrowEnd={setToolArrowEnd}
+              toolExtras={toolExtras} setToolExtras={setToolExtras}
+              textOptions={
+                  /* Text color, size, alignment */
                     <>
                       <div className="flex items-center gap-1.5">
                         <span className="text-[10px] text-[var(--text-tertiary)] w-8">Coul.</span>
@@ -3829,10 +3809,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                         ))}
                       </div>
                     </>
-                  )}
-                </div>
-              )}
-            </div>
+              }
+            />
           )}
 
           {/* Apple Pencil drawing layer — always mounted so canvas state persists */}
@@ -4023,7 +4001,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
               const maxY = Math.max(...selected.map((el) => el.y + el.h));
               const canvasCenterX = (minX + maxX) / 2;
               // toolbarH in screen px (matches ContextualToolbar's internal constant)
-              const toolbarH = isTouchDevice ? 52 : 36;
+              const toolbarH = isTouchDevice ? 56 : 36;
               // Wrapper placed toolbarH+8 screen-px above selection top (in canvas units)
               const wrapperTop = minY - (toolbarH + 8) / rndScale;
               return (
@@ -4049,6 +4027,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                     isTouchDevice={isTouchDevice}
                     // Si la barre sort par le haut, elle passe sous la sélection.
                     flipBelowOffset={(maxY - minY) * rndScale + toolbarH + 16}
+                    onEditShapeLabel={(id) => setShapeLabelEditingId(id)}
                   />
                 </div>
               );
@@ -4060,8 +4039,11 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
           {/* Zoom controls (bottom-right) — buttons are 40px on touch for easy tapping */}
           <div
-            className="absolute right-4 z-50 flex items-center gap-1 bg-[var(--bg-elevated)]/90 backdrop-blur border border-[var(--border-default)] rounded-lg px-2 py-1 shadow select-none"
-            style={{ bottom: "max(1rem, env(safe-area-inset-bottom) + 0.5rem)" }}
+            className="absolute z-50 flex items-center gap-1 bg-[var(--bg-elevated)]/90 backdrop-blur border border-[var(--border-default)] rounded-lg px-2 py-1 shadow select-none"
+            style={{
+              bottom: "max(1rem, env(safe-area-inset-bottom) + 0.5rem)",
+              right: "max(1rem, env(safe-area-inset-right) + 0.5rem)",
+            }}
           >
             <button
               onClick={() => {
@@ -4070,7 +4052,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                 const r = vp.getBoundingClientRect();
                 applyZoom(zoomRef.current * 0.8, r.width / 2, r.height / 2);
               }}
-              className={`${isTouchDevice ? "w-10 h-10 text-lg" : "w-5 h-5 text-sm"} text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors`}
+              className={`${isTouchDevice ? "w-11 h-11 text-lg" : "w-5 h-5 text-sm"} text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors`}
               title="Zoom arrière"
             >
               −
@@ -4093,7 +4075,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                 const r = vp.getBoundingClientRect();
                 applyZoom(zoomRef.current * 1.25, r.width / 2, r.height / 2);
               }}
-              className={`${isTouchDevice ? "w-10 h-10 text-lg" : "w-5 h-5 text-sm"} text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors`}
+              className={`${isTouchDevice ? "w-11 h-11 text-lg" : "w-5 h-5 text-sm"} text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors`}
               title="Zoom avant"
             >
               +
@@ -4111,10 +4093,11 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                 <div className="w-px h-3 bg-[var(--border-subtle)]" />
                 <button
                   onClick={() => zoomToFit()}
-                  className="w-10 h-10 text-base text-[var(--text-tertiary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors"
+                  className="w-11 h-11 text-base text-[var(--text-tertiary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors"
                   title="Ajuster à tout (F)"
+                  aria-label="Ajuster à tout"
                 >
-                  ⊡
+                  <Maximize size={16} strokeWidth={1.75} />
                 </button>
               </>
             )}
@@ -4245,7 +4228,11 @@ function SyncIndicator({ uploading, status, error, onRetry }: {
   onRetry: () => void;
 }) {
   if (uploading) {
-    return <span className="text-[10px] text-[var(--text-tertiary)] flex-shrink-0">Import…</span>;
+    return (
+      <span className="text-[10px] text-[var(--text-tertiary)] flex-shrink-0 flex items-center gap-1" title="Import en cours">
+        <Loader2 size={12} className="animate-spin" /> <span className="hidden xl:inline">Import…</span>
+      </span>
+    );
   }
   if (status === "error" || status === "offline") {
     return (
@@ -4253,18 +4240,21 @@ function SyncIndicator({ uploading, status, error, onRetry }: {
         type="button"
         onClick={onRetry}
         title={error ?? (status === "offline" ? "Hors ligne — les modifications seront envoyées au retour du réseau" : "Échec de l'enregistrement")}
-        className="flex-shrink-0 flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-red-500/15 text-red-400 hover:bg-red-500/25"
+        className="flex-shrink-0 flex items-center gap-1 text-[10px] px-1.5 py-0.5 min-h-8 pointer-coarse:min-h-11 rounded bg-red-500/15 text-red-400 hover:bg-red-500/25"
       >
-        {status === "offline" ? <WifiOff size={11} /> : <AlertTriangle size={11} />}
-        {status === "offline" ? "Hors ligne" : "Non enregistré"} · Réessayer
+        {status === "offline" ? <WifiOff size={12} /> : <AlertTriangle size={12} />}
+        <span className="hidden xl:inline">{status === "offline" ? "Hors ligne" : "Non enregistré"} ·</span> Réessayer
       </button>
     );
   }
   const label = status === "saving" ? "Enregistrement…" : status === "pending" ? "Modifié" : "Enregistré";
   return (
-    <span className="text-[10px] text-[var(--text-tertiary)] flex-shrink-0 flex items-center gap-1" aria-live="polite">
-      {status === "saved" && <Check size={11} />}
-      {label}
+    <span className="text-[10px] text-[var(--text-tertiary)] flex-shrink-0 flex items-center gap-1" aria-live="polite" title={label}>
+      {/* Sous xl : icône seule (libellé conservé pour les lecteurs d'écran). */}
+      {status === "saved" && <Check size={12} />}
+      {status === "saving" && <Loader2 size={12} className="animate-spin" />}
+      {status === "pending" && <span aria-hidden className="w-1.5 h-1.5 rounded-full bg-current" />}
+      <span className="sr-only xl:not-sr-only">{label}</span>
     </span>
   );
 }
@@ -4750,134 +4740,24 @@ function ElementContent({
     return <div className="w-full h-full" />;
   }
 
+  // Formes et lignes : rendu partagé avec la visionneuse
+  // (components/moodboard/shapes/ShapeRender.tsx).
   if (element.type === "shape") {
-    const el = element as ShapeElement;
-    const sw = el.strokeWidth;
-    const half = sw / 2;
-    const fill = el.fillColor === "transparent" ? "none" : el.fillColor;
-    const dash =
-      el.strokeStyle === "dashed" ? `${sw * 4},${sw * 2}` :
-      el.strokeStyle === "dotted" ? `${sw},${sw * 2}` : undefined;
-
     return (
-      <div className="w-full h-full pointer-events-none" style={{ overflow: "visible" }}>
-        <svg width="100%" height="100%" style={{ overflow: "visible", display: "block" }}>
-          {el.shape === "rectangle" && (
-            <rect
-              x={half} y={half}
-              width={`calc(100% - ${sw}px)`} height={`calc(100% - ${sw}px)`}
-              fill={fill} stroke={el.strokeColor} strokeWidth={sw}
-              strokeDasharray={dash} rx={el.cornerRadius ?? 0}
-            />
-          )}
-          {el.shape === "ellipse" && (
-            <ellipse
-              cx="50%" cy="50%"
-              rx={`calc(50% - ${half}px)`} ry={`calc(50% - ${half}px)`}
-              fill={fill} stroke={el.strokeColor} strokeWidth={sw}
-              strokeDasharray={dash}
-            />
-          )}
-          {el.shape === "diamond" && (() => {
-            // Computed in a closure so we can reference element.w/h
-            // The SVG is 100%×100% so we use percentage points
-            return (
-              <polygon
-                points="50%,0 100%,50% 50%,100% 0,50%"
-                fill={fill} stroke={el.strokeColor} strokeWidth={sw}
-                strokeDasharray={dash}
-                style={{ vectorEffect: "non-scaling-stroke" }}
-              />
-            );
-          })()}
-        </svg>
-        {el.label && (
-          <div
-            className="absolute inset-0 flex items-center justify-center pointer-events-none"
-            style={{
-              fontSize: el.fontSize ?? 14,
-              color: el.labelColor ?? "#ffffff",
-              padding: "4px 8px",
-              textAlign: "center",
-              wordBreak: "break-word",
-              userSelect: "none",
-            }}
-          >
-            {el.label}
-          </div>
-        )}
+      <div
+        className="w-full h-full"
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          if (onDoubleClick) onDoubleClick();
+        }}
+      >
+        <ShapeSvg el={element as ShapeElement} hideLabel={isEditing} />
       </div>
     );
   }
 
   if (element.type === "linear") {
-    const el = element as LinearElement;
-    const sw = el.strokeWidth;
-    const dash =
-      el.strokeStyle === "dashed" ? `${sw * 4},${sw * 2}` :
-      el.strokeStyle === "dotted" ? `${sw},${sw * 2}` : undefined;
-    const pts = el.points;
-    if (pts.length < 2) return <div className="w-full h-full" />;
-
-    const pathD = pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`).join(" ");
-    const markerId = `arrow-end-${el.id}`;
-    const markerStartId = `arrow-start-${el.id}`;
-
-    // Arrow geometry: angled head
-    const arrowW = sw * 3.5;
-    const arrowH = sw * 3;
-
-    return (
-      <div className="w-full h-full pointer-events-none" style={{ overflow: "visible" }}>
-        <svg
-          width={el.w || 1}
-          height={el.h || 1}
-          style={{ overflow: "visible", position: "absolute", left: 0, top: 0 }}
-        >
-          <defs>
-            {el.endArrowhead === "arrow" && (
-              <marker
-                id={markerId}
-                markerWidth={arrowW} markerHeight={arrowH}
-                refX={arrowW - 0.5} refY={arrowH / 2}
-                orient="auto"
-              >
-                <path
-                  d={`M0,0 L${arrowW},${arrowH/2} L0,${arrowH}`}
-                  fill="none" stroke={el.strokeColor} strokeWidth={sw * 0.85}
-                  strokeLinecap="round" strokeLinejoin="round"
-                />
-              </marker>
-            )}
-            {el.startArrowhead === "arrow" && (
-              <marker
-                id={markerStartId}
-                markerWidth={arrowW} markerHeight={arrowH}
-                refX={0.5} refY={arrowH / 2}
-                orient="auto-start-reverse"
-              >
-                <path
-                  d={`M${arrowW},0 L0,${arrowH/2} L${arrowW},${arrowH}`}
-                  fill="none" stroke={el.strokeColor} strokeWidth={sw * 0.85}
-                  strokeLinecap="round" strokeLinejoin="round"
-                />
-              </marker>
-            )}
-          </defs>
-          <path
-            d={pathD}
-            fill="none"
-            stroke={el.strokeColor}
-            strokeWidth={sw}
-            strokeDasharray={dash}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            markerEnd={el.endArrowhead === "arrow" ? `url(#${markerId})` : undefined}
-            markerStart={el.startArrowhead === "arrow" ? `url(#${markerStartId})` : undefined}
-          />
-        </svg>
-      </div>
-    );
+    return <LinearSvg el={element as LinearElement} />;
   }
 
   return null;
