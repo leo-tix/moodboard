@@ -77,10 +77,31 @@ export async function GET(req: NextRequest) {
     if (similarIds.length === 0) return NextResponse.json({ items: [], hasMore: false });
   }
 
+  // Mots-clés IA pas encore validés (aiSuggestedTags : [{ label, z, … }]) :
+  // Prisma ne sait pas chercher une sous-chaîne dans un tableau JSON, d'où
+  // une pré-requête SQL qui renvoie les ids concernés.
+  let suggestedIds: string[] = [];
+  if (q) {
+    const motif = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    const rows = await db.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT i.id
+      FROM inspirations i
+      WHERE i."userId" = ${userId}
+        AND jsonb_typeof(i."aiSuggestedTags") = 'array'
+        AND EXISTS (
+          SELECT 1 FROM jsonb_array_elements(i."aiSuggestedTags") e
+          WHERE e->>'label' ILIKE ${motif}
+        )
+      LIMIT 2000
+    `);
+    suggestedIds = rows.map((r) => r.id);
+  }
+
   const and: Prisma.InspirationWhereInput[] = [];
   if (q) {
     and.push({
       OR: [
+        ...(suggestedIds.length > 0 ? [{ id: { in: suggestedIds } }] : []),
         { title:       { contains: q, mode: "insensitive" } },
         { author:      { contains: q, mode: "insensitive" } },
         { description: { contains: q, mode: "insensitive" } },
