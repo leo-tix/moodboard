@@ -50,6 +50,10 @@ export async function GET(req: NextRequest) {
   const sortParam = sp.get("sort");
   const sort: Sort = sortParam === "oldest" || sortParam === "title" ? sortParam : "recent";
   const similarTo = sp.get("similarTo")?.trim() ?? "";
+  // « Tous les imports » : inclut aussi les images archivées et celles encore
+  // en triage (non acceptées) — pour retrouver un import récent depuis une
+  // planche sans passer par le triage.
+  const includeAll = sp.get("include") === "all";
 
   // Proximité d'embedding : ids ordonnés, calculés AVANT les autres filtres
   // (qui s'y appliquent ensuite). La jointure `self` exige que l'image de
@@ -93,8 +97,7 @@ export async function GET(req: NextRequest) {
   const where: Prisma.InspirationWhereInput = {
     userId,
     status:     "READY",
-    isArchived: false,
-    isAccepted: true,
+    ...(!includeAll && { isArchived: false, isAccepted: true }),
     ...(and.length > 0 && { AND: and }),
     ...(similarIds && { id: { in: similarIds } }),
     ...(categoryId && { categories: { some: { categoryId } } }),
@@ -121,6 +124,8 @@ export async function GET(req: NextRequest) {
     select: {
       id: true,
       title: true,
+      isArchived: true,
+      isAccepted: true,
       images: {
         where: { isMain: true },
         select: { thumbnailKey: true, storageKey: true, width: true, height: true, isAnimated: true },
@@ -167,6 +172,8 @@ export async function GET(req: NextRequest) {
       width: r.images[0]?.width ?? null,
       height: r.images[0]?.height ?? null,
       isAnimated: r.images[0]?.isAnimated ?? false,
+      // Provenance hors bibliothèque, signalée par une pastille dans le panneau.
+      etat: r.isArchived ? "archive" : !r.isAccepted ? "triage" : undefined,
     })),
     hasMore,
   });

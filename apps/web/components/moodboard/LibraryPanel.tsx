@@ -16,6 +16,8 @@ interface LibraryItem {
   width: number | null;
   height: number | null;
   isAnimated?: boolean;
+  /** Hors bibliothèque (filtre « Tous les imports ») : archivée ou en triage. */
+  etat?: "archive" | "triage";
 }
 
 interface Category {
@@ -138,6 +140,7 @@ export function LibraryPanel({
   const [activeCat,    setActiveCat]    = useState<string>("");
   const [sort,         setSort]         = useState<Sort>("recent");
   const [hideOnBoard,  setHideOnBoard]  = useState(false);
+  const [includeAll,   setIncludeAll]   = useState(false);
   const [cols,         setCols]         = useState<number>(readCols);
   // Panneau monté côté client seulement (ouvert par l'utilisateur) : lecture
   // directe du media query, figée pour la durée du montage.
@@ -209,8 +212,9 @@ export function LibraryPanel({
     if (yearTo)            params.set("yearTo", yearTo);
     if (activeColor)       params.set("color", activeColor);
     if (similarTo)         params.set("similarTo", similarTo.id);
+    if (includeAll)        params.set("include", "all");
     return params.toString();
-  }, [debouncedQ, activeCat, activeTags, yearFrom, yearTo, activeColor, sort, similarTo]);
+  }, [debouncedQ, activeCat, activeTags, yearFrom, yearTo, activeColor, sort, similarTo, includeAll]);
 
   // Résultats rattachés à la clé qui les a produits : « chargement » se
   // déduit d'un décalage de clé, sans setState synchrone dans l'effet.
@@ -588,6 +592,13 @@ export function LibraryPanel({
               {s.label}
             </button>
           ))}
+          <button
+            onClick={() => setIncludeAll((v) => !v)}
+            className={chip(includeAll)}
+            title="Inclure les images en triage et archivées"
+          >
+            + Triage & archives
+          </button>
           {onBoard && (
             <button onClick={() => setHideOnBoard((v) => !v)} className={chip(hideOnBoard)} title="Masquer les images déjà sur la planche">
               Non posées
@@ -791,6 +802,11 @@ export function LibraryPanel({
                         draggable={false}
                         className={`absolute inset-0 w-full h-full object-cover ${isOnBoard && !isSelected ? "opacity-60" : ""}`}
                       />
+                      {item.etat && (
+                        <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded text-[9px] font-medium uppercase tracking-wide bg-black/65 text-white/90 pointer-events-none">
+                          {item.etat === "archive" ? "Archivée" : "Triage"}
+                        </span>
+                      )}
 
                       {/* Case de sélection : visible en mode sélection, au survol sinon */}
                       {!replaceTarget && (
