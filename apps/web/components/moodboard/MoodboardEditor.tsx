@@ -9,7 +9,7 @@ import {
 } from "react";
 import { Rnd } from "react-rnd";
 import { useRouter } from "next/navigation";
-import { Images, ArrowLeft, Mic, Orbit, MessageSquare, Check, AlertTriangle, WifiOff, History, ImageOff, PenTool, Loader2, Maximize } from "lucide-react";
+import { Images, ArrowLeft, Mic, Orbit, MessageSquare, Check, AlertTriangle, WifiOff, History, ImageOff, PenTool, Loader2, Maximize, ImagePlus } from "lucide-react";
 import { getImageUrl, getThumbnailUrl } from "@/lib/storage/urls";
 import type {
   MoodboardData,
@@ -3472,7 +3472,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         style={{ touchAction: "pan-x" }}
       >
         <button
-          onClick={() => router.push("/moodboards")}
+          onClick={() => router.push(initialData.folderId ? `/moodboards?folder=${encodeURIComponent(initialData.folderId)}` : "/moodboards")}
           className={`${TOPBAR_BTN} text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]`}
           title="Retour aux planches"
           aria-label="Retour aux planches"
@@ -3552,6 +3552,15 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           aria-label="Enregistrer un mémo audio"
         >
           <Mic size={15} strokeWidth={1.75} /> <span className="hidden lg:inline">Mémo</span>
+        </button>
+
+        <button
+          onClick={() => openPhotoPicker()}
+          className={`${TOPBAR_BTN} hidden md:flex text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]`}
+          title="Ajouter des photos depuis l'appareil"
+          aria-label="Ajouter des photos depuis l'appareil"
+        >
+          <ImagePlus size={15} strokeWidth={1.75} /> <span className="hidden xl:inline">Photo</span>
         </button>
 
         <div className="hidden md:block w-px h-4 bg-[var(--border-subtle)] flex-shrink-0" />
@@ -3666,6 +3675,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           onOpenCloud={() => setNuageOuvert(true)}
           onPrefetchCloud={() => setNuagePrecharge(true)}
           onRecordMemo={() => setShowAudioRecorder(true)}
+          onAddPhoto={() => openPhotoPicker()}
           drawingMode={drawingMode}
           onToggleDrawing={() => setDrawingMode((v) => !v)}
         />

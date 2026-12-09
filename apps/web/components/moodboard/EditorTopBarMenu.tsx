@@ -8,7 +8,7 @@
 
 import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Download, Mic, MoreHorizontal, Orbit, Palette, PenTool } from "lucide-react";
+import { Download, ImagePlus, Mic, MoreHorizontal, Orbit, Palette, PenTool } from "lucide-react";
 
 const EDGE = 8;
 
@@ -22,6 +22,7 @@ export function EditorTopBarMenu({
   onOpenCloud,
   onPrefetchCloud,
   onRecordMemo,
+  onAddPhoto,
   drawingMode,
   onToggleDrawing,
 }: {
@@ -34,6 +35,8 @@ export function EditorTopBarMenu({
   onOpenCloud: () => void;
   onPrefetchCloud: () => void;
   onRecordMemo: () => void;
+  /** Importer des photos de l'appareil (photothèque / appareil photo). */
+  onAddPhoto?: () => void;
   /** Mode dessin (appareils tactiles) — affiché dans le menu sous sm seulement. */
   drawingMode?: boolean;
   onToggleDrawing?: () => void;
@@ -106,6 +109,11 @@ export function EditorTopBarMenu({
           <button role="menuitem" className={item} onClick={() => { close(); onRecordMemo(); }}>
             <Mic size={16} strokeWidth={1.75} /> Enregistrer un mémo audio
           </button>
+          {onAddPhoto && (
+            <button role="menuitem" className={item} onClick={() => { close(); onAddPhoto(); }}>
+              <ImagePlus size={16} strokeWidth={1.75} /> Ajouter une photo de l'appareil
+            </button>
+          )}
           {onToggleDrawing && (
             <button role="menuitemcheckbox" aria-checked={!!drawingMode} className={`${item} sm:hidden`} onClick={() => { close(); onToggleDrawing(); }}>
               <PenTool size={16} strokeWidth={1.75} /> {drawingMode ? "Quitter le mode dessin" : "Mode dessin"}
