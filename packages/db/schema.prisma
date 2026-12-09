@@ -991,17 +991,31 @@ model Moodboard {
   @@map("moodboards")
 }
 
+// Dossier de planches — arborescence « façon Finder » (sous-dossiers via parentId).
+//
+// parentId null = dossier à la racine. onDelete: Cascade sur la relation
+// parent : l'API DELETE remonte TOUJOURS le contenu (sous-dossiers + planches)
+// vers le parent avant de supprimer, la cascade n'est donc qu'un filet de
+// sécurité qui garantit l'invariant « pas de dossier orphelin » (SetNull
+// promouvrait silencieusement tout un sous-arbre à la racine). Les planches ne
+// sont jamais supprimées par cascade : Moodboard.folderId reste en SetNull.
+// Les cycles (dossier déplacé dans son propre descendant) sont refusés côté
+// client ET serveur (lib/moodboard/folderTree.ts).
 model MoodboardFolder {
-  id         String      @id @default(cuid())
+  id         String            @id @default(cuid())
   userId     String
-  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
   name       String
-  order      Int         @default(0)
-  createdAt  DateTime    @default(now())
-  updatedAt  DateTime    @updatedAt
+  order      Int               @default(0)
+  parentId   String?
+  parent     MoodboardFolder?  @relation("MoodboardFolderTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children   MoodboardFolder[] @relation("MoodboardFolderTree")
+  createdAt  DateTime          @default(now())
+  updatedAt  DateTime          @updatedAt
   moodboards Moodboard[]
 
   @@index([userId])
+  @@index([parentId])
   @@map("moodboard_folders")
 }
 
