@@ -42,7 +42,16 @@ export type ImageElement = CanvasElementBase & {
   objectFit?: "cover" | "contain"; // default "cover"
   aspectRatio?: number; // naturalWidth / naturalHeight, used for lockAspectRatio
   isAnimated?: boolean; // true → use <img> instead of Next.js <Image>
+  /**
+   * Recadrage (optionnel) : zone VISIBLE de l'image source, normalisée 0–1.
+   * x/y/w/h de l'élément = cette zone sur la planche. Prime sur objectFit
+   * (rendu « cover » de la zone). Voir lib/moodboard/imageCrop.ts.
+   */
+  crop?: ImageCrop;
 };
+
+/** Zone d'une image source, normalisée 0–1 (voir ImageElement.crop). */
+export type ImageCrop = { x: number; y: number; w: number; h: number };
 
 export type TextElement = CanvasElementBase & {
   type: "text";

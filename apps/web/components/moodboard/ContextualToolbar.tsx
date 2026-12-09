@@ -7,7 +7,9 @@ import {
   AlignStartVertical, AlignCenterVertical, AlignEndVertical,
   AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal,
   AlignLeft, AlignCenter, AlignRight, ArrowLeft, ArrowRight,
+  Crop, RotateCcw,
 } from "lucide-react";
+import { getImageCrop } from "@/lib/moodboard/imageCrop";
 import type {
   CanvasElement,
   ImageElement,
@@ -40,6 +42,10 @@ interface Props {
    * simple recadrage vertical contre le bord haut.
    */
   flipBelowOffset?: number;
+  /** Image seule : entrer en mode recadrage. */
+  onCropImage?: (id: string) => void;
+  /** Image recadrée : retirer le recadrage (image entière). */
+  onResetImageCrop?: (id: string) => void;
 }
 
 // ── Recadrage dans la zone visible ──────────────────────────────────────────
@@ -416,6 +422,8 @@ export function ContextualToolbar({
   posY,
   isTouchDevice = false,
   flipBelowOffset,
+  onCropImage,
+  onResetImageCrop,
 }: Props) {
   // Hooks avant tout retour anticipé (règles des hooks).
   const rootRef = useRef<HTMLDivElement>(null);
@@ -611,25 +619,45 @@ export function ContextualToolbar({
       {single && (
         <>
           {/* Image */}
-          {single.type === "image" && (
-            <>
-              <ToolBtn
-                title="Couvrir (rogner pour remplir)"
-                active={(single as ImageElement).objectFit !== "contain"}
-                onClick={() => upd(single.id, { objectFit: "cover" })}
-              >
-                Cover
-              </ToolBtn>
-              <ToolBtn
-                title="Adapter (afficher entièrement)"
-                active={(single as ImageElement).objectFit === "contain"}
-                onClick={() => upd(single.id, { objectFit: "contain" })}
-              >
-                Fit
-              </ToolBtn>
-              <Sep />
-            </>
-          )}
+          {single.type === "image" && (() => {
+            // Le recadrage prime sur Cover/Fit : choisir l'un des deux retire
+            // le recadrage (annulable).
+            const cropped = !!getImageCrop(single as ImageElement);
+            return (
+              <>
+                {onCropImage && (
+                  <ToolBtn
+                    title="Recadrer (double-clic sur l'image)"
+                    active={cropped}
+                    onClick={() => { if (!single.locked) onCropImage(single.id); }}
+                  >
+                    <Crop size={13} strokeWidth={1.75} />
+                  </ToolBtn>
+                )}
+                {cropped && onResetImageCrop && (
+                  <ToolBtn title="Réinitialiser le recadrage" onClick={() => onResetImageCrop(single.id)}>
+                    <RotateCcw size={13} strokeWidth={1.75} />
+                  </ToolBtn>
+                )}
+                {onCropImage && <Sep />}
+                <ToolBtn
+                  title="Couvrir (rogner pour remplir)"
+                  active={!cropped && (single as ImageElement).objectFit !== "contain"}
+                  onClick={() => upd(single.id, { objectFit: "cover", crop: undefined })}
+                >
+                  Cover
+                </ToolBtn>
+                <ToolBtn
+                  title="Adapter (afficher entièrement)"
+                  active={!cropped && (single as ImageElement).objectFit === "contain"}
+                  onClick={() => upd(single.id, { objectFit: "contain", crop: undefined })}
+                >
+                  Fit
+                </ToolBtn>
+                <Sep />
+              </>
+            );
+          })()}
 
           {/* Text */}
           {single.type === "text" && (
