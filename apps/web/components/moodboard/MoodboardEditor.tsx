@@ -38,6 +38,15 @@ import { CommentsLayer, type CommentsLayerHandle } from "@/components/moodboard/
 import { CommentsPanel } from "@/components/moodboard/comments/CommentsPanel";
 import { useMoodboardComments } from "@/components/moodboard/comments/useComments";
 import { useBoardSync, readLocalBackup, clearLocalBackup, type LocalBackup, type SyncStatus } from "@/components/moodboard/useBoardSync";
+import {
+  computeFitView,
+  isDoubleTap,
+  primeVirtualKeyboard,
+  useCanvasPageLock,
+  useKeepEditableAboveKeyboard,
+  type TapRecord,
+} from "@/components/moodboard/mobile/useMobileCanvas";
+import { KeyboardDoneButton } from "@/components/moodboard/mobile/KeyboardDoneButton";
 
 interface Props {
   initialData: MoodboardData;
@@ -279,6 +288,15 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   const multiTapRef = useRef<{ count: number; startTime: number; didMove: boolean } | null>(null);
   // Vrai dès qu'un 2ᵉ doigt s'est posé pendant le geste en cours.
   const multiGestureRef = useRef(false);
+  // ── Téléphone : double-tap, édition au doigt, ajout de photos ──
+  const touchHitIdRef      = useRef<string | null>(null);   // élément sous le doigt au touchstart
+  const lastTapRef         = useRef<TapRecord | null>(null); // dernier tap franc (double-tap)
+  const touchInEditableRef = useRef(false);                  // geste dans le champ en cours d'édition
+  const longPressFiredRef  = useRef(false);                  // l'appui long a déjà agi (menu / sélection)
+  const contextMenuCanvasPosRef = useRef<{ x: number; y: number } | null>(null);
+  const photoInputRef      = useRef<HTMLInputElement | null>(null);
+  const photoTargetPosRef  = useRef<{ x: number; y: number } | null>(null);
+  const doubleTapZoomRef   = useRef<(vx: number, vy: number) => void>(() => {});
 
   // ── Smooth zoom (rAF lerp) ──
   // zoomTargetRef / panTargetRef hold the *desired* state.
@@ -650,6 +668,11 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     const MENU_H = 340;
     const x = Math.max(4, Math.min(clientX - r.left, r.width - MENU_W - 4));
     const y = Math.max(4, Math.min(clientY - r.top, r.height - MENU_H - 4));
+    // Point visé, en unités canvas : « Ajouter un texte / une photo ici ».
+    contextMenuCanvasPosRef.current = {
+      x: (clientX - r.left - panRef.current.x) / zoomRef.current,
+      y: (clientY - r.top - panRef.current.y) / zoomRef.current,
+    };
     setContextMenu({ x, y });
   }, []);
 
@@ -683,8 +706,10 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   // ── Zoom-to-fit on first load ──
   // Give the browser one frame to measure the viewport before computing the fit.
   // If the canvas is empty the call is a no-op (zoomToFit guards against 0 elements).
+  // Cadrage immédiat (sans animation depuis 100 %) : sur téléphone, la planche
+  // apparaît directement cadrée sur tout son contenu.
   useEffect(() => {
-    const t = setTimeout(() => zoomToFit(), 80);
+    const t = setTimeout(() => zoomToFit(undefined, { instant: true }), 80);
     return () => clearTimeout(t);
     // zoomToFit is stable (useCallback with stable deps) — intentional empty dep array.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -720,6 +745,19 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
       // Close context menu on any new touch outside the menu
       const target = e.target as HTMLElement;
       if (!target.closest('[data-role="context-menu"]')) setContextMenu(null);
+      touchInEditableRef.current = false;
+
+      // Doigt posé dans le champ en cours d'édition (mémo, texte) : geste natif
+      // (placer le curseur, sélectionner), ni pan ni menu contextuel.
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        e.touches.length === 1 && activeEl && activeEl !== document.body &&
+        (activeEl.isContentEditable || activeEl.tagName === "TEXTAREA") && activeEl.contains(target)
+      ) {
+        touchInEditableRef.current = true;
+        touchStartedOnElementRef.current = true;
+        return;
+      }
 
       // Toolbar buttons and any interface control laid over the canvas (zoom,
       // context menu, comment pins, panels): let React handlers run untouched.
@@ -850,6 +888,15 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
       // ── 1-finger ──
       if (e.touches.length === 1) {
+        // Toucher la planche hors du champ en cours d'édition termine la saisie
+        // (le preventDefault ci-dessous empêche le navigateur de retirer le
+        // focus lui-même, contrairement au clic souris).
+        if (
+          activeEl && activeEl !== document.body && viewport.contains(activeEl) &&
+          (activeEl.isContentEditable || activeEl.tagName === "TEXTAREA" || activeEl.tagName === "INPUT")
+        ) {
+          activeEl.blur();
+        }
         pinchRef.current = null;
         touchDidPanRef.current = false;
         const touch = e.touches[0];
@@ -868,6 +915,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         const hitEl = sorted.find(
           (el) => canvasX >= el.x && canvasX <= el.x + el.w && canvasY >= el.y && canvasY <= el.y + el.h
         );
+        touchHitIdRef.current = hitEl?.id ?? null;
+        longPressFiredRef.current = false;
 
         if (!hitEl) {
           // ── Empty canvas — route by active tool ──
@@ -913,6 +962,10 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           longPressTimerRef.current = setTimeout(() => {
             longPressTimerRef.current = null;
             if (!longPressPosRef.current) return; // cancelled (finger moved > 10px)
+            // Appui long sans glisser : si le doigt se relève sur place, le menu
+            // contextuel de la planche s'ouvre (voir onTouchEnd) ; s'il glisse,
+            // c'est un rectangle de sélection.
+            longPressFiredRef.current = true;
             touchPanRef.current = null; // stop panning, switch to rubber band
             touchRubberBandRef.current = true;
             const r = viewport.getBoundingClientRect();
@@ -952,6 +1005,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
               setSelectedIds([hitEl.id]);
             }
             touchPanRef.current = null; // don't pan after menu appears
+            longPressFiredRef.current = true;
             void r;
             openContextMenuAt(clientX, clientY);
             if (typeof navigator !== "undefined" && navigator.vibrate) navigator.vibrate(8);
@@ -962,6 +1016,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     };
 
     const onTouchMove = (e: TouchEvent) => {
+      // Sélection de texte / déplacement du curseur dans le champ édité.
+      if (touchInEditableRef.current && e.touches.length === 1) return;
       e.preventDefault();
 
       // Drawing mode: allow 1-finger pan and 2-finger pinch/pan
@@ -1093,6 +1149,13 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     };
 
     const onTouchEnd = (e: TouchEvent) => {
+      if (touchInEditableRef.current) {
+        if (e.touches.length === 0) {
+          touchInEditableRef.current = false;
+          touchStartedOnElementRef.current = false;
+        }
+        return;
+      }
       // Fin d'un pinch : on synchronise enfin l'état React (zoom affiché,
       // échelle react-rnd) une seule fois.
       if (pinchRef.current && e.touches.length < 2) {
@@ -1185,6 +1248,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         const vy = t.clientY - r.top;
         const cx = (vx - panRef.current.x) / zoomRef.current;
         const cy = (vy - panRef.current.y) / zoomRef.current;
+        // Ouvre le clavier iOS pendant le geste (le champ n'existe pas encore).
+        primeVirtualKeyboard();
         placeTextAtRef.current(cx, cy);
         clearLongPress();
         touchPanRef.current = null;
@@ -1231,12 +1296,69 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         return;
       }
 
+      // ── Double-tap (téléphone / tablette) ──
+      //   sur le vide        → zoom avant ×2 sous le doigt, ou « tout afficher »
+      //                        si l'on est déjà zoomé ;
+      //   sur un texte       → édition (clavier ouvert pendant le geste) ;
+      //   sur un mémo        → édition de son contenu.
+      const lifted = e.changedTouches[0];
+      if (
+        e.type === "touchend" && e.touches.length === 0 && lifted &&
+        !touchDidPanRef.current && !touchRubberBandRef.current && !longPressFiredRef.current &&
+        activeToolRef.current === "select"
+      ) {
+        const tap: TapRecord = { t: Date.now(), x: lifted.clientX, y: lifted.clientY, id: touchHitIdRef.current };
+        if (isDoubleTap(lastTapRef.current, tap)) {
+          lastTapRef.current = null;
+          const hit = tap.id ? elementsRef.current.find((el) => el.id === tap.id) : undefined;
+          if (!tap.id) {
+            const r = viewport.getBoundingClientRect();
+            doubleTapZoomRef.current(tap.x - r.left, tap.y - r.top);
+          } else if (hit && !hit.locked && hit.type === "text") {
+            primeVirtualKeyboard();
+            selectedIdsRef.current = [hit.id];
+            setSelectedIds([hit.id]);
+            setTextEditingId(hit.id);
+            textEditingIdRef.current = hit.id;
+          } else if (hit && !hit.locked && hit.type === "sticky") {
+            const ce = (e.target as HTMLElement | null)?.closest(".canvas-item")
+              ?.querySelector<HTMLElement>('[contenteditable="true"]');
+            if (ce) {
+              ce.focus({ preventScroll: true });
+              const range = document.createRange();
+              range.selectNodeContents(ce);
+              range.collapse(false);
+              const sel = window.getSelection();
+              sel?.removeAllRanges();
+              sel?.addRange(range);
+            }
+          }
+          clearTouchRubberBand();
+          touchPanRef.current = null;
+          pinchRef.current = null;
+          touchDidPanRef.current = false;
+          touchStartedOnElementRef.current = false;
+          clearLongPress();
+          return;
+        }
+        lastTapRef.current = tap;
+      } else if (e.touches.length === 0) {
+        lastTapRef.current = null;
+      }
+
       // Finalise rubber band: select elements that intersect the rect
       if (touchRubberBandRef.current && touchRubberBandRectRef.current) {
         const { sx, sy, ex, ey } = touchRubberBandRectRef.current;
         const minVX = Math.min(sx, ex), maxVX = Math.max(sx, ex);
         const minVY = Math.min(sy, ey), maxVY = Math.max(sy, ey);
-        if (maxVX - minVX > 4 || maxVY - minVY > 4) {
+        if (maxVX - minVX <= 4 && maxVY - minVY <= 4) {
+          // Appui long relâché sur place → menu contextuel de la planche
+          // (coller, ajouter une photo / un texte ici, tout afficher…).
+          const r = viewport.getBoundingClientRect();
+          selectedIdsRef.current = [];
+          setSelectedIds([]);
+          openContextMenuAt(sx + r.left, sy + r.top);
+        } else {
           const minCX = (minVX - panRef.current.x) / zoomRef.current;
           const maxCX = (maxVX - panRef.current.x) / zoomRef.current;
           const minCY = (minVY - panRef.current.y) / zoomRef.current;
@@ -1398,32 +1520,58 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
   }, [updateElements]);
 
   // ── Zoom-to-fit helper ──
-  const zoomToFit = useCallback((targetIds?: string[]) => {
+  const zoomToFit = useCallback((targetIds?: string[], opts?: { instant?: boolean }) => {
     const vp = viewportRef.current;
     if (!vp) return;
     const { width, height } = vp.getBoundingClientRect();
-    const targets = targetIds && targetIds.length > 0
+    const isSelection = !!targetIds && targetIds.length > 0;
+    const targets = isSelection
       ? elementsRef.current.filter((el) => targetIds.includes(el.id))
       : elementsRef.current;
-    if (targets.length === 0) return;
-    const minX = Math.min(...targets.map((el) => el.x));
-    const minY = Math.min(...targets.map((el) => el.y));
-    const maxX = Math.max(...targets.map((el) => el.x + el.w));
-    const maxY = Math.max(...targets.map((el) => el.y + el.h));
-    const bw = maxX - minX;
-    const bh = maxY - minY;
-    const PAD = 80;
-    const newZoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN,
-      Math.min((width - PAD * 2) / Math.max(1, bw), (height - PAD * 2) / Math.max(1, bh))
-    ));
-    const newPan = {
-      x: (width  - bw * newZoom) / 2 - minX * newZoom,
-      y: (height - bh * newZoom) / 2 - minY * newZoom,
-    };
-    zoomTargetRef.current = newZoom;
-    panTargetRef.current  = newPan;
+    // Marge adaptée à l'écran (cf. computeFitView). « Tout afficher » ne
+    // grossit jamais au-delà de 100 % : une planche presque vide ne doit pas
+    // s'ouvrir zoomée à 500 % sur un téléphone.
+    const fit = computeFitView(targets, width, height, {
+      zoomMin: ZOOM_MIN,
+      zoomMax: isSelection ? ZOOM_MAX : 1,
+    });
+    if (!fit) return;
+    zoomTargetRef.current = fit.zoom;
+    panTargetRef.current  = fit.pan;
+    if (opts?.instant) {
+      if (zoomRafRef.current !== null) { cancelAnimationFrame(zoomRafRef.current); zoomRafRef.current = null; }
+      zoomRef.current = fit.zoom;
+      panRef.current  = { ...fit.pan };
+      applyViewTransformRef.current(fit.pan.x, fit.pan.y, fit.zoom);
+      setDisplayZoom(fit.zoom);
+      setRndScale(fit.zoom);
+      return;
+    }
     kickZoomAnimation();
   }, [kickZoomAnimation]);
+
+  // Double-tap sur le vide : zoom ×2 sous le doigt, ou retour à « tout
+  // afficher » quand on est déjà nettement plus zoomé que le cadrage global.
+  useEffect(() => {
+    doubleTapZoomRef.current = (vx: number, vy: number) => {
+      const vp = viewportRef.current;
+      if (!vp) return;
+      const { width, height } = vp.getBoundingClientRect();
+      const fit = computeFitView(elementsRef.current, width, height, { zoomMin: ZOOM_MIN, zoomMax: 1 });
+      if (fit && zoomRef.current > fit.zoom * 1.25) zoomToFit();
+      else applyZoom(Math.min(ZOOM_MAX, Math.max(zoomRef.current * 2, (fit?.zoom ?? 0.5) * 2)), vx, vy);
+    };
+  }, [zoomToFit, applyZoom]);
+
+  // ── Téléphone : page figée, clavier virtuel ──
+  useCanvasPageLock();
+  // Translate la vue (px écran) pour garder le champ édité au-dessus du clavier.
+  const panViewBy = useCallback((dx: number, dy: number) => {
+    panTargetRef.current = { x: panRef.current.x + dx, y: panRef.current.y + dy };
+    zoomTargetRef.current = zoomRef.current;
+    kickZoomAnimation();
+  }, [kickZoomAnimation]);
+  useKeepEditableAboveKeyboard(viewportRef, panViewBy);
 
   /** Recentre la vue sur l'ancre d'un commentaire (bouton « cible » du panneau). */
   const focusPin = useCallback((x: number, y: number) => {
@@ -2819,6 +2967,52 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     [updateElements, snap]
   );
 
+  // ── Photos de l'appareil (téléphone : photothèque / appareil photo) ──
+  // input file accept="image/*" : iOS et Android proposent eux-mêmes
+  // « Photothèque », « Prendre une photo » et « Fichiers ». `pos` = point
+  // visé en unités canvas (menu contextuel), sinon centre de la vue.
+  const openPhotoPicker = useCallback((pos?: { x: number; y: number } | null) => {
+    photoTargetPosRef.current = pos ?? null;
+    photoInputRef.current?.click();
+  }, []);
+
+  const handlePhotoInput = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []).filter((f) => !f.type || f.type.startsWith("image/"));
+    e.target.value = ""; // même photo choisie deux fois de suite → nouvel événement
+    if (files.length === 0) return;
+    const target = photoTargetPosRef.current;
+    photoTargetPosRef.current = null;
+    const c = getViewportCenter();
+    const pos = target ?? { x: c.x - 160, y: c.y - 110 };
+    setUploading(true);
+    try {
+      const results = await Promise.allSettled(files.map((f, i) => uploadFile(f, pos.x, pos.y, i)));
+      if (results.some((r) => r.status === "rejected")) setRemoteNotice("Une image n'a pas pu être importée");
+    } finally {
+      setUploading(false);
+    }
+  }, [uploadFile, getViewportCenter]);
+
+  // Entrées « ajouter ici » / « tout sélectionner » du menu contextuel de la
+  // planche (appui long sur le vide au doigt, clic droit à la souris).
+  const menuAddPhotoHere = useCallback(() => {
+    openPhotoPicker(contextMenuCanvasPosRef.current);
+    setContextMenu(null);
+  }, [openPhotoPicker]);
+  const menuAddTextHere = useCallback(() => {
+    const p = contextMenuCanvasPosRef.current;
+    setContextMenu(null);
+    if (!p) return;
+    if (isTouchDevice) primeVirtualKeyboard();
+    placeTextAt(p.x, p.y);
+  }, [isTouchDevice, placeTextAt]);
+  const menuSelectAll = useCallback(() => {
+    const ids = elementsRef.current.map((el) => el.id);
+    selectedIdsRef.current = ids;
+    setSelectedIds(ids);
+    setContextMenu(null);
+  }, []);
+
   // ── Paste Ctrl+V ──
   useEffect(() => {
     const handler = async (e: ClipboardEvent) => {
@@ -3070,6 +3264,22 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     // tient compte de la barre d'URL mobile (dvh) et des zones de sécurité.
     <div className="h-full flex flex-col bg-[var(--bg-base)] overflow-hidden">
 
+      {/* Photos de l'appareil — ouvert par openPhotoPicker (menu contextuel,
+          barre d'outils). */}
+      <input
+        ref={photoInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        className="hidden"
+        aria-hidden
+        tabIndex={-1}
+        onChange={handlePhotoInput}
+      />
+
+      {/* « OK » au-dessus du clavier virtuel pendant l'édition d'un texte / mémo. */}
+      <KeyboardDoneButton containerRef={viewportRef} enabled={isTouchDevice} />
+
       {/* ── Notification ponctuelle (conflit fusionné, import en échec…) ── */}
       {remoteNotice && (
         <div
@@ -3318,7 +3528,9 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           // 160). Sans contexte d'empilement propre, ces valeurs concurrencent
           // celles de la page et passent par-dessus les fenêtres modales —
           // les pastilles s'affichaient ainsi au-dessus du panneau Partage.
-          style={{ ...gridStyle, touchAction: "none", isolation: "isolate" }}
+          // WebkitTouchCallout : pas de menu natif iOS (« Copier », aperçu
+          // d'image) à l'appui long — il sert au menu contextuel de l'éditeur.
+          style={{ ...gridStyle, touchAction: "none", isolation: "isolate", WebkitTouchCallout: "none", overscrollBehavior: "none" }}
           onMouseDown={handleViewportMouseDown}
           onDragOver={handleDragOver}
           onDrop={handleDrop}
@@ -3521,7 +3733,9 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                         // (measureSpanRef is mounted first because it appears earlier in JSX.)
                         autoSizeTextarea(el);
                         // Reliable focus: ref callback fires synchronously after DOM insertion.
-                        el.focus();
+                        // preventScroll : sinon le navigateur fait défiler le
+                        // viewport overflow:hidden et le canvas « saute » (iOS).
+                        el.focus({ preventScroll: true });
                         el.setSelectionRange(el.value.length, el.value.length);
                       }
                     }}
@@ -3959,9 +4173,26 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                   </>
                 )}
                 {selEls.length === 0 && (
-                  <button className={item} onClick={() => { zoomToFit(); setContextMenu(null); }}>
-                    <span>Tout afficher</span><kbd className={kbd}>F</kbd>
-                  </button>
+                  <>
+                    {/* Ajouts au point visé — surtout utiles au doigt (appui long). */}
+                    <button className={item} onClick={menuAddPhotoHere}>
+                      <span>Ajouter une photo…</span>
+                    </button>
+                    <button className={item} onClick={menuAddTextHere}>
+                      <span>Ajouter un texte ici</span><kbd className={kbd}>T</kbd>
+                    </button>
+                    {elements.length > 0 && (
+                      <>
+                        {sep}
+                        <button className={item} onClick={menuSelectAll}>
+                          <span>Tout sélectionner</span><kbd className={kbd}>{mod}A</kbd>
+                        </button>
+                        <button className={item} onClick={() => { zoomToFit(); setContextMenu(null); }}>
+                          <span>Tout afficher</span><kbd className={kbd}>F</kbd>
+                        </button>
+                      </>
+                    )}
+                  </>
                 )}
               </div>
             );
@@ -4418,6 +4649,9 @@ function CanvasItem({
       // Espace maintenu = déplacement de la vue : l'élément ne doit pas bouger
       // en même temps ; idem avec un outil de création actif.
       disableDragging={!!element.locked || !!forceDragDisabled || spaceHeld || passThrough}
+      // Mémo en cours d'édition : le doigt / la souris place le curseur dans
+      // le texte au lieu de déplacer l'élément.
+      cancel='[contenteditable="true"]:focus'
       className="canvas-item group"
     >
       <ElementContent element={element} selected={selected} onChange={onChange} zoom={zoom} isVisible={isVisible} isEditing={isEditing} onDoubleClick={onDoubleClick} />
@@ -5131,7 +5365,7 @@ function GroupResizeOverlay({
       style={{ left: gx, top: gy, width: gw, height: gh, zIndex: 99998,
                border: `${1 / zoom}px dashed rgba(255,255,255,0.35)` }}
     >
-      {handles.map(({ dir, cx, cy, cursor }) => (
+      {touchHandles(handles, gw * zoom, gh * zoom, isTouchDevice).map(({ dir, cx, cy, cursor, hit }) => (
         <div
           key={dir}
           data-role="resize-handle"
@@ -5149,8 +5383,51 @@ function GroupResizeOverlay({
           }}
           onMouseDown={(e) => onHandleMouseDown(dir, e)}
           onTouchStart={(e) => onHandleTouchStart(dir, e)}
-        />
+        >
+          {/* Zone de saisie au doigt, invisible, plus grande que la poignée
+              (taille en px écran, indépendante du zoom). */}
+          {hit > 0 && (
+            <span
+              aria-hidden
+              style={{
+                position: "absolute",
+                left: "50%",
+                top: "50%",
+                width: hit / zoom,
+                height: hit / zoom,
+                transform: "translate(-50%, -50%)",
+                borderRadius: "50%",
+                touchAction: "none",
+              }}
+            />
+          )}
+        </div>
       ))}
     </div>
   );
+}
+
+/**
+ * Poignées de redimensionnement au doigt : zone de saisie de 44 px écran
+ * (recommandation iOS / Android), réduite sur un petit élément pour qu'il
+ * reste un centre saisissable pour le déplacer ; poignées latérales masquées
+ * quand l'élément est trop petit à l'écran (elles recouvriraient les coins) ;
+ * coins rendus en dernier, donc au-dessus des côtés en cas de chevauchement.
+ * Ne touche qu'à la logique de saisie — l'apparence reste celle de la poignée.
+ */
+function touchHandles<H extends { dir: string }>(
+  handles: H[],
+  screenW: number,
+  screenH: number,
+  isTouch: boolean,
+): Array<H & { hit: number }> {
+  if (!isTouch) return handles.map((h) => ({ ...h, hit: 0 }));
+  const TARGET = 44;
+  const minSide = Math.min(screenW, screenH);
+  const hit = Math.max(20, Math.min(TARGET, minSide * 0.5));
+  const showSides = minSide >= TARGET * 3;
+  return handles
+    .filter((h) => h.dir.length === 2 || showSides)
+    .sort((a, b) => a.dir.length - b.dir.length)
+    .map((h) => ({ ...h, hit }));
 }
