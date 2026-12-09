@@ -145,9 +145,10 @@ function PlatformCard({
 
       {platform === "instagram" && (
         <p className="mt-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-          Synchronisé automatiquement par l&apos;extension Chrome (v1.3+) : reste connecté à
-          instagram.com dans Chrome, la session est renvoyée dès qu&apos;elle change et au moins
-          une fois par jour. Le collage manuel ci-dessous reste possible en secours.
+          Synchronisé automatiquement par l&apos;extension Chrome (v1.4+) : choisis dans son popup
+          le compte d&apos;import (idéalement un compte secondaire). Seule sa session est envoyée,
+          à chaque fois qu&apos;il est actif dans Chrome ; une notification rappelle de basculer
+          dessus quand elle date. Le collage manuel ci-dessous reste possible en secours.
         </p>
       )}
 

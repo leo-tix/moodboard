@@ -1,4 +1,4 @@
 {
-  "version": "1.3.0",
-  "notes": "Import Instagram : la session instagram.com de Chrome est synchronisée automatiquement avec le serveur (plus de cookies à recoller)"
+  "version": "1.4.0",
+  "notes": "Import Instagram : choisis un compte d'import dans le popup ; seule sa session est envoyée au serveur, avec un rappel quand elle doit être rafraîchie"
 }

@@ -118,12 +118,15 @@ updateOpenExtBtn.addEventListener('click', () => {
 });
 
 // ── Synchro des cookies Instagram ────────────────────────────────────────────
-// Statut de la synchro faite par background.js (syncInstagramCookies) : la
+// Compte d'import (verrou, voir background.js) + statut de la synchro. La
 // ligne n'apparaît qu'avec un token, et reste cachée pour un compte non-admin
 // (403 → la fonctionnalité ne le concerne pas).
-const igRow     = document.getElementById('igRow');
-const igStatus  = document.getElementById('igStatus');
-const igSyncBtn = document.getElementById('igSync');
+const igRow       = document.getElementById('igRow');
+const igStatus    = document.getElementById('igStatus');
+const igPrimary   = document.getElementById('igPrimary');
+const igSecondary = document.getElementById('igSecondary');
+let igPrimaryAction = null;
+let igSecondaryAction = null;
 
 function ago(ts) {
   const min = Math.round((Date.now() - ts) / 60000);
@@ -133,32 +136,61 @@ function ago(ts) {
   return h < 48 ? `il y a ${h} h` : `il y a ${Math.round(h / 24)} j`;
 }
 
+function setIgButtons(primary, secondary) {
+  igPrimary.hidden = !primary;
+  igSecondary.hidden = !secondary;
+  if (primary) { igPrimary.textContent = primary[0]; igPrimaryAction = primary[1]; }
+  if (secondary) { igSecondary.textContent = secondary[0]; igSecondaryAction = secondary[1]; }
+}
+
 function renderIgSync() {
-  chrome.storage.local.get(['apiToken', 'igSyncStatus', 'igSyncAt'], (r) => {
+  chrome.storage.local.get(['apiToken', 'igSyncStatus', 'igSyncAt', 'igTargetUserId', 'igTargetUsername'], (r) => {
     if (!r.apiToken || r.igSyncStatus === 'forbidden') { igRow.style.display = 'none'; return; }
     igRow.style.display = 'flex';
-    if (r.igSyncStatus === 'no_session') {
-      igStatus.textContent = 'Connecte-toi à instagram.com dans Chrome pour activer la synchro.';
-    } else if (r.igSyncStatus && r.igSyncStatus.startsWith('error')) {
-      igStatus.textContent = 'Dernière synchro échouée' + (r.igSyncAt ? ` · réussie ${ago(r.igSyncAt)}` : '');
-    } else if (r.igSyncAt) {
-      igStatus.textContent = `Session synchronisée ${ago(r.igSyncAt)}`;
-    } else {
-      igStatus.textContent = 'Pas encore synchronisée';
+    const who = r.igTargetUsername ? `@${r.igTargetUsername}` : 'le compte choisi';
+    const when = r.igSyncAt ? `Session envoyée ${ago(r.igSyncAt)}.` : 'Session pas encore envoyée.';
+
+    if (!r.igTargetUserId) {
+      igStatus.textContent = "Choisis le compte qui servira aux imports (idéalement un compte secondaire) : connecte-toi dessus sur instagram.com, puis clique ci-dessous. Seule sa session sera envoyée.";
+      setIgButtons(['Utiliser le compte connecté', 'setTarget'], null);
+      return;
     }
+    if (r.igSyncStatus === 'other_account') {
+      igStatus.textContent = `Compte d'import : ${who}. ${when} Un autre compte est actif : rien n'est envoyé. Bascule sur ${who} pour rafraîchir.`;
+      setIgButtons(['Ouvrir Instagram', 'openSwitch'], ['Changer', 'clearTarget']);
+      return;
+    }
+    if (r.igSyncStatus === 'no_session') {
+      igStatus.textContent = `Compte d'import : ${who}. ${when} Aucun compte connecté sur instagram.com.`;
+      setIgButtons(['Ouvrir Instagram', 'openSwitch'], ['Changer', 'clearTarget']);
+      return;
+    }
+    const failed = r.igSyncStatus && r.igSyncStatus.startsWith('error') ? ' Dernier envoi échoué.' : '';
+    igStatus.textContent = `Compte d'import : ${who}. ${when}${failed}`;
+    setIgButtons(['Synchroniser', 'sync'], ['Changer', 'clearTarget']);
   });
 }
 renderIgSync();
 
-igSyncBtn.addEventListener('click', () => {
-  igSyncBtn.disabled = true;
-  igStatus.textContent = 'Synchronisation…';
-  chrome.runtime.sendMessage({ action: 'syncInstagram', force: true }, (r) => {
-    igSyncBtn.disabled = false;
-    if (r && !r.ok && r.error && !['no_session', 'forbidden'].includes(r.error)) {
+function runIgAction(action, btn) {
+  if (!action) return;
+  btn.disabled = true;
+  const done = (r) => {
+    btn.disabled = false;
+    if (r && !r.ok && r.error && !['no_session', 'forbidden', 'other_account', 'no_target'].includes(r.error)) {
       igStatus.textContent = `Échec : ${r.error}`;
       return;
     }
+    if (r && r.error === 'no_session' && action === 'setTarget') {
+      igStatus.textContent = "Aucun compte connecté sur instagram.com dans ce navigateur.";
+      return;
+    }
     renderIgSync();
-  });
-});
+  };
+  if (action === 'sync') { igStatus.textContent = 'Synchronisation…'; chrome.runtime.sendMessage({ action: 'syncInstagram', force: true }, done); }
+  if (action === 'setTarget') { igStatus.textContent = 'Enregistrement…'; chrome.runtime.sendMessage({ action: 'setInstagramTarget' }, done); }
+  if (action === 'clearTarget') chrome.runtime.sendMessage({ action: 'clearInstagramTarget' }, done);
+  if (action === 'openSwitch') chrome.runtime.sendMessage({ action: 'openInstagramForSwitch' }, () => window.close());
+}
+igPrimary.addEventListener('click', () => runIgAction(igPrimaryAction, igPrimary));
+igSecondary.addEventListener('click', () => runIgAction(igSecondaryAction, igSecondary));

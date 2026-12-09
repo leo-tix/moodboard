@@ -163,6 +163,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg.action === 'setInstagramTarget') {
+    setInstagramTarget().then(sendResponse);
+    return true;
+  }
+
+  if (msg.action === 'clearInstagramTarget') {
+    chrome.storage.local.set({ igTargetUserId: null, igTargetUsername: null, igSyncStatus: 'no_target' }, () => sendResponse({ ok: true }));
+    return true;
+  }
+
+  if (msg.action === 'openInstagramForSwitch') {
+    openInstagramForSwitch().then(() => sendResponse({ ok: true }));
+    return true;
+  }
+
   // Vérification à la demande (bouton "Vérifier" du popup) — ne bloque pas
   // sur l'alarme périodique de checkForUpdate.
   if (msg.action === 'checkUpdate') {
@@ -241,19 +256,30 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 // ── Synchronisation des cookies Instagram ────────────────────────────────────
 // Le worker VPS (yt-dlp) a besoin d'une session Instagram connectée pour
-// importer les reels ; exportée à la main, elle expirait en quelques semaines
-// et l'import tombait en 401. L'extension relit donc la session instagram.com
-// du navigateur et la dépose sur le serveur (/api/import/video-cookies,
-// réservé à l'admin) :
-//   - quand la session change (connexion, rotation du sessionid),
-//   - et au moins une fois par jour, pour garder les cookies secondaires frais.
-// Rien n'est envoyé si l'utilisateur n'est pas connecté à Instagram (pas de
-// sessionid) : on n'écrase jamais des cookies valides par une session vide.
-// Un compte non-admin reçoit 403 → on ne réessaie qu'au bout de 24 h.
+// importer les reels ; exportée à la main, elle expirait et l'import tombait
+// en 401. L'extension relit donc la session instagram.com du navigateur et la
+// dépose sur le serveur (/api/import/video-cookies, réservé à l'admin).
+//
+// VERROU DE COMPTE : seule la session d'un compte choisi explicitement dans le
+// popup (« compte d'import », idéalement un compte secondaire) est envoyée —
+// identifiée par le cookie ds_user_id. Tant que c'est un autre compte qui est
+// actif dans Chrome (le compte principal), rien ne part : le serveur garde la
+// dernière session du compte d'import.
+// Envoi : dès que le compte d'import devient actif (bascule / connexion), et
+// au moins une fois par jour tant qu'il l'est. Si la session serveur n'a pas
+// été rafraîchie depuis IG_STALE_MS, une notification propose d'ouvrir
+// Instagram pour basculer quelques secondes sur le compte d'import (la
+// bascule elle-même ne peut pas être automatisée sans stocker le mot de passe).
 const IG_SYNC_ALARM = 'mb-ig-cookie-sync';
-const IG_SYNC_DEBOUNCE_ALARM = 'mb-ig-cookie-sync-soon';
-const IG_SYNC_PERIOD_MIN = 180;            // vérification toutes les 3 h
-const IG_SYNC_MAX_AGE_MS = 24 * 3600e3;    // renvoi forcé après 24 h
+const IG_SYNC_PERIOD_MIN = 180;             // vérification toutes les 3 h
+const IG_SYNC_MAX_AGE_MS = 24 * 3600e3;     // renvoi forcé après 24 h
+const IG_STALE_MS = 6 * 24 * 3600e3;        // rappel après 6 jours sans synchro
+const IG_NOTIFY_EVERY_MS = 24 * 3600e3;     // au plus un rappel par jour
+const IG_NOTIF_REFRESH = 'mb-ig-refresh';
+const IG_NOTIF_DONE = 'mb-ig-done';
+const IG_APP_ID = '936619743392459';        // en-tête X-IG-App-ID du site web Instagram
+
+const igGet = (keys) => new Promise((r) => chrome.storage.local.get(keys, r));
 
 function toNetscape(cookies) {
   const lines = ['# Netscape HTTP Cookie File', '# Synchronisé par Moodboard Clipper', ''];
@@ -277,6 +303,29 @@ async function sha256(text) {
   return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** Compte actuellement connecté sur instagram.com dans ce profil Chrome. */
+async function currentInstagramAccount() {
+  const cookies = await chrome.cookies.getAll({ domain: 'instagram.com' });
+  const session = cookies.find((c) => c.name === 'sessionid' && c.value);
+  const uid = cookies.find((c) => c.name === 'ds_user_id' && c.value);
+  return { cookies, userId: session && uid ? uid.value : null };
+}
+
+/** Nom d'utilisateur (best effort, pour l'affichage seulement). */
+async function instagramUsername(userId) {
+  try {
+    const res = await fetch(`https://www.instagram.com/api/v1/users/${encodeURIComponent(userId)}/info/`, {
+      headers: { 'X-IG-App-ID': IG_APP_ID },
+      credentials: 'include',
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.user?.username || null;
+  } catch {
+    return null;
+  }
+}
+
 let igSyncRunning = false;
 async function syncInstagramCookies({ force = false } = {}) {
   if (igSyncRunning) return { ok: false, error: 'busy' };
@@ -286,16 +335,23 @@ async function syncInstagramCookies({ force = false } = {}) {
     const token = data.apiToken || '';
     if (!token) return { ok: false, error: 'no_token' };
     const appUrl = (data.appUrl || DEFAULT_APP_URL).replace(/\/$/, '');
+    const st = await igGet(['igTargetUserId', 'igSyncHash', 'igSyncAt', 'igSyncForbiddenAt', 'igAwaitingSwitch']);
+    const now = Date.now();
 
-    const cookies = await chrome.cookies.getAll({ domain: 'instagram.com' });
-    const session = cookies.find((c) => c.name === 'sessionid' && c.value);
-    if (!session) {
-      await chrome.storage.local.set({ igSyncStatus: 'no_session', igSyncCheckedAt: Date.now() });
+    if (!st.igTargetUserId) {
+      await chrome.storage.local.set({ igSyncStatus: 'no_target' });
+      return { ok: false, error: 'no_target' };
+    }
+    const { cookies, userId } = await currentInstagramAccount();
+    if (!userId) {
+      await chrome.storage.local.set({ igSyncStatus: 'no_session' });
       return { ok: false, error: 'no_session' };
     }
-
-    const st = await new Promise((r) => chrome.storage.local.get(['igSyncHash', 'igSyncAt', 'igSyncForbiddenAt'], r));
-    const now = Date.now();
+    if (userId !== st.igTargetUserId) {
+      // Autre compte actif (le principal) : on n'envoie JAMAIS sa session.
+      await chrome.storage.local.set({ igSyncStatus: 'other_account' });
+      return { ok: false, error: 'other_account' };
+    }
     if (!force && st.igSyncForbiddenAt && now - st.igSyncForbiddenAt < IG_SYNC_MAX_AGE_MS) {
       return { ok: false, error: 'forbidden' };
     }
@@ -306,6 +362,7 @@ async function syncInstagramCookies({ force = false } = {}) {
       .map((c) => `${c.name}=${c.value}`).sort().join(';');
     const hash = await sha256(identity);
     if (!force && hash === st.igSyncHash && st.igSyncAt && now - st.igSyncAt < IG_SYNC_MAX_AGE_MS) {
+      await chrome.storage.local.set({ igSyncStatus: 'ok' });
       return { ok: true, skipped: true };
     }
 
@@ -319,12 +376,21 @@ async function syncInstagramCookies({ force = false } = {}) {
       return { ok: false, error: 'forbidden' };
     }
     if (!res.ok) {
-      await chrome.storage.local.set({ igSyncStatus: `error_${res.status}`, igSyncCheckedAt: now });
+      await chrome.storage.local.set({ igSyncStatus: `error_${res.status}` });
       return { ok: false, error: `HTTP ${res.status}` };
     }
     await chrome.storage.local.set({
-      igSyncHash: hash, igSyncAt: now, igSyncStatus: 'ok', igSyncForbiddenAt: null,
+      igSyncHash: hash, igSyncAt: now, igSyncStatus: 'ok', igSyncForbiddenAt: null, igAwaitingSwitch: false,
     });
+    chrome.notifications.clear(IG_NOTIF_REFRESH);
+    if (st.igAwaitingSwitch) {
+      chrome.notifications.create(IG_NOTIF_DONE, {
+        type: 'basic',
+        iconUrl: 'icons/icon-128.png',
+        title: 'Session Instagram rafraîchie',
+        message: "L'import de reels est à jour. Tu peux revenir sur ton compte principal.",
+      });
+    }
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e.message || 'Erreur réseau' };
@@ -333,15 +399,64 @@ async function syncInstagramCookies({ force = false } = {}) {
   }
 }
 
-// Connexion / rotation de session sur instagram.com → synchro une minute plus
-// tard (regroupe la rafale de cookies posés au login).
-chrome.cookies.onChanged.addListener(({ cookie, removed }) => {
-  if (removed || cookie.name !== 'sessionid' || !cookie.domain.endsWith('instagram.com')) return;
-  chrome.alarms.create(IG_SYNC_DEBOUNCE_ALARM, { delayInMinutes: 1 });
+/** Choisit le compte actuellement connecté comme compte d'import. */
+async function setInstagramTarget() {
+  const { userId } = await currentInstagramAccount();
+  if (!userId) return { ok: false, error: 'no_session' };
+  const username = await instagramUsername(userId);
+  await chrome.storage.local.set({
+    igTargetUserId: userId, igTargetUsername: username, igSyncHash: null, igSyncAt: null,
+  });
+  const r = await syncInstagramCookies({ force: true });
+  return { ...r, username };
+}
+
+/** Rappel si la session serveur n'a plus été rafraîchie depuis longtemps. */
+async function maybeNotifyStale() {
+  const st = await igGet(['apiToken', 'igTargetUserId', 'igTargetUsername', 'igSyncAt', 'igNotifiedAt', 'igSyncStatus']);
+  if (!st.apiToken || !st.igTargetUserId || st.igSyncStatus === 'forbidden') return;
+  const now = Date.now();
+  if (st.igSyncAt && now - st.igSyncAt < IG_STALE_MS) return;
+  if (st.igNotifiedAt && now - st.igNotifiedAt < IG_NOTIFY_EVERY_MS) return;
+  await chrome.storage.local.set({ igNotifiedAt: now });
+  const who = st.igTargetUsername ? `@${st.igTargetUsername}` : "ton compte d'import";
+  chrome.notifications.create(IG_NOTIF_REFRESH, {
+    type: 'basic',
+    iconUrl: 'icons/icon-128.png',
+    title: 'Import Instagram : session à rafraîchir',
+    message: `Bascule quelques secondes sur ${who} dans Instagram — la session est envoyée automatiquement.`,
+    buttons: [{ title: 'Ouvrir Instagram' }],
+    requireInteraction: true,
+  });
+}
+
+async function openInstagramForSwitch() {
+  await chrome.storage.local.set({ igAwaitingSwitch: true });
+  chrome.notifications.clear(IG_NOTIF_REFRESH);
+  chrome.tabs.create({ url: 'https://www.instagram.com/' });
+}
+
+chrome.notifications.onClicked.addListener((id) => {
+  if (id === IG_NOTIF_REFRESH) openInstagramForSwitch();
+  if (id === IG_NOTIF_DONE) chrome.notifications.clear(IG_NOTIF_DONE);
+});
+chrome.notifications.onButtonClicked.addListener((id) => {
+  if (id === IG_NOTIF_REFRESH) openInstagramForSwitch();
 });
 
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === IG_SYNC_ALARM || alarm.name === IG_SYNC_DEBOUNCE_ALARM) syncInstagramCookies();
+// Bascule de compte / connexion sur instagram.com → synchro quelques secondes
+// plus tard (regroupe la rafale de cookies posés au changement de compte).
+let igChangeTimer = null;
+chrome.cookies.onChanged.addListener(({ cookie, removed }) => {
+  if (removed || !['sessionid', 'ds_user_id'].includes(cookie.name) || !cookie.domain.endsWith('instagram.com')) return;
+  clearTimeout(igChangeTimer);
+  igChangeTimer = setTimeout(() => { syncInstagramCookies(); }, 4000);
+});
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name !== IG_SYNC_ALARM) return;
+  await syncInstagramCookies();
+  await maybeNotifyStale();
 });
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -349,8 +464,7 @@ chrome.runtime.onInstalled.addListener(() => {
   syncInstagramCookies();
 });
 chrome.runtime.onStartup.addListener(() => {
-  // L'alarme périodique survit aux redémarrages, mais on la recrée par
-  // sécurité (create remplace une alarme de même nom).
+  // create remplace une alarme de même nom : on la garantit à chaque démarrage.
   chrome.alarms.create(IG_SYNC_ALARM, { periodInMinutes: IG_SYNC_PERIOD_MIN });
-  syncInstagramCookies();
+  syncInstagramCookies().then(maybeNotifyStale);
 });
