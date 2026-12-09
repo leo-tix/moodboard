@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isMoodboardFontId } from "@/lib/moodboard/fonts";
+import { sanitizeCrop } from "@/lib/moodboard/imageCrop";
 
 // Validation des écritures sur une planche (PATCH /api/moodboards/[id], ajout
 // d'image depuis l'extension). Principe : TOLÉRANT envers les données
@@ -125,6 +126,17 @@ export const canvasElementSchema = z
   })
   .transform((el) => {
     sanitizeVectorFields(el as Record<string, unknown>);
+    return el;
+  })
+  // Recadrage d'image (optionnel) : normalisé, ou retiré s'il est invalide —
+  // jamais une cause d'échec de l'enregistrement.
+  .transform((el) => {
+    const rec = el as Record<string, unknown>;
+    if (el.type === "image" && "crop" in rec) {
+      const crop = sanitizeCrop(rec.crop);
+      if (crop) rec.crop = crop;
+      else delete rec.crop;
+    }
     return el;
   })
   .transform((el) => sanitizeTextStyle(el));

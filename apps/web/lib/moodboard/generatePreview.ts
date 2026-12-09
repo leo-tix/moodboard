@@ -1,6 +1,7 @@
 import sharp from "sharp";
 import { getImageUrl } from "@/lib/storage/urls";
 import type { CanvasElement } from "@/lib/moodboard/types";
+import { cropSourceRect, getImageCrop } from "@/lib/moodboard/imageCrop";
 
 // Génère une VIGNETTE (webp) d'une planche côté serveur, sans navigateur ni
 // canvas : on récupère les miniatures R2 et on les composite avec sharp. Le
@@ -84,6 +85,23 @@ export async function generateBoardPreview(canvasData: CanvasElement[], backgrou
         const buf = await fetchBuffer(getImageUrl(el.thumbnailKey ?? el.storageKey));
         if (!buf) return null;
         try {
+          // Recadrage : on extrait d'abord la zone visible (prime sur objectFit).
+          const crop = getImageCrop(el);
+          if (crop) {
+            // Décodage brut, orientation EXIF appliquée avant mesure.
+            const { info, data } = await sharp(buf).rotate().raw().toBuffer({ resolveWithObject: true });
+            const r = cropSourceRect(crop, info.width, info.height, el.w, el.h);
+            const left = Math.max(0, Math.min(info.width - 1, Math.round(r.sx)));
+            const top = Math.max(0, Math.min(info.height - 1, Math.round(r.sy)));
+            const width = Math.max(1, Math.min(info.width - left, Math.round(r.sw)));
+            const height = Math.max(1, Math.min(info.height - top, Math.round(r.sh)));
+            const resized = await sharp(data, { raw: { width: info.width, height: info.height, channels: info.channels } })
+              .extract({ left, top, width, height })
+              .resize(pw, ph, { fit: "cover" })
+              .png()
+              .toBuffer();
+            return { input: resized, left: px, top: py, z: i };
+          }
           const resized = await sharp(buf).resize(pw, ph, { fit: el.objectFit === "contain" ? "contain" : "cover", background: { r: 0, g: 0, b: 0, alpha: 0 } }).toBuffer();
           return { input: resized, left: px, top: py, z: i };
         } catch { return null; }

@@ -31,6 +31,7 @@ import { ImageLightbox } from "@/components/moodboard/mobile/ImageLightbox";
 import { LinearSvg, ShapeSvg } from "@/components/moodboard/shapes/ShapeRender";
 import { textBoxStyle, textContentStyle } from "@/lib/moodboard/text";
 import { fontFamilyCss } from "@/lib/moodboard/fonts";
+import { cropImgStyle, getImageCrop } from "@/lib/moodboard/imageCrop";
 
 interface Props {
   data: {
@@ -1073,7 +1074,7 @@ export function MoodboardViewer({ data, comments, libraryAccess }: Props) {
 // Image supprimée du stockage, lien expiré, réseau coupé : plutôt qu'une icône
 // d'image cassée du navigateur, un bloc neutre qui garde l'emprise de l'élément.
 
-function ViewerImage({ src, alt, fit }: { src: string; alt: string; fit: "cover" | "contain" }) {
+function ViewerImage({ src, alt, fit, cropStyle }: { src: string; alt: string; fit: "cover" | "contain"; cropStyle?: React.CSSProperties }) {
   const [failed, setFailed] = useState(false);
   if (failed) {
     return (
@@ -1089,7 +1090,9 @@ function ViewerImage({ src, alt, fit }: { src: string; alt: string; fit: "cover"
       alt={alt}
       draggable={false}
       onError={() => setFailed(true)}
-      className={`absolute inset-0 w-full h-full ${fit === "contain" ? "object-contain" : "object-cover"}`}
+      // Recadrage : il prime sur objectFit (même rendu que l'éditeur).
+      className={cropStyle ? "" : `absolute inset-0 w-full h-full ${fit === "contain" ? "object-contain" : "object-cover"}`}
+      style={cropStyle}
     />
   );
 }
@@ -1119,7 +1122,8 @@ function ViewerElement({
     // LOD: same threshold as the editor — thumbnail while small on screen,
     // full original once it needs more pixels. `zoom` here is the display-only
     // value (frozen mid-gesture, synced at settle) — matches the editor exactly.
-    const screenPx = el.w * zoom;
+    // Image recadrée : c'est l'image ENTIÈRE affichée qui compte (plus large).
+    const screenPx = (el.w * zoom) / (getImageCrop(el)?.w ?? 1);
     const url =
       el.thumbnailKey && screenPx <= 600
         ? getThumbnailUrl(el.thumbnailKey)
@@ -1128,7 +1132,7 @@ function ViewerElement({
     return (
       <div className="w-full h-full overflow-hidden relative" style={{ borderRadius: br }}>
         {/* key=url : un changement de LOD (vignette ↔ original) repart d'un état sain. */}
-        <ViewerImage key={url} src={url} alt={el.title} fit={fit} />
+        <ViewerImage key={url} src={url} alt={el.title} fit={fit} cropStyle={cropImgStyle(el)} />
       </div>
     );
   }

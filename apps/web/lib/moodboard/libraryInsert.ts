@@ -114,5 +114,6 @@ export function remplacerImage(el: ImageElement, item: LibraryAddPayload): Image
     aspectRatio: ratio,
     isAnimated: item.isAnimated ?? false,
     h: Math.round(el.w / ratio),
+    crop: undefined, // un recadrage ne vaut que pour l'image d'origine
   };
 }

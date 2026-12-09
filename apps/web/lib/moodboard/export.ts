@@ -1,6 +1,7 @@
 import type { CanvasElement } from "./types";
 import { buildCachedStroke, drawCachedStroke } from "./pencil";
 import { ensureMoodboardFontLoaded } from "./fonts";
+import { cropSourceRect, getImageCrop } from "./imageCrop";
 import {
   FALLBACK_FONT_FAMILY,
   drawAudioElement,
@@ -184,7 +185,14 @@ export async function exportMoodboardAsPng(
           roundRectPath(ctx, el.x, el.y, el.w, el.h, BORDER_R);
           if (img) {
             ctx.clip();
-            drawImageCover(ctx, img, el.x, el.y, el.w, el.h, el.objectFit ?? "cover");
+            const crop = getImageCrop(el);
+            if (crop && img.naturalWidth > 0 && img.naturalHeight > 0) {
+              // Recadrage : rectangle source = zone visible (prime sur objectFit).
+              const { sx, sy, sw, sh } = cropSourceRect(crop, img.naturalWidth, img.naturalHeight, el.w, el.h);
+              ctx.drawImage(img, sx, sy, sw, sh, el.x, el.y, el.w, el.h);
+            } else {
+              drawImageCover(ctx, img, el.x, el.y, el.w, el.h, el.objectFit ?? "cover");
+            }
           } else {
             // Image indisponible — bloc gris pour que l'export aboutisse
             ctx.fillStyle = "rgba(120,120,140,0.3)";

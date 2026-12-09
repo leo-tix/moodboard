@@ -43,6 +43,10 @@ import {
 import { PencilLayer, type Stroke, type PencilTool, type StrokeElement, type PencilLayerHandle } from "@/components/moodboard/PencilLayer";
 import { PencilToolbar } from "@/components/moodboard/PencilToolbar";
 import { exportMoodboardAsPng } from "@/lib/moodboard/export";
+// Poignées de sélection + recadrage d'image (chantier « poignées »).
+import { RND_HANDLE_CLASSES, LockBadge, SizeBadge, HandleVisual, HANDLE_CURSORS, SELECTION_COLOR_SOFT, rndHandleComponents, rndHandleStyles, selectionOutlineStyle, type HandleDir } from "@/components/moodboard/handles";
+import { ImageCropOverlay, useDoubleTap } from "@/components/moodboard/ImageCropOverlay";
+import { cropImgStyle, getImageCrop, imageLockRatio, resetCropPatch } from "@/lib/moodboard/imageCrop";
 import { strokeToElement, eraseStroke } from "@/lib/moodboard/pencil";
 import { VoiceMemoRecorder, type CreatedAudioBlock } from "@/components/visits/VoiceMemoRecorder";
 import { AudioBlockCard } from "@/components/audio/AudioBlockCard";
@@ -275,6 +279,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
   // ── Text editing (Excalidraw-style floating textarea) ────────────────────────
   const [textEditingId, setTextEditingId] = useState<string | null>(null);
+  // ── Recadrage d'image in-place (double-clic / double-tap, menu, barre) ──
+  const [croppingId, setCroppingId] = useState<string | null>(null);
   const textEditingIdRef = useRef<string | null>(null);
   const textareaRef      = useRef<HTMLTextAreaElement | null>(null);
   /** Persistent hidden div for measuring text boxes (height at a width, or auto width). */
@@ -2567,6 +2573,34 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     [updateElements]
   );
 
+  // ── Recadrage d'image (voir ImageCropOverlay / lib/moodboard/imageCrop) ──
+  const startImageCrop = useCallback((id: string) => {
+    const el = elementsRef.current.find((e) => e.id === id);
+    if (!el || el.type !== "image" || el.locked) return;
+    selectedIdsRef.current = [id];
+    setSelectedIds([id]);
+    setContextMenu(null);
+    setCroppingId(id);
+  }, []);
+  // Un seul updateElements → une entrée d'historique (undo/redo) + sauvegarde.
+  const commitImageCrop = useCallback(
+    (id: string, patch: Partial<ImageElement>) => {
+      updateElements((prev) =>
+        prev.map((el) => (el.id === id && el.type === "image" ? { ...el, ...patch } : el))
+      );
+      setCroppingId(null);
+    },
+    [updateElements]
+  );
+  const resetImageCrop = useCallback(
+    (id: string) => {
+      updateElements((prev) =>
+        prev.map((el) => (el.id === id && el.type === "image" ? { ...el, ...resetCropPatch(el) } : el))
+      );
+    },
+    [updateElements]
+  );
+
   /** Live resize — no history push, no save schedule (called every rAF during drag) */
   const handleElemResizeLive = useCallback(
     (id: string, x: number, y: number, w: number, h: number) => {
@@ -3790,6 +3824,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                 onResizeLive={(x, y, w, h) => handleElemResizeLive(el.id, x, y, w, h)}
                 isEditing={(el.type === "text" && el.id === textEditingId) || el.id === shapeLabelEditingId}
                 passThrough={activeTool !== "select" || placingComment}
+                isCropping={el.id === croppingId}
+                onImageCrop={el.type === "image" ? () => startImageCrop(el.id) : undefined}
                 onDoubleClick={() => {
                   if (el.type === "text" && !el.locked) {
                     setTextEditingId(el.id);
@@ -4164,6 +4200,20 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                     </>
                   );
                 })()}
+                {/* Recadrage — image seule sélectionnée */}
+                {selEls.length === 1 && selEls[0].type === "image" && (
+                  <>
+                    {sep}
+                    <button className={item} onClick={() => { setContextMenu(null); setCroppingId(selEls[0].id); }} disabled={allLocked}>
+                      <span>Recadrer</span><kbd className={kbd}>Double-clic</kbd>
+                    </button>
+                    {getImageCrop(selEls[0] as ImageElement) && (
+                      <button className={item} onClick={() => { resetImageCrop(selEls[0].id); setContextMenu(null); }} disabled={allLocked}>
+                        <span>Réinitialiser le recadrage</span>
+                      </button>
+                    )}
+                  </>
+                )}
                 {selEls.length > 0 && (
                   <>
                     {sep}
@@ -4252,7 +4302,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
             }}
           >
             {/* GroupResizeOverlay — canvas coordinates, handles inverse-scaled */}
-            {selectedIds.length > 0 && (selectedIds.length > 1 || isTouchDevice) && (
+            {selectedIds.length > 0 && (selectedIds.length > 1 || isTouchDevice) && !croppingId && (
               <GroupResizeOverlay
                 selectedElements={elements.filter((el) => selectedIds.includes(el.id))}
                 zoom={rndScale}
@@ -4271,6 +4321,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                 <LinearEditOverlay
                   element={lin}
                   zoom={rndScale}
+                  isTouch={isTouchDevice}
                   onChange={(updated) => setLinearDragPreview(updated)}
                   onCommit={(updated) => {
                     setLinearDragPreview(null);
@@ -4282,7 +4333,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
             {/* ContextualToolbar — canvas coordinates, inverse-scaled so it stays at
                 constant screen size regardless of zoom level */}
-            {selectedIds.length > 0 && (() => {
+            {selectedIds.length > 0 && !croppingId && (() => {
               const selected = elements.filter((el) => selectedIds.includes(el.id));
               if (selected.length === 0) return null;
               const minX = Math.min(...selected.map((el) => el.x));
@@ -4323,8 +4374,26 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                       onReplace: (elementId) => ouvrirBibliotheque({ replaceId: elementId }),
                     }}
                     onEditShapeLabel={(id) => setShapeLabelEditingId(id)}
+                    onCropImage={startImageCrop}
+                    onResetImageCrop={resetImageCrop}
                   />
                 </div>
+              );
+            })()}
+
+            {/* Mode recadrage d'image (in-place) */}
+            {croppingId && (() => {
+              const cropEl = elements.find((e) => e.id === croppingId);
+              if (!cropEl || cropEl.type !== "image") return null;
+              return (
+                <ImageCropOverlay
+                  key={cropEl.id}
+                  element={cropEl}
+                  zoom={rndScale}
+                  isTouch={isTouchDevice}
+                  onCommit={(patch) => commitImageCrop(cropEl.id, patch)}
+                  onCancel={() => setCroppingId(null)}
+                />
               );
             })()}
           </div>
@@ -4512,6 +4581,10 @@ interface CanvasItemProps {
   onResizeStart?: (dir: string) => void;
   /** Le clic traverse l'élément (outil de création, épinglage). */
   passThrough?: boolean;
+  /** Image en cours de recadrage : masquée (l'overlay de recadrage la remplace). */
+  isCropping?: boolean;
+  /** Image : entrer en mode recadrage (double-clic souris / double-tap doigt). */
+  onImageCrop?: () => void;
 }
 
 // Indicateur d'enregistrement de la barre du haut. L'état « erreur » est
@@ -4559,11 +4632,13 @@ function SyncIndicator({ uploading, status, error, onRetry }: {
 // la vignette, et une image introuvable (inspiration supprimée de la
 // bibliothèque, clé R2 purgée) affiche un bloc explicite au lieu d'une icône
 // d'image cassée.
-function BoardImage({ src, fallbackSrc, alt, className }: {
+function BoardImage({ src, fallbackSrc, alt, className, style }: {
   src: string;
   fallbackSrc: string | null;
   alt: string;
   className: string;
+  /** Placement d'une image recadrée (cropImgStyle). */
+  style?: React.CSSProperties;
 }) {
   // Remis à zéro par la clé `src` posée par l'appelant.
   const [stage, setStage] = useState<0 | 1 | 2>(0);
@@ -4581,17 +4656,11 @@ function BoardImage({ src, fallbackSrc, alt, className }: {
       alt={alt}
       draggable={false}
       className={className}
+      style={style}
       onError={() => setStage((s) => (s === 0 && fallbackSrc ? 1 : 2))}
     />
   );
 }
-
-const LockIcon = () => (
-  <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden>
-    <rect x="2" y="4.5" width="6" height="5" rx="1" />
-    <path d="M3 4.5V3a2 2 0 0 1 4 0v1.5" fill="none" stroke="currentColor" strokeWidth="1.2" />
-  </svg>
-);
 
 function CanvasItem({
   element,
@@ -4616,15 +4685,21 @@ function CanvasItem({
   onDoubleClick,
   onResizeStart,
   passThrough = false,
+  isCropping = false,
+  onImageCrop,
 }: CanvasItemProps) {
-  // Use inline style for outline — more reliable than Tailwind classes
-  // and guarantees "none" on non-selected elements regardless of browser defaults
-  const outlineStyle: React.CSSProperties = selected
-    ? {
-        outline: `2px solid ${isMultiSelected ? "rgba(255,255,255,0.45)" : "rgba(255,255,255,0.9)"}`,
-        outlineOffset: "0px",
-      }
-    : { outline: "none" };
+  // Contour de sélection fin et d'épaisseur écran constante (voir handles.tsx) ;
+  // les éléments non sélectionnés n'ont qu'un contour de survol CSS.
+  const outlineStyle = selectionOutlineStyle(zoom, {
+    selected,
+    multi: isMultiSelected,
+    locked: !!element.locked,
+  });
+  const hoverable = !selected && !passThrough && !spaceHeld && !isTouchDevice;
+  // Badge « L × H » pendant le redimensionnement (poignées react-rnd).
+  const [liveSize, setLiveSize] = useState<{ w: number; h: number } | null>(null);
+  // Double-tap doigt → recadrage (la souris passe par onDoubleClick).
+  const onTouchPress = useDoubleTap(() => { if (onImageCrop && !element.locked) onImageCrop(); });
 
   const dragGrid: [number, number] = [1, 1];
   const resizeGrid: [number, number] = [1, 1];
@@ -4639,7 +4714,8 @@ function CanvasItem({
   let lockAspectRatio: boolean | number = false;
   if (!shiftHeld) {
     if (element.type === "image") {
-      lockAspectRatio = (element as ImageElement).aspectRatio ?? (element.w / element.h);
+      // Image recadrée : ratio de la zone visible.
+      lockAspectRatio = imageLockRatio(element as ImageElement);
     } else if (element.type === "stroke") {
       lockAspectRatio = element.w / element.h;
     } else if (element.type === "text" && !(textResizeDir === "left" || textResizeDir === "right")) {
@@ -4660,7 +4736,8 @@ function CanvasItem({
         // Sticky notes always render above images/colors/text.
         // The offset is purely visual — stored zIndex is unchanged.
         zIndex: element.type === "sticky" ? element.zIndex + 100000 : element.zIndex,
-        opacity: element.opacity ?? 1,
+        // Image en recadrage : remplacée par l'overlay de recadrage.
+        opacity: isCropping ? 0 : element.opacity ?? 1,
         userSelect: "none",
         // Locked elements: indicate non-interactivity with a not-allowed cursor.
         cursor: element.locked ? "not-allowed" : undefined,
@@ -4670,7 +4747,15 @@ function CanvasItem({
       dragGrid={dragGrid}
       resizeGrid={resizeGrid}
       lockAspectRatio={lockAspectRatio}
+      // Poignées « friendly » : zones de saisie larges, visuel constant au zoom.
+      resizeHandleStyles={rndHandleStyles(zoom, !!isTouchDevice)}
+      resizeHandleClasses={RND_HANDLE_CLASSES}
+      resizeHandleComponent={selected ? rndHandleComponents(zoom, element.w * zoom, element.h * zoom, !!isTouchDevice) : undefined}
+      onDoubleClick={onImageCrop && !element.locked && !passThrough ? (e: React.MouseEvent) => { e.stopPropagation(); onImageCrop(); } : undefined}
       onMouseDown={(e: MouseEvent) => {
+        // Double-tap doigt sur une image → recadrage (react-rnd relaie aussi
+        // les touchstart ici ; ignoré pour la souris).
+        if (onImageCrop && !passThrough) onTouchPress(e as unknown as TouchEvent);
         // Only handle left-click here.
         // Middle-click (button=1) must bubble up to the viewport so pan can start.
         // Right-click (button=2) bubbles to viewport but that handler only runs
@@ -4702,16 +4787,19 @@ function CanvasItem({
       onDragStop={(_e: any, d: any) => onDragStop(d.x, d.y)}
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       onResizeStart={(_e: any, dir: any) => {
+        setLiveSize({ w: element.w, h: element.h });
         if (element.type === "text") setTextResizeDir(String(dir));
         if (onResizeStart) onResizeStart(String(dir));
       }}
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       onResize={(_e: any, _dir: any, ref: any, _delta: any, pos: any) => {
+        setLiveSize({ w: ref.offsetWidth, h: ref.offsetHeight });
         if (onResizeLive) onResizeLive(pos.x, pos.y, ref.offsetWidth, ref.offsetHeight);
       }}
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       onResizeStop={(_e: any, _dir: any, ref: any, _delta: any, pos: any) => {
         if (textResizeDir !== null) setTextResizeDir(null);
+        setLiveSize(null);
         onResize(pos.x, pos.y, ref.offsetWidth, ref.offsetHeight);
       }}
       dragAxis={dragAxis}
@@ -4722,21 +4810,13 @@ function CanvasItem({
       // Mémo en cours d'édition : le doigt / la souris place le curseur dans
       // le texte au lieu de déplacer l'élément.
       cancel='[contenteditable="true"]:focus'
-      className="canvas-item group"
+      className={`canvas-item group${hoverable ? " canvas-item--hover" : ""}`}
     >
       <ElementContent element={element} selected={selected} onChange={onChange} zoom={zoom} isVisible={isVisible} isEditing={isEditing} onDoubleClick={onDoubleClick} />
-      {/* Lock indicator — fades in on hover (or when selected) to signal the layer is locked.
-          Stays hidden otherwise so it doesn't clutter the canvas at a glance. */}
-      {element.locked && (
-        <div
-          className={`absolute top-1 right-1 pointer-events-none text-white/80 transition-opacity duration-150 ${
-            selected ? "opacity-100" : "opacity-0 group-hover:opacity-100"
-          }`}
-          style={{ filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.7))" }}
-        >
-          <LockIcon />
-        </div>
-      )}
+      {/* Verrou : pastille lisible (taille écran constante), visible au survol
+          ou en permanence quand l'élément est sélectionné. */}
+      {element.locked && <LockBadge zoom={zoom} selected={selected} />}
+      {liveSize && selected && <SizeBadge w={liveSize.w} h={liveSize.h} zoom={zoom} />}
     </Rnd>
   );
 }
@@ -4923,6 +5003,7 @@ function ElementContent({
   if (element.type === "image") {
     const el = element as ImageElement;
     const fit = el.objectFit ?? "cover";
+    const cropStyle = cropImgStyle(el);
 
     // Off-screen: render an empty placeholder so the Rnd wrapper stays intact
     // but the browser never requests or decodes the image.
@@ -4933,7 +5014,8 @@ function ElementContent({
     // LOD: use the 600 px WebP thumbnail when the element is small on screen,
     // switch to the full original once it needs more pixels.
     // Threshold: screen px (CSS) = el.w * zoom. Thumbnail is max 600 px wide.
-    const screenPx = el.w * zoom;
+    // Image recadrée : c'est l'image ENTIÈRE affichée qui compte (plus large).
+    const screenPx = (el.w * zoom) / (getImageCrop(el)?.w ?? 1);
     const url =
       el.thumbnailKey && screenPx <= 600
         ? getThumbnailUrl(el.thumbnailKey)
@@ -4952,7 +5034,9 @@ function ElementContent({
           src={url}
           fallbackSrc={el.thumbnailKey && url !== getThumbnailUrl(el.thumbnailKey) ? getThumbnailUrl(el.thumbnailKey) : null}
           alt={el.title}
-          className={`absolute inset-0 w-full h-full ${fit === "contain" ? "object-contain" : "object-cover"}`}
+          // Recadrage : il prime sur objectFit (cover de la zone recadrée).
+          className={cropStyle ? "" : `absolute inset-0 w-full h-full ${fit === "contain" ? "object-contain" : "object-cover"}`}
+          style={cropStyle}
         />
       </div>
     );
@@ -5089,10 +5173,13 @@ interface LinearEditOverlayProps {
   zoom: number;
   onChange: (updated: LinearElement) => void;
   onCommit: (updated: LinearElement) => void;
+  /** Tactile : zone de saisie et point plus grands. */
+  isTouch?: boolean;
 }
 
-function LinearEditOverlay({ element, zoom, onChange, onCommit }: LinearEditOverlayProps) {
-  const HANDLE = 8 / zoom; // constant 8 screen-px
+function LinearEditOverlay({ element, zoom, onChange, onCommit, isTouch = false }: LinearEditOverlayProps) {
+  // Zone de saisie à taille écran constante (le visuel est dans HandleVisual).
+  const HANDLE = (isTouch ? 44 : 20) / zoom;
 
   const recompute = (newAbsPoints: Array<{ x: number; y: number }>): LinearElement => {
     const minX = Math.min(...newAbsPoints.map((p) => p.x));
@@ -5117,27 +5204,32 @@ function LinearEditOverlay({ element, zoom, onChange, onCommit }: LinearEditOver
           <div
             key={i}
             data-role="resize-handle"
+            // Zone de saisie large (transparente) + point visuel à taille
+            // écran constante ; pointeurs = souris, doigt et stylet.
+            className="group/h"
             style={{
               position: "absolute",
               left: absX - HANDLE / 2,
               top:  absY - HANDLE / 2,
               width:  HANDLE,
               height: HANDLE,
-              borderRadius: "50%",
-              backgroundColor: "#1971c2",
-              border: `${1.5 / zoom}px solid white`,
               cursor: "move",
               pointerEvents: "all",
               zIndex: 99997,
-              boxSizing: "border-box",
+              touchAction: "none",
             }}
-            onMouseDown={(e) => {
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
               e.stopPropagation();
               e.preventDefault();
+              const target = e.currentTarget;
+              const pid = e.pointerId;
+              try { target.setPointerCapture(pid); } catch { /* déjà relâché */ }
               const startMX = e.clientX;
               const startMY = e.clientY;
 
-              const onMove = (ev: MouseEvent) => {
+              const onMove = (ev: PointerEvent) => {
+                if (ev.pointerId !== pid) return;
                 const dx = (ev.clientX - startMX) / zoom;
                 const dy = (ev.clientY - startMY) / zoom;
                 const absPoints = element.points.map((p, j) =>
@@ -5146,21 +5238,27 @@ function LinearEditOverlay({ element, zoom, onChange, onCommit }: LinearEditOver
                 onChange(recompute(absPoints));
               };
 
-              const onUp = (ev: MouseEvent) => {
+              const onUp = (ev: PointerEvent) => {
+                if (ev.pointerId !== pid) return;
                 const dx = (ev.clientX - startMX) / zoom;
                 const dy = (ev.clientY - startMY) / zoom;
                 const absPoints = element.points.map((p, j) =>
                   j === i ? { x: element.x + p.x + dx, y: element.y + p.y + dy } : { x: element.x + p.x, y: element.y + p.y }
                 );
                 onCommit(recompute(absPoints));
-                document.removeEventListener("mousemove", onMove);
-                document.removeEventListener("mouseup", onUp);
+                target.removeEventListener("pointermove", onMove);
+                target.removeEventListener("pointerup", onUp);
+                target.removeEventListener("pointercancel", onUp);
               };
 
-              document.addEventListener("mousemove", onMove);
-              document.addEventListener("mouseup", onUp);
+              target.addEventListener("pointermove", onMove);
+              target.addEventListener("pointerup", onUp);
+              target.addEventListener("pointercancel", onUp);
             }}
-          />
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <HandleVisual kind="point" zoom={zoom} isTouch={isTouch} />
+          </div>
         );
       })}
     </>
@@ -5190,6 +5288,8 @@ function GroupResizeOverlay({
   onUpdate,
   onCommit,
 }: GroupResizeOverlayProps) {
+  // Redimensionnement en cours → badge « L × H ».
+  const [resizing, setResizing] = useState(false);
   if (selectedElements.length < 1) return null;
 
   const gx  = Math.min(...selectedElements.map((el) => el.x));
@@ -5199,23 +5299,20 @@ function GroupResizeOverlay({
   const gw  = gx2 - gx;
   const gh  = gy2 - gy;
 
-  const HANDLE = (isTouchDevice ? 20 : 7) / zoom;
+  // Zones de saisie (px écran → unités planche) : coins carrés, côtés
+  // allongés le long du bord (hors coins), cf. handles.tsx.
+  const HIT  = (isTouchDevice ? 44 : 18) / zoom;
+  const EDGE = (isTouchDevice ? 28 : 10) / zoom;
 
-  // Texte seul : côtés gauche/droit = largeur de boîte seule (ré-enroulement,
-  // police inchangée), coins = mise à l'échelle ; pas de poignées haut/bas
-  // (la hauteur découle du contenu).
   const singleText = selectedElements.length === 1 && selectedElements[0].type === "text";
 
-  const handles: Array<{ dir: string; cx: number; cy: number; cursor: string }> = [
-    { dir: "nw", cx: 0,    cy: 0,    cursor: "nw-resize" },
-    { dir: "n",  cx: gw/2, cy: 0,    cursor: "n-resize"  },
-    { dir: "ne", cx: gw,   cy: 0,    cursor: "ne-resize" },
-    { dir: "e",  cx: gw,   cy: gh/2, cursor: "e-resize"  },
-    { dir: "se", cx: gw,   cy: gh,   cursor: "se-resize" },
-    { dir: "s",  cx: gw/2, cy: gh,   cursor: "s-resize"  },
-    { dir: "sw", cx: 0,    cy: gh,   cursor: "sw-resize" },
-    { dir: "w",  cx: 0,    cy: gh/2, cursor: "w-resize"  },
-  ].filter((hd) => !(singleText && (hd.dir === "n" || hd.dir === "s")));
+  const handles: Array<{ dir: HandleDir; cx: number; cy: number; cursor: string }> = (
+    [
+      ["nw", 0, 0], ["n", gw / 2, 0], ["ne", gw, 0], ["e", gw, gh / 2],
+      ["se", gw, gh], ["s", gw / 2, gh], ["sw", 0, gh], ["w", 0, gh / 2],
+    ] as Array<[HandleDir, number, number]>
+  ).map(([dir, cx, cy]) => ({ dir, cx, cy, cursor: HANDLE_CURSORS[dir] }))
+   .filter((hd) => !(singleText && (hd.dir === "n" || hd.dir === "s")));
 
   // Shared resize logic — called by both mouse and touch handlers
   const startResize = (dir: string, startMX: number, startMY: number, isTouch: boolean) => {
@@ -5294,6 +5391,7 @@ function GroupResizeOverlay({
       });
     };
 
+    setResizing(true);
     if (isTouch) {
       const onMove = (ev: TouchEvent) => {
         ev.preventDefault();
@@ -5304,6 +5402,7 @@ function GroupResizeOverlay({
         document.removeEventListener("touchmove",  onMove);
         document.removeEventListener("touchend",   onEnd);
         document.removeEventListener("touchcancel", onEnd);
+        setResizing(false);
         const t = ev.changedTouches[0];
         if (t) onCommit(compute(t.clientX, t.clientY, false));
       };
@@ -5315,6 +5414,7 @@ function GroupResizeOverlay({
       const onUp   = (ev: MouseEvent) => {
         document.removeEventListener("mousemove", onMove);
         document.removeEventListener("mouseup",   onUp);
+        setResizing(false);
         onCommit(compute(ev.clientX, ev.clientY, ev.shiftKey));
       };
       document.addEventListener("mousemove", onMove);
@@ -5335,75 +5435,48 @@ function GroupResizeOverlay({
     if (t) startResize(dir, t.clientX, t.clientY, true);
   };
 
+  // Contour du groupe : fin et constant au zoom ; inutile pour un élément seul
+  // (le contour de sélection de l'élément suffit).
+  const multi = selectedElements.length > 1;
+  const showPillH = gw * zoom >= 56;
+  const showPillV = gh * zoom >= 56;
+
   return (
     <div
       className="absolute pointer-events-none"
       style={{ left: gx, top: gy, width: gw, height: gh, zIndex: 99998,
-               border: `${1 / zoom}px dashed rgba(255,255,255,0.35)` }}
+               outline: multi ? `${1 / zoom}px solid ${SELECTION_COLOR_SOFT}` : undefined }}
     >
-      {touchHandles(handles, gw * zoom, gh * zoom, isTouchDevice).map(({ dir, cx, cy, cursor, hit }) => (
-        <div
-          key={dir}
-          data-role="resize-handle"
-          className="absolute pointer-events-auto"
-          style={{
-            left: cx - HANDLE / 2,
-            top:  cy - HANDLE / 2,
-            width: HANDLE,
-            height: HANDLE,
-            background: "white",
-            border: "1px solid rgba(0,0,0,0.35)",
-            borderRadius: 1,
-            cursor,
-            touchAction: "none",
-          }}
-          onMouseDown={(e) => onHandleMouseDown(dir, e)}
-          onTouchStart={(e) => onHandleTouchStart(dir, e)}
-        >
-          {/* Zone de saisie au doigt, invisible, plus grande que la poignée
-              (taille en px écran, indépendante du zoom). */}
-          {hit > 0 && (
-            <span
-              aria-hidden
-              style={{
-                position: "absolute",
-                left: "50%",
-                top: "50%",
-                width: hit / zoom,
-                height: hit / zoom,
-                transform: "translate(-50%, -50%)",
-                borderRadius: "50%",
-                touchAction: "none",
-              }}
-            />
-          )}
-        </div>
-      ))}
+      {handles.map(({ dir, cx, cy, cursor }) => {
+        const corner = dir.length === 2;
+        const horiz = dir === "n" || dir === "s";
+        const hw = corner ? HIT : horiz ? Math.max(EDGE, gw - HIT) : EDGE;
+        const hh = corner ? HIT : horiz ? EDGE : Math.max(EDGE, gh - HIT);
+        const showVisual = corner || (horiz ? showPillH : showPillV);
+        return (
+          <div
+            key={dir}
+            data-role="resize-handle"
+            className="group/h absolute pointer-events-auto"
+            style={{
+              left: cx - hw / 2,
+              top:  cy - hh / 2,
+              width: hw,
+              height: hh,
+              cursor,
+              touchAction: "none",
+              zIndex: corner ? 2 : 1,
+            }}
+            onMouseDown={(e) => onHandleMouseDown(dir, e)}
+            onTouchStart={(e) => onHandleTouchStart(dir, e)}
+          >
+            {showVisual && (
+              <HandleVisual kind={corner ? "corner" : "edge"} zoom={zoom} isTouch={isTouchDevice} horizontal={horiz} />
+            )}
+          </div>
+        );
+      })}
+      {resizing && <SizeBadge w={gw} h={gh} zoom={zoom} />}
     </div>
   );
-}
-
-/**
- * Poignées de redimensionnement au doigt : zone de saisie de 44 px écran
- * (recommandation iOS / Android), réduite sur un petit élément pour qu'il
- * reste un centre saisissable pour le déplacer ; poignées latérales masquées
- * quand l'élément est trop petit à l'écran (elles recouvriraient les coins) ;
- * coins rendus en dernier, donc au-dessus des côtés en cas de chevauchement.
- * Ne touche qu'à la logique de saisie — l'apparence reste celle de la poignée.
- */
-function touchHandles<H extends { dir: string }>(
-  handles: H[],
-  screenW: number,
-  screenH: number,
-  isTouch: boolean,
-): Array<H & { hit: number }> {
-  if (!isTouch) return handles.map((h) => ({ ...h, hit: 0 }));
-  const TARGET = 44;
-  const minSide = Math.min(screenW, screenH);
-  const hit = Math.max(20, Math.min(TARGET, minSide * 0.5));
-  const showSides = minSide >= TARGET * 3;
-  return handles
-    .filter((h) => h.dir.length === 2 || showSides)
-    .sort((a, b) => a.dir.length - b.dir.length)
-    .map((h) => ({ ...h, hit }));
 }

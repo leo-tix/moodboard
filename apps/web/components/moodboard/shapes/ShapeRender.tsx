@@ -63,6 +63,7 @@ export function ShapeSvg({ el, hideLabel = false }: { el: ShapeElement; hideLabe
             top: el.shape === "triangle" ? "35%" : 0,
             fontSize: el.fontSize ?? 14,
             color: el.labelColor ?? "#ffffff",
+            fontFamily: el.fontFamily ? fontFamilyCss(el.fontFamily) : undefined,
             padding: "4px 8px",
             textAlign: "center",
             wordBreak: "break-word",
