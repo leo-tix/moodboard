@@ -66,6 +66,31 @@ const num = z.number().finite();
 const lenientNum = (fallback: number) =>
   z.preprocess((v) => (typeof v === "number" && Number.isFinite(v) ? v : fallback), num);
 
+// ── Formes et lignes : champs optionnels ajoutés en 2026-12 ─────────────────
+// Coercition plutôt que rejet (un champ invalide ne doit jamais faire échouer
+// tout le PATCH) : valeur inconnue → repli sur la valeur par défaut.
+
+const SHAPE_KINDS = ["rectangle", "ellipse", "diamond", "triangle", "star"];
+const ARROWHEADS = ["none", "arrow", "triangle", "bar", "dot"];
+const ROUTES = ["straight", "curved", "elbow"];
+
+/** Normalise en place les champs propres aux formes / lignes (tolérant). */
+export function sanitizeVectorFields(rec: Record<string, unknown>): void {
+  if (rec.type === "shape") {
+    if (!SHAPE_KINDS.includes(rec.shape as string)) rec.shape = "rectangle";
+    if (rec.label != null && typeof rec.label !== "string") delete rec.label;
+    if (typeof rec.label === "string" && rec.label.length > 2000) rec.label = rec.label.slice(0, 2000);
+    for (const k of ["cornerRadius", "fontSize"]) {
+      if (rec[k] != null && !(typeof rec[k] === "number" && Number.isFinite(rec[k]) && (rec[k] as number) >= 0)) delete rec[k];
+    }
+  } else if (rec.type === "linear") {
+    for (const k of ["startArrowhead", "endArrowhead"]) {
+      if (!ARROWHEADS.includes(rec[k] as string)) rec[k] = "none";
+    }
+    if (rec.route != null && !ROUTES.includes(rec.route as string)) delete rec.route;
+  }
+}
+
 /** Socle commun à tous les éléments ; le reste des champs passe tel quel. */
 export const canvasElementSchema = z
   .object({
@@ -96,6 +121,10 @@ export const canvasElementSchema = z
       // authorImage n'est PAS contrôlé : User.image peut légitimement être une
       // URL absolue (avatar OAuth).
     }
+  })
+  .transform((el) => {
+    sanitizeVectorFields(el as Record<string, unknown>);
+    return el;
   });
 
 // ── PATCH planche ───────────────────────────────────────────────────────────
