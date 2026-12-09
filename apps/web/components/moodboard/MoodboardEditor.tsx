@@ -2564,6 +2564,12 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
   const handleElemResize = useCallback(
     (id: string, x: number, y: number, w: number, h: number) => {
+      // Lu HORS de l'updater : en StrictMode React rejoue l'updater, et un
+      // ref remis à null dedans faisait passer la 2e exécution en mode
+      // « largeur » (texte basculé en largeur fixe après un simple coin).
+      const start = resizeStartRef.current && resizeStartRef.current.id === id ? resizeStartRef.current : null;
+      const textMode: "scale" | "width" = start && start.mode === "scale" && !shiftHeldRef.current ? "scale" : "width";
+      resizeStartRef.current = null;
       updateElements((prev) =>
         prev.map((el) => {
           if (el.id !== id) return el;
@@ -2572,9 +2578,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
           // Text: aspect-ratio resize → scale font; free resize (Shift) → keep font fixed.
           // Height always derived from text reflow at the new (width, fontSize).
           if (el.type === "text") {
-            const start = resizeStartRef.current && resizeStartRef.current.id === id ? resizeStartRef.current : null;
-            const mode = start && start.mode === "scale" && !shiftHeldRef.current ? "scale" : "width";
-            resizeStartRef.current = null;
+            const mode = textMode;
             return resizeTextElement(el as TextElement, snap(x), snap(y), w, mode, start);
           }
           const newH = Math.max(24, Math.round(h));
