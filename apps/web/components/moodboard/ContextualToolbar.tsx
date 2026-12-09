@@ -7,6 +7,7 @@ import {
   AlignStartVertical, AlignCenterVertical, AlignEndVertical,
   AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal,
   AlignLeft, AlignCenter, AlignRight, ArrowLeft, ArrowRight,
+  ExternalLink, Replace,
 } from "lucide-react";
 import type {
   CanvasElement,
@@ -40,6 +41,15 @@ interface Props {
    * simple recadrage vertical contre le bord haut.
    */
   flipBelowOffset?: number;
+  /**
+   * Optionnel : actions « bibliothèque » d'une image seule (ouvrir sa fiche
+   * dans un nouvel onglet, la remplacer par une autre image de la bibliothèque).
+   */
+  imageLibrary?: {
+    canOpen: (inspirationId: string) => boolean;
+    onOpen: (inspirationId: string) => void;
+    onReplace: (elementId: string) => void;
+  };
 }
 
 // ── Recadrage dans la zone visible ──────────────────────────────────────────
@@ -416,6 +426,7 @@ export function ContextualToolbar({
   posY,
   isTouchDevice = false,
   flipBelowOffset,
+  imageLibrary,
 }: Props) {
   // Hooks avant tout retour anticipé (règles des hooks).
   const rootRef = useRef<HTMLDivElement>(null);
@@ -627,6 +638,24 @@ export function ContextualToolbar({
               >
                 Fit
               </ToolBtn>
+              {imageLibrary && (
+                <>
+                  <Sep />
+                  {!single.locked && (
+                    <ToolBtn title="Remplacer l'image (bibliothèque)" onClick={() => imageLibrary.onReplace(single.id)}>
+                      <Replace size={13} strokeWidth={1.75} />
+                    </ToolBtn>
+                  )}
+                  {imageLibrary.canOpen((single as ImageElement).inspirationId) && (
+                    <ToolBtn
+                      title="Ouvrir dans la bibliothèque (nouvel onglet)"
+                      onClick={() => imageLibrary.onOpen((single as ImageElement).inspirationId)}
+                    >
+                      <ExternalLink size={13} strokeWidth={1.75} />
+                    </ToolBtn>
+                  )}
+                </>
+              )}
               <Sep />
             </>
           )}

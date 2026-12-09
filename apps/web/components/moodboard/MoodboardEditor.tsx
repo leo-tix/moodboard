@@ -26,6 +26,9 @@ import type {
 import { LibraryPanel } from "@/components/moodboard/LibraryPanel";
 import { ImageCloudModal, type CloudPick } from "@/components/moodboard/ImageCloudModal";
 import { placerAuPremierCreux } from "@/lib/moodboard/placement";
+import { LibraryDock, useLibraryShortcut, ImageLibraryMenuItems } from "@/components/moodboard/LibraryDock";
+import { construireImagesBibliotheque, parseLibraryDragData, remplacerImage, LIBRARY_DRAG_MIME, type LibraryAddPayload } from "@/lib/moodboard/libraryInsert";
+import { useOwnedInspirations, markOwnedInspirations, openInspirationInLibrary } from "@/components/moodboard/useOwnedInspirations";
 import { ShareButton } from "@/components/social/ShareButton";
 import { ContextualToolbar } from "@/components/moodboard/ContextualToolbar";
 import { PencilLayer, type Stroke, type PencilTool, type StrokeElement, type PencilLayerHandle } from "@/components/moodboard/PencilLayer";
@@ -144,6 +147,11 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
   // ── Panel visibility ──
   const [showLibrary, setShowLibrary] = useState(false);
+  // Panneau Bibliothèque : focus de la recherche (raccourci), mode
+  // « remplacer l'image » (id de l'élément visé), mode « images proches ».
+  const [libraryFocusToken, setLibraryFocusToken] = useState(0);
+  const [libraryReplaceId, setLibraryReplaceId] = useState<string | null>(null);
+  const [librarySimilarTo, setLibrarySimilarTo] = useState<{ id: string; title: string } | null>(null);
   // Nuage 3D de la bibliothèque, en survol de la planche.
   const [nuageOuvert, setNuageOuvert] = useState(false);
   const [nuagePrecharge, setNuagePrecharge] = useState(false);
@@ -342,6 +350,10 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     () => new Set(elements.filter((e) => e.type === "image").map((e) => (e as ImageElement).inspirationId)),
     [elements],
   );
+  // Images dont la fiche bibliothèque est accessible au visiteur (la sienne) :
+  // « Ouvrir dans la bibliothèque » n'est proposé que pour elles.
+  const inspirationIdsSurPlanche = useMemo(() => [...dejaPosees], [dejaPosees]);
+  const ownedInspirations = useOwnedInspirations(inspirationIdsSurPlanche);
 
   // Detect touch device after mount (no SSR mismatch)
   useEffect(() => {
@@ -2498,39 +2510,8 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     };
   }, [snap]);
 
-  const addImage = useCallback(
-    (item: {
-      inspirationId: string;
-      storageKey: string;
-      thumbnailKey?: string;
-      title: string;
-      width?: number | null;
-      height?: number | null;
-      isAnimated?: boolean;
-    }) => {
-      const { x, y } = getViewportCenter();
-      const ratio = item.width && item.height ? item.width / item.height : 16 / 9;
-      const W = Math.min(480, Math.max(160, item.width ?? 320));
-      const H = Math.round(W / ratio);
-      const el: ImageElement = {
-        id: makeId(),
-        type: "image",
-        x: snap(x - W / 2),
-        y: snap(y - H / 2),
-        w: W,
-        h: H,
-        zIndex: ++nextZRef.current,
-        inspirationId: item.inspirationId,
-        storageKey: item.storageKey,
-        thumbnailKey: item.thumbnailKey,
-        title: item.title,
-        aspectRatio: ratio,
-        isAnimated: item.isAnimated ?? false,
-      };
-      updateElements((prev) => [...prev, el]);
-    },
-    [getViewportCenter, updateElements, snap]
-  );
+  // (L'ancien `addImage` — ajout empilé au centre exact de la vue — est
+  // remplacé par `insererDepuisBibliotheque`, plus bas, après screenToCanvas.)
 
   // Ajout depuis le nuage 3D. Diffère de `addImage` sur un seul point : la
   // position. On en enchaîne plusieurs d'affilée, donc les empiler au centre
@@ -2871,78 +2852,84 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     return () => window.removeEventListener("paste", handler);
   }, [uploadFile, getViewportCenter, pasteElements]);
 
-  // ── Library touch-drag add (long-press from LibraryPanel → drop on canvas) ──
-  const handleLibraryTouchAdd = useCallback(
-    (item: {
-      inspirationId: string;
-      storageKey: string;
-      thumbnailKey?: string;
-      title: string;
-      width?: number | null;
-      height?: number | null;
-      isAnimated?: boolean;
-    }, clientX: number, clientY: number) => {
-      const { x, y } = screenToCanvas(clientX, clientY);
-      const ratio = item.width && item.height ? item.width / item.height : 16 / 9;
-      const W = Math.min(480, Math.max(160, item.width ?? 400));
-      const H = Math.round(W / ratio);
-      const el: ImageElement = {
-        id:            makeId(),
-        type:          "image",
-        x:             snap(x - W / 2),
-        y:             snap(y - H / 2),
-        w:             W,
-        h:             H,
-        zIndex:        ++nextZRef.current,
-        inspirationId: item.inspirationId,
-        storageKey:    item.storageKey,
-        thumbnailKey:  item.thumbnailKey,
-        title:         item.title,
-        aspectRatio:   ratio,
-        isAnimated:    item.isAnimated ?? false,
-      };
-      updateElements((prev) => [...prev, el]);
+  // ── Insertion depuis le panneau Bibliothèque (une ou plusieurs images) ──
+  // `at` (coordonnées écran) : dépôt au curseur / au doigt, le bloc est centré
+  // dessus. Sinon : autour du centre de la vue, au premier creux libre — en
+  // grille propre s'il y en a plusieurs (lib/moodboard/placement.ts).
+  // Les images posées sont sélectionnées : on peut les déplacer d'un geste.
+  const insererDepuisBibliotheque = useCallback(
+    (items: LibraryAddPayload[], at?: { clientX: number; clientY: number }) => {
+      if (items.length === 0) return;
+      let centre = at ? screenToCanvas(at.clientX, at.clientY) : getViewportCenter();
+      // Mobile : la bottom-sheet masque le bas de la vue → on vise le centre
+      // de la partie visible, au-dessus d'elle.
+      if (!at) {
+        const vp = viewportRef.current?.getBoundingClientRect();
+        const sheet = document.querySelector("[data-library-panel]")?.getBoundingClientRect();
+        if (vp && sheet && sheet.top > vp.top && sheet.top < vp.bottom && sheet.width >= vp.width - 1) {
+          centre = screenToCanvas(vp.left + vp.width / 2, (vp.top + sheet.top) / 2);
+        }
+      }
+      const els = construireImagesBibliotheque(items, {
+        centre,
+        auCurseur: !!at,
+        occupees: elementsRef.current.map((e) => ({ x: e.x, y: e.y, w: e.w, h: e.h })),
+        nextZ: () => ++nextZRef.current,
+        makeId,
+      });
+      // Le panneau ne liste que la bibliothèque du visiteur : ces fiches lui
+      // sont accessibles, inutile de le redemander au serveur.
+      markOwnedInspirations(items.map((i) => i.inspirationId));
+      updateElements((prev) => [...prev, ...els]);
+      const ids = els.map((e) => e.id);
+      selectedIdsRef.current = ids;
+      setSelectedIds(ids);
     },
-    [screenToCanvas, updateElements, snap]
+    [screenToCanvas, getViewportCenter, updateElements]
   );
+
+  // ── Remplacer l'image d'un élément (clic droit → « Remplacer l'image… ») ──
+  const remplacerImageDepuisBibliotheque = useCallback(
+    (item: LibraryAddPayload) => {
+      const targetId = libraryReplaceId;
+      if (!targetId) return;
+      markOwnedInspirations([item.inspirationId]);
+      updateElements((prev) =>
+        prev.map((el) => (el.id === targetId && el.type === "image" ? remplacerImage(el as ImageElement, item) : el))
+      );
+      setLibraryReplaceId(null);
+    },
+    [libraryReplaceId, updateElements]
+  );
+
+  /** Ouvre le panneau Bibliothèque dans un mode donné (contexte image). */
+  const ouvrirBibliotheque = useCallback((mode: { replaceId?: string; similarTo?: { id: string; title: string } } = {}) => {
+    setLibraryReplaceId(mode.replaceId ?? null);
+    if (mode.similarTo) setLibrarySimilarTo(mode.similarTo);
+    setShowLibrary(true);
+    setContextMenu(null);
+  }, []);
+
+  // Fermer le panneau sort aussi du mode « remplacer » (sinon il resurgirait
+  // à la réouverture suivante).
+  const basculerBibliotheque = useCallback((open: boolean) => {
+    setShowLibrary(open);
+    if (!open) setLibraryReplaceId(null);
+  }, []);
+
+  // Raccourcis « / » et Ctrl/⌘+K (voir LibraryDock).
+  const demanderFocusBibliotheque = useCallback(() => setLibraryFocusToken((n) => n + 1), []);
+  useLibraryShortcut(showLibrary, basculerBibliotheque, demanderFocusBibliotheque);
 
   // ── Drop handlers ──
   const handleLibraryDrop = useCallback(
     (e: React.DragEvent): boolean => {
-      const raw = e.dataTransfer.getData("application/moodboard-item");
+      const raw = e.dataTransfer.getData(LIBRARY_DRAG_MIME);
       if (!raw) return false;
-      const item = JSON.parse(raw) as {
-        inspirationId: string;
-        storageKey: string;
-        thumbnailKey?: string;
-        title: string;
-        width?: number | null;
-        height?: number | null;
-        isAnimated?: boolean;
-      };
-      const ratio = item.width && item.height ? item.width / item.height : 16 / 9;
-      const W = Math.min(480, Math.max(160, item.width ?? 400));
-      const H = Math.round(W / ratio);
-      const { x, y } = screenToCanvas(e.clientX, e.clientY);
-      const el: ImageElement = {
-        id: makeId(),
-        type: "image",
-        x: snap(x - W / 2),
-        y: snap(y - H / 2),
-        w: W,
-        h: H,
-        zIndex: ++nextZRef.current,
-        inspirationId: item.inspirationId,
-        storageKey: item.storageKey,
-        thumbnailKey: item.thumbnailKey,
-        title: item.title,
-        aspectRatio: ratio,
-        isAnimated: item.isAnimated ?? false,
-      };
-      updateElements((prev) => [...prev, el]);
+      insererDepuisBibliotheque(parseLibraryDragData(raw), { clientX: e.clientX, clientY: e.clientY });
       return true;
     },
-    [screenToCanvas, updateElements, snap]
+    [insererDepuisBibliotheque]
   );
 
   const handleFileDrop = useCallback(
@@ -3129,13 +3116,13 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
         <div className="w-px h-4 bg-[var(--border-subtle)]" />
 
         <button
-          onClick={() => setShowLibrary((v) => !v)}
+          onClick={() => basculerBibliotheque(!showLibrary)}
           className={`text-xs transition-colors px-1.5 py-1 rounded flex-shrink-0 pointer-coarse:min-h-10 pointer-coarse:min-w-10 pointer-coarse:flex pointer-coarse:items-center pointer-coarse:justify-center ${
             showLibrary
               ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
               : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
           }`}
-          title="Bibliothèque d'images"
+          title="Bibliothèque d'images ( / ou Ctrl+K )"
         >
           <span className="flex items-center gap-1"><Images size={13} strokeWidth={1.75} /> <span className="hidden sm:inline">Biblio</span></span>
         </button>
@@ -3301,12 +3288,23 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
 
         {/* Library panel */}
         {showLibrary && (
-          <div className="flex-shrink-0 w-64 border-r border-[var(--border-subtle)] overflow-y-auto bg-[var(--bg-base)]">
+          <LibraryDock onClose={() => basculerBibliotheque(false)}>
             <LibraryPanel
-              onAdd={addImage}
-              onTouchAdd={isTouchDevice ? handleLibraryTouchAdd : undefined}
+              onAdd={(items) => insererDepuisBibliotheque(items)}
+              onTouchDrop={isTouchDevice ? (items, clientX, clientY) => insererDepuisBibliotheque(items, { clientX, clientY }) : undefined}
+              onBoard={dejaPosees}
+              replaceTarget={(() => {
+                const el = libraryReplaceId ? elements.find((e) => e.id === libraryReplaceId) : null;
+                return el && el.type === "image" ? { title: (el as ImageElement).title } : null;
+              })()}
+              onReplace={remplacerImageDepuisBibliotheque}
+              onCancelReplace={() => setLibraryReplaceId(null)}
+              similarTo={librarySimilarTo}
+              onClearSimilar={() => setLibrarySimilarTo(null)}
+              focusToken={libraryFocusToken}
+              onClose={() => basculerBibliotheque(false)}
             />
-          </div>
+          </LibraryDock>
         )}
 
         {/* Viewport — infinite canvas */}
@@ -3913,6 +3911,23 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                     <span>Coller</span><kbd className={kbd}>{mod}V</kbd>
                   </button>
                 )}
+                {/* Image seule : fiche bibliothèque, remplacement, images proches */}
+                {selEls.length === 1 && selEls[0].type === "image" && (() => {
+                  const img = selEls[0] as ImageElement;
+                  const owned = ownedInspirations.has(img.inspirationId);
+                  return (
+                    <>
+                      {sep}
+                      <ImageLibraryMenuItems
+                        itemClass={item}
+                        canOpen={owned}
+                        onOpen={() => { openInspirationInLibrary(img.inspirationId); setContextMenu(null); }}
+                        onReplace={img.locked ? undefined : () => ouvrirBibliotheque({ replaceId: img.id })}
+                        onSimilar={() => ouvrirBibliotheque({ similarTo: { id: img.inspirationId, title: img.title } })}
+                      />
+                    </>
+                  );
+                })()}
                 {selEls.length > 0 && (
                   <>
                     {sep}
@@ -4049,6 +4064,11 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
                     isTouchDevice={isTouchDevice}
                     // Si la barre sort par le haut, elle passe sous la sélection.
                     flipBelowOffset={(maxY - minY) * rndScale + toolbarH + 16}
+                    imageLibrary={{
+                      canOpen: (inspirationId) => ownedInspirations.has(inspirationId),
+                      onOpen: openInspirationInLibrary,
+                      onReplace: (elementId) => ouvrirBibliotheque({ replaceId: elementId }),
+                    }}
                   />
                 </div>
               );

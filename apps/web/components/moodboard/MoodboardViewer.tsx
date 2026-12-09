@@ -19,6 +19,7 @@ import { AudioBlockCard } from "@/components/audio/AudioBlockCard";
 import { CommentsLayer, type CommentsLayerHandle } from "@/components/moodboard/comments/CommentsLayer";
 import { CommentsPanel } from "@/components/moodboard/comments/CommentsPanel";
 import { useMoodboardComments } from "@/components/moodboard/comments/useComments";
+import { useViewerLibraryMenu } from "@/components/moodboard/ViewerLibraryMenu";
 
 interface Props {
   data: {
@@ -41,6 +42,12 @@ interface Props {
     viewerName: string | null;
     isOwner: boolean;
   };
+  /**
+   * Visiteur connecté : peut-il avoir une bibliothèque ? Active le clic droit
+   * « Ouvrir dans la bibliothèque » sur SES images (contrôlé côté serveur par
+   * /api/library/owned). Absent/false → aucune requête, menu natif.
+   */
+  libraryAccess?: boolean;
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -234,7 +241,7 @@ const StrokeCanvas = forwardRef<StrokeCanvasHandle, { strokeElements: StrokeElem
 
 // ── Main component ─────────────────────────────────────────────────────────────
 
-export function MoodboardViewer({ data, comments }: Props) {
+export function MoodboardViewer({ data, comments, libraryAccess }: Props) {
   const viewportRef      = useRef<HTMLDivElement>(null);
   const canvasWrapperRef = useRef<HTMLDivElement>(null);
   const strokeCanvasRef  = useRef<StrokeCanvasHandle>(null);
@@ -753,6 +760,16 @@ export function MoodboardViewer({ data, comments }: Props) {
     cursor: placingComment ? "copy" : cursor === "default" ? CURSOR_CROSSHAIR_CSS : cursor,
   };
 
+  // Clic droit « Ouvrir dans la bibliothèque » — visiteur connecté et
+  // propriétaire de l'image uniquement (voir ViewerLibraryMenu).
+  const libraryMenu = useViewerLibraryMenu({
+    elements: data.canvasData,
+    enabled: !!libraryAccess,
+    viewportRef,
+    panRef,
+    zoomRef,
+  });
+
   return (
     <div className="flex flex-col h-dvh overflow-hidden bg-[var(--bg-base)]">
 
@@ -814,7 +831,9 @@ export function MoodboardViewer({ data, comments }: Props) {
         // restent empilés entre eux et jamais au-dessus du reste de la page.
         style={{ ...gridStyle, touchAction: "none", isolation: "isolate" }}
         onMouseDown={handleViewportMouseDown}
+        onContextMenu={libraryMenu.onContextMenu}
       >
+        {libraryMenu.menuNode}
         {/* Canvas world (transformed directly via ref — see applyViewTransform) */}
         <div
           ref={canvasWrapperRef}
