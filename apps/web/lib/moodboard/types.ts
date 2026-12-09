@@ -176,4 +176,8 @@ export interface MoodboardFolderData {
   id: string;
   name: string;
   order: number;
+  /** Dossier parent (null = racine). Arborescence « façon Finder ». */
+  parentId: string | null;
+  /** ISO — tri « date de modification » de l'explorateur. */
+  updatedAt?: string;
 }
