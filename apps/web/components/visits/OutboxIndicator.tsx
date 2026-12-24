@@ -1,24 +1,25 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Check, CloudOff, Loader2, LogIn, RotateCw, Trash2, TriangleAlert, UploadCloud, X, type LucideIcon } from "lucide-react";
+import { Check, Clock, CloudOff, Loader2, LogIn, RotateCw, Trash2, TriangleAlert, UploadCloud, X, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { bandeDock, TRAME_DOCK } from "@/components/visits/bento/DockCapture";
 import { idContenuCapture } from "@/lib/capture/types";
-import { discardOutboxItem, estBloque, retryOutbox } from "@/lib/offline/outbox";
+import { discardOutboxItem, estBloque, estEnAttente, retryOutbox } from "@/lib/offline/outbox";
 import { useModifs, useOutbox } from "@/lib/offline/useOutbox";
 
 // État de la visite, toujours au même endroit : à droite de la barre de
 // capture. Un seul état à la fois, le plus utile :
-//   session expirée > refus > hors ligne > lecture des photos > envoi > enregistré
+//   session expirée > refus > hors ligne > lecture des photos > serveur muet > envoi
+//   > enregistré
 // « Hors ligne » n'est pas une alerte : rien n'est perdu, et c'est écrit. Seuls
 // le refus et la session expirée demandent un geste, eux seuls sont en couleur.
 // Un toucher déplie l'explication et les actions.
 
-type Etat = "session" | "refus" | "hors-ligne" | "lecture" | "envoi" | "enregistre";
+type Etat = "session" | "refus" | "hors-ligne" | "lecture" | "attente" | "envoi" | "enregistre";
 
 const ICONES: Record<Etat, LucideIcon> = {
-  session: LogIn, refus: TriangleAlert, "hors-ligne": CloudOff, lecture: Loader2, envoi: UploadCloud, enregistre: Check,
+  session: LogIn, refus: TriangleAlert, "hors-ligne": CloudOff, lecture: Loader2, attente: Clock, envoi: UploadCloud, enregistre: Check,
 };
 const s = (n: number) => (n > 1 ? "s" : "");
 
@@ -40,6 +41,8 @@ export function OutboxIndicator({ visitId, seule }: { visitId: string; /** cf. V
     : refus > 0 ? "refus"
     : !online ? "hors-ligne"
     : aLire > 0 ? "lecture"
+    // Rien ne passe : ne pas laisser croire que l'envoi avance.
+    : items.length > 0 && items.every(estEnAttente) ? "attente"
     : count > 0 ? "envoi"
     : "enregistre";
 
@@ -48,6 +51,7 @@ export function OutboxIndicator({ visitId, seule }: { visitId: string; /** cf. V
     refus: [`${refus} refusée${s(refus)}`, "Voir pourquoi"],
     "hors-ligne": ["Hors ligne", captures > 0 ? `${captures} gardée${s(captures)} ici` : count > 0 ? "Tout est gardé ici" : null],
     lecture: ["Lecture…", `${aLire} photo${s(aLire)}`],
+    attente: ["En attente", `${captures} gardée${s(captures)} ici`],
     envoi: ["Envoi…", `${count} restante${s(count)}`],
     enregistre: ["Enregistré", null],
   } satisfies Record<Etat, [string, string | null]>)[etat];
@@ -59,6 +63,7 @@ export function OutboxIndicator({ visitId, seule }: { visitId: string; /** cf. V
     refus: "Le serveur a refusé un élément. Il est gardé sur l'appareil.",
     "hors-ligne": "Hors ligne. Tout est gardé sur l'appareil et partira tout seul.",
     lecture: "Traitement des prises en cours.",
+    attente: "Le serveur ne répond pas. Tout est gardé sur l'appareil, nouvel essai automatique.",
     envoi: "Traitement des prises en cours.",
     enregistre: "Tout est enregistré.",
   }[etat];
@@ -149,6 +154,7 @@ export function OutboxIndicator({ visitId, seule }: { visitId: string; /** cf. V
             <p className="pb-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
               {etat === "hors-ligne" ? "Continue normalement : tout est gardé sur cet appareil et partira tout seul au retour du réseau."
                 : etat === "lecture" ? "Chaque photo est déjà gardée. Elle est recadrée, et son texte lu, avant d'être envoyée."
+                : etat === "attente" ? "Le serveur ne répond pas comme prévu. Tout est gardé sur cet appareil, et l'envoi est retenté automatiquement."
                 : etat === "envoi" ? "Tout est gardé sur cet appareil jusqu'à l'arrivée dans le carnet en ligne."
                 : etat === "session" ? "Tout est gardé sur cet appareil. L'envoi reprendra une fois reconnecté."
                 : "Refusé par le serveur, toujours gardé sur cet appareil."}
@@ -163,7 +169,7 @@ export function OutboxIndicator({ visitId, seule }: { visitId: string; /** cf. V
                 <LogIn size={15} strokeWidth={1.75} aria-hidden /> Se reconnecter
               </a>
             )}
-            {etat === "refus" && (
+            {(etat === "refus" || etat === "attente") && (
               <>
                 <button type="button" onClick={() => void reessayer()} disabled={relance || !online} className={cn(action, "text-[var(--text-primary)]")}>
                   <RotateCw size={15} strokeWidth={1.75} className={relance ? "animate-spin" : undefined} aria-hidden /> Réessayer l&apos;envoi
