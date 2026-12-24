@@ -540,6 +540,19 @@ const reprendre = (i: OutboxItem) => {
   i.lastError = undefined;
 };
 
+/** Le serveur tarde ou plante : la capture attend son prochain essai, sans que
+ *  rien ne lui soit reproché. */
+export const estEnAttente = (i: OutboxItem) => !estBloque(i) && !!i.retries;
+
+/** Retour du réseau ou au premier plan : inutile d'attendre la fin d'un délai
+ *  (jusqu'à 15 min) posé pendant une panne sans doute finie. Un REFUS du serveur,
+ *  lui, garde le sien. */
+async function leverAttentes(): Promise<void> {
+  for (const i of await listPending()) {
+    if (estEnAttente(i) && i.nextAttemptAt) await majFiche(i.id, (f) => { if (estEnAttente(f)) f.nextAttemptAt = undefined; });
+  }
+}
+
 /**
  * Relance MANUELLE (bouton « réessayer ») : remet les compteurs à zéro et
  * rejoue immédiatement, délais d'attente compris.
@@ -591,7 +604,7 @@ export function ensureAutoFlush(): void {
   const tout = () => {
     // Une reconnexion a pu avoir lieu ailleurs : on retente sans attendre.
     pauseSession = 0;
-    void flushOutbox();
+    void leverAttentes().catch(() => {}).then(() => flushOutbox()).catch(() => {});
     void flushModifs();
   };
   window.addEventListener("online", tout);
