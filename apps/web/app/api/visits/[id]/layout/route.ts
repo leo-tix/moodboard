@@ -51,7 +51,12 @@ export async function PATCH(req: NextRequest, { params }: Params) {
   const { id } = await params;
   const body = await req.json().catch(() => ({}));
   // Tableau borné (garde-fou contre un payload démesuré — audit 2026-12-08).
-  const parsed = z.object({ layout: z.array(tileSchema).max(500) }).safeParse(body);
+  const parsed = z.object({
+    layout: z.array(tileSchema).max(500),
+    // Intertitres que ce client a vus : les autres, absents de son envoi, ont
+    // été ajoutés ailleurs et sont conservés (voir fusionnerDisposition).
+    separateursConnus: z.array(z.string().min(1).max(64)).max(1000).optional(),
+  }).safeParse(body);
   if (!parsed.success) {
     return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
   }
@@ -71,7 +76,7 @@ export async function PATCH(req: NextRequest, { params }: Params) {
   // Fusion sous verrou : les captures arrivées depuis que le client a chargé la
   // page sont conservées. La réponse porte la disposition EFFECTIVE.
   try {
-    return NextResponse.json({ journalLayout: await enregistrerDisposition(id, layout) });
+    return NextResponse.json({ journalLayout: await enregistrerDisposition(id, layout, parsed.data.separateursConnus) });
   } catch (error) {
     return reponseErreur(error, "LAYOUT");
   }

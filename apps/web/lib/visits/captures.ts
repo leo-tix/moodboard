@@ -15,9 +15,9 @@ import { idContenuCapture, type Cadre, type NatureCapture } from "@/lib/capture/
 import { extractColors, type DominantColor } from "@/lib/image/colors";
 import { ecrireMeta, lireCapture, lireRecadrage, type InfosCapture, type Recadrage } from "@/lib/image/metadonnees";
 import { decodeForImport, donneesImage, envoyerFichiers, ImportDecodeError } from "@/lib/image/persistImport";
-import type { ProcessedImage } from "@/lib/image/process";
+import { exigerPixelsRaisonnables, ouvrirBorne, type ProcessedImage } from "@/lib/image/process";
 import { ConflitImage, RefusImage } from "@/lib/image/erreurs";
-import { normaliserCadre, recadrerInspiration, recadrerTampon } from "@/lib/image/recadrage";
+import { MAX_PIXELS_BRUTS, normaliserCadre, recadrerInspiration, recadrerTampon } from "@/lib/image/recadrage";
 import { sanitizeRichText } from "@/lib/security/sanitizeHtml";
 import {
   annulerEnvoi, clesCiteesParPlanches, clesImage, cleOriginal,
@@ -116,13 +116,17 @@ interface FichiersPrets {
 async function redresserExif(buffer: Buffer): Promise<Buffer> {
   const m = await sharp(buffer).metadata().catch(() => null);
   if (!m?.orientation || m.orientation === 1 || (m.pages ?? 1) > 1) return buffer;
-  return sharp(buffer).rotate().jpeg({ quality: 95 }).toBuffer();
+  // Réduite au passage si le capteur est énorme : tout l'aval travaille en
+  // 2400 px, recadrage compris (qui garde de la marge).
+  const k = Math.min(1, Math.sqrt(MAX_PIXELS_BRUTS / (m.width! * m.height!)));
+  const large = m.orientation >= 5 ? m.height! : m.width!;
+  return ouvrirBorne(buffer).rotate().resize(k < 1 ? Math.round(large * k) : undefined).jpeg({ quality: 95 }).toBuffer();
 }
 
 /** Original d'une capture : pleine image, 2400 px de large au plus. */
 async function encoderOriginal(buffer: Buffer) {
   try {
-    const { data, info } = await sharp(buffer)
+    const { data, info } = await ouvrirBorne(buffer)
       .resize(2400, undefined, { withoutEnlargement: true })
       .webp({ quality: 88 })
       .toBuffer({ resolveWithObject: true });
@@ -214,6 +218,7 @@ export async function enregistrerCapture(c: CaptureRecue): Promise<ResultatCaptu
   if (enPhoto && !c.fichier) throw new RefusImage("Photo manquante.", 400);
   // Une note écrite puis vidée hors ligne reste une tuile à remplir : acceptée.
   if (c.nature === "texte" && !enPhoto && !html) throw new RefusImage("Aucun texte ni photo dans cette capture.", 400);
+  if (c.fichier) await exigerPixelsRaisonnables(c.fichier);
   const source = c.fichier ? await redresserExif(c.fichier) : null;
 
   if (!enPhoto) {
@@ -298,12 +303,15 @@ async function enNote(o: { id: string; userId: string; visitId: string; html?: s
   }
   if (insp.userId !== o.userId) throw new RefusImage("Seul l'auteur de la photo peut la convertir en texte.", 403);
 
-  // La photo d'origine est mise à l'abri AVANT toute suppression.
+  // La photo d'origine est mise à l'abri AVANT toute suppression, et relue dans
+  // tous les cas : sans elle, la conversion détruirait la seule version restante.
+  // Une panne de stockage lève (5xx, à réessayer) ; un fichier absent refuse net.
   const source = lireRecadrage(image.exifData)?.originalKey ?? image.storageKey;
-  if (source !== cleOriginal(id)) {
-    const octets = await readFromR2(source);
-    if (octets) await uploadToR2(cleOriginal(id), octets, "image/webp");
+  const octets = await readFromR2(source);
+  if (!octets?.length) {
+    throw new RefusImage("La photo d'origine n'est plus disponible : conversion annulée, la photo reste dans le carnet.", 410);
   }
+  if (source !== cleOriginal(id)) await uploadToR2(cleOriginal(id), octets, "image/webp");
 
   const fichiers: FichiersImage[] = [];
   const res = await sousVerrouVisite(visitId, async (tx, layout): Promise<ResultatCapture> => {

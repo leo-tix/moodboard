@@ -5,6 +5,8 @@ import { auth } from "@/auth";
 import { db } from "@/lib/db";
 import { uploadToR2, deleteFromR2 } from "@/lib/storage/r2";
 import { checkMimeType } from "@/lib/storage/quota";
+import { exigerPixelsRaisonnables, MAX_PIXELS } from "@/lib/image/process";
+import { ImportDecodeError } from "@/lib/image/erreurs";
 
 const AVATAR_SIZE = 400;
 const MAX_INPUT_BYTES = 8 * 1024 * 1024; // 8 MB en entrée (avant recadrage)
@@ -30,8 +32,9 @@ export async function POST(req: NextRequest) {
 
   try {
     const input = Buffer.from(await file.arrayBuffer());
+    await exigerPixelsRaisonnables(input);
     // Recadrage carré centré sur le sujet, sortie WebP compacte
-    const output = await sharp(input, { failOn: "none" })
+    const output = await sharp(input, { failOn: "none", limitInputPixels: MAX_PIXELS })
       .rotate() // respecte l'orientation EXIF
       .resize(AVATAR_SIZE, AVATAR_SIZE, { fit: "cover", position: "attention" })
       .webp({ quality: 82 })
@@ -58,6 +61,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ ok: true, image: key });
   } catch (err) {
+    if (err instanceof ImportDecodeError) return NextResponse.json({ error: err.message }, { status: 400 });
     console.error("[AVATAR UPLOAD ERROR]", err);
     return NextResponse.json({ error: "Traitement de l'image échoué" }, { status: 500 });
   }

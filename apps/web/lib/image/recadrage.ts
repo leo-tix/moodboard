@@ -5,18 +5,20 @@
 import sharp from "sharp";
 import { randomUUID } from "crypto";
 import { db } from "@/lib/db";
-import { CADRE_PLEIN, cadreValide, redresserPixels } from "@/lib/capture/geometrie";
+import { CADRE_PLEIN, cadreValide, dimensionsRedressees, redresserPixels } from "@/lib/capture/geometrie";
 import type { Cadre } from "@/lib/capture/types";
 import { extractColors } from "@/lib/image/colors";
 import { ConflitImage, RefusImage } from "@/lib/image/erreurs";
 import { envoyerFichiers, lignesCouleurs } from "@/lib/image/persistImport";
-import { processImage, processPixels, type ProcessedImage } from "@/lib/image/process";
+import { exigerPixelsRaisonnables, ouvrirBorne, processImage, processPixels, type ProcessedImage } from "@/lib/image/process";
 import { ecrireMeta, lireAnnexes, lireRecadrage, type Annexe, type Recadrage } from "@/lib/image/metadonnees";
 import { annulerEnvoi, clesCiteesParPlanches, supprimerObjets, supprimerOriginaux } from "@/lib/storage/nettoyage";
 import { checkUploadAllowed } from "@/lib/storage/quota";
 import { readFromR2, uploadToR2 } from "@/lib/storage/r2";
 
 const MAX_DIM = 2400; // même plafond que l'original (lib/image/process.ts)
+/** Pixels dépliés en mémoire pour le redressement : 24 M × 3 octets ≈ 72 Mo. */
+export const MAX_PIXELS_BRUTS = 24_000_000;
 
 /** null = image entière (cadre absent ou confondu avec les bords). */
 export function normaliserCadre(cadre: Cadre | null | undefined): Cadre | null {
@@ -27,8 +29,16 @@ export function normaliserCadre(cadre: Cadre | null | undefined): Cadre | null {
 
 /** Redresse le cadre et produit image + vignette + blurhash. */
 export async function recadrerTampon(source: Buffer, cadre: Cadre): Promise<ProcessedImage> {
-  const { data, info } = await sharp(source)
+  await exigerPixelsRaisonnables(source);
+  const m = await ouvrirBorne(source).metadata();
+  const [w, h] = (m.orientation ?? 1) >= 5 ? [m.height!, m.width!] : [m.width!, m.height!];
+  // Réduire AVANT de déplier les pixels : on ne garde que la définition utile
+  // au résultat (le cadre sortira à MAX_DIM au plus), bornée en mémoire.
+  const utile = dimensionsRedressees(cadre, w, h);
+  const k = Math.min(1, MAX_DIM / Math.max(utile.width, utile.height), Math.sqrt(MAX_PIXELS_BRUTS / (w * h)));
+  const { data, info } = await ouvrirBorne(source)
     .rotate() // le cadre a été posé sur l'image telle qu'AFFICHÉE (orientation EXIF appliquée)
+    .resize(k < 1 ? Math.max(1, Math.round(w * k)) : undefined)
     .toColourspace("srgb")
     .removeAlpha()
     .raw()

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
+import { ImportDecodeError } from "@/lib/image/erreurs";
 import { processImage } from "@/lib/image/process";
 import { persistImportedImage } from "@/lib/image/persistImport";
 import { checkUploadAllowed, checkMimeType, checkImageFormat, QUOTA } from "@/lib/storage/quota";
@@ -46,6 +47,7 @@ export async function POST(req: NextRequest) {
     const buffer = Buffer.from(await file.arrayBuffer());
     processed = await processImage(buffer);
   } catch (error) {
+    if (error instanceof ImportDecodeError) return NextResponse.json({ error: error.message }, { status: 400 });
     // Décodage impossible : format exotique (HEIC non converti par le client,
     // RAW…) ou fichier corrompu. Message EXPLICITE — un 500 générique laissait
     // l'utilisateur sans piste (retour 2026-08-05).

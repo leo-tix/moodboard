@@ -7,3 +7,5 @@ export class RefusImage extends Error {
 }
 /** Modification simultanée : la même demande, refaite, passera. */
 export class ConflitImage extends Error {}
+/** Fichier reçu inexploitable, message prêt pour l'interface (422). */
+export class ImportDecodeError extends Error {}

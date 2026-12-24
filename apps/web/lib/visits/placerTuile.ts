@@ -33,16 +33,24 @@ export function insererParPrise(layout: JournalTile[], tuile: JournalTile): Jour
  *  · capture convertie (photo ↔ texte) pendant qu'il avait l'ancien type sous
  *    les yeux : remplacée EN PLACE, là où il l'a posée ;
  *  · tuiles à `prisLe` arrivées entre-temps, si leur contenu existe toujours
- *    (`existe`) — une tuile retirée parce que supprimée ne revient pas.
+ *    (`existe`) — une tuile retirée parce que supprimée ne revient pas ;
+ *  · intertitres ajoutés ailleurs entre-temps. Leur texte ne vit QUE dans la
+ *    disposition : un envoi rejoué des heures plus tard les effaçait à jamais.
+ *    Seul `separateursConnus` (ceux que le client a vus) distingue « supprimé »
+ *    d'« ignoré » ; sans lui (ancien client), l'absence vaut suppression.
  */
 export function fusionnerDisposition(
   recue: JournalTile[],
   enBase: JournalTile[],
   existe: (t: JournalTile) => boolean,
+  separateursConnus?: string[],
 ): JournalTile[] {
   const base = new Map(enBase.map((t) => [cle(t), t]));
   const recues = new Set(recue.map(cle));
-  const inconnues = enBase.filter((t) => t.prisLe !== undefined && !recues.has(cle(t)) && existe(t));
+  // Un intertitre créé hors ligne peut porter `prisLe` : quand la liste est
+  // fournie, c'est elle qui décide, sinon un intertitre supprimé reviendrait.
+  const parListe = (t: JournalTile) => t.type === "separator" && separateursConnus !== undefined;
+  const inconnues = enBase.filter((t) => t.prisLe !== undefined && !parListe(t) && !recues.has(cle(t)) && existe(t));
 
   let out = recue.map((t): JournalTile => {
     const connue = base.get(cle(t));
@@ -57,6 +65,22 @@ export function fusionnerDisposition(
     return i === -1 ? t : inconnues.splice(i, 1)[0];
   });
   for (const t of inconnues.sort((a, b) => a.prisLe! - b.prisLe!)) out = insererParPrise(out, t);
+  return separateursConnus ? garderSeparateurs(out, enBase, new Set(separateursConnus)) : out;
+}
+
+/** Remet les intertitres inconnus du client à leur place relative : devant la
+ *  tuile qu'ils introduisaient (même déplacée), à défaut après la précédente. */
+function garderSeparateurs(layout: JournalTile[], enBase: JournalTile[], connus: Set<string>): JournalTile[] {
+  const out = [...layout];
+  const rang = (t: JournalTile) => out.findIndex((o) => cle(o) === cle(t));
+  // De la fin vers le début : deux intertitres qui se suivent gardent leur ordre.
+  for (let i = enBase.length - 1; i >= 0; i--) {
+    const sep = enBase[i];
+    if (sep.type !== "separator" || connus.has(sep.id) || rang(sep) !== -1) continue;
+    const apres = enBase.slice(i + 1).map(rang).find((r) => r !== -1);
+    const avant = enBase.slice(0, i).reverse().map(rang).find((r) => r !== -1);
+    out.splice(apres ?? (avant === undefined ? out.length : avant + 1), 0, sep);
+  }
   return out;
 }
 
@@ -135,12 +159,16 @@ export async function tuilesAvecContenu(tx: Tx, visitId: string, tuiles: Journal
 }
 
 /** Sauvegarde de la disposition par le client, sans perdre les nouveautés. */
-export async function enregistrerDisposition(visitId: string, recue: JournalTile[]): Promise<JournalTile[]> {
+export async function enregistrerDisposition(
+  visitId: string,
+  recue: JournalTile[],
+  separateursConnus?: string[],
+): Promise<JournalTile[]> {
   return sousVerrouVisite(visitId, async (tx, enBase) => {
     const recues = new Set(recue.map(cle));
     const candidates = enBase.filter((t) => t.prisLe !== undefined && !recues.has(cle(t)));
     const vivantes = candidates.length ? await tuilesAvecContenu(tx, visitId, candidates) : new Set<string>();
-    const layout = fusionnerDisposition(recue, enBase, (t) => vivantes.has(cle(t)));
+    const layout = fusionnerDisposition(recue, enBase, (t) => vivantes.has(cle(t)), separateursConnus);
     await ecrireDisposition(tx, visitId, layout);
     return layout;
   });

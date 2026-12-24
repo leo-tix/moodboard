@@ -19,6 +19,7 @@ import { db } from "@/lib/db";
 import { uploadToR2 } from "@/lib/storage/r2";
 import { annulerEnvoi, supprimerObjets } from "@/lib/storage/nettoyage";
 import { extractColors, type DominantColor } from "@/lib/image/colors";
+import { ImportDecodeError } from "@/lib/image/erreurs";
 import { processImage, type ProcessedImage } from "@/lib/image/process";
 import { checkImageFormat } from "@/lib/storage/quota";
 import { sniffImageType } from "@/lib/image/remoteImage";
@@ -30,14 +31,15 @@ import { sniffImageType } from "@/lib/image/remoteImage";
 export const HEIC_MESSAGE =
   "Photo HEIC (iPhone) non prise en charge. Réglages → Appareil photo → Formats → « Le plus compatible », ou partage une capture d'écran.";
 
-export class ImportDecodeError extends Error {}
+export { ImportDecodeError };
 
 /** Décode l'image reçue ; lève ImportDecodeError (message prêt pour l'UI, à renvoyer en 422). */
 export async function decodeForImport(buffer: Buffer): Promise<ProcessedImage> {
   let processed: ProcessedImage;
   try {
     processed = await processImage(buffer);
-  } catch {
+  } catch (error) {
+    if (error instanceof ImportDecodeError) throw error; // motif précis (trop de pixels)
     if (sniffImageType(buffer) === "image/heif") throw new ImportDecodeError(HEIC_MESSAGE);
     throw new ImportDecodeError("Image illisible ou format non pris en charge.");
   }

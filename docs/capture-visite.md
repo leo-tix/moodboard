@@ -63,3 +63,18 @@ le poids de l'original est compté dans `thumbnailSize` (quota exact).
 `JournalTile.prisLe?: number`. Insertion : AVANT la première tuile dont `prisLe`
 est postérieur, sinon à la fin. Sous verrou de ligne. Le `PATCH layout` réinsère
 les tuiles à `prisLe` que le client ne connaissait pas encore.
+
+**Séparateurs.** Leur texte ne vit que dans la disposition : les perdre est
+définitif. `PATCH layout` accepte `separateursConnus?: string[]` (≤ 1000), les
+identifiants de séparateurs que ce client a VUS côté serveur. Un séparateur en
+base, absent de l'envoi ET de cette liste, a été ajouté ailleurs : il est
+conservé devant la tuile qu'il introduisait (à défaut après la précédente).
+Présent dans la liste mais absent de l'envoi = supprimé par l'utilisateur. Sans
+le champ (anciens clients), toute absence vaut suppression. La réponse porte la
+disposition effective.
+
+## Garde-fous image
+120 Mpx au plus à l'entrée, vérifiés sur l'en-tête (4xx au-delà) ; 24 Mpx au
+plus dépliés en mémoire pour un redressement. `convertir` en texte est refusé
+(410) si la photo d'origine n'existe plus, réessayable (5xx) si le stockage est
+en panne : la photo n'est jamais supprimée sans sa copie.
