@@ -8,6 +8,7 @@
 // reste dans le corps du texte ; l'anglais d'un panneau bilingue passe après le
 // français, il n'est pas supprimé.
 import { parseCartel, hasMediumKeyword, isLifeLine, dimRe, type CartelFields } from "@/lib/visits/cartelOcr";
+import { DOUTE, montrerDoutes } from "./ocrNombres";
 import type { LigneOcr } from "./ocrLignes";
 import type { TexteExtrait } from "./types";
 
@@ -19,7 +20,7 @@ export interface TexteCompose extends TexteExtrait {
   tronque: boolean;
 }
 
-const echapper = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const echapper = (s: string) => montrerDoutes(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const cle = (s: string) => s.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
 const compterMots = (s: string) => (s.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) ?? []).length;
 const mediane = (v: number[]) => [...v].sort((a, b) => a - b)[v.length >> 1] ?? 0;
@@ -80,7 +81,7 @@ export function corrigerLecture(lignes: LigneOcr[]): LigneOcr[] {
       formes.set(k, v);
     }
   }
-  return res.map((l) => ({
+  return retablirAccents(res.map((l) => ({
     ...l,
     texte: l.texte.replace(RE_NOM, (m) => {
       const bas = m.toLowerCase();
@@ -89,7 +90,39 @@ export function corrigerLecture(lignes: LigneOcr[]): LigneOcr[] {
       if (!mieux) return m;
       return [...mieux[0]].map((c, i) => (m[i] === m[i].toUpperCase() ? c.toUpperCase() : c)).join("");
     }),
-  }));
+  })));
+}
+
+// Mots qui n'existent en français QU'AVEC leurs accents : les rétablir ne prend
+// aucun risque. Pas de mot à double lecture (« élève/élevé », « côte/coté »).
+const ACCENTUES = new Map(`année même être très après déjà série élément étape époque état étude était étaient école
+  première dernière manière matière lumière caractère siècle modèle thème système problème poème célèbre mystère critère
+  expérience création créatif réalité réalisme réminiscence référence répétition réflexion révolution représentation
+  événement numéro période mémoire société liberté vérité beauté qualité variété diversité théâtre château fenêtre
+  forêt intérêt tête rêve rôle contrôle grâce hôtel décor décennie détail désert médium matériau matériaux récit céramique
+  géométrique poétique esthétique méthode phénomène ébauche éclat écriture énergie équilibre espèce étrange étoile`
+  .split(/\s+/).flatMap((m) => [[cle(m), m], [`${cle(m)}s`, `${m}s`]] as const));
+
+/**
+ * Le moteur perd des accents, d'autant plus que la photo a été recompressée. On
+ * ne les rend qu'aux mots en minuscules d'un passage français : ni aux noms
+ * propres, ni aux capitales, ni à l'anglais (« elements », « experience »).
+ */
+function retablirAccents(lignes: LigneOcr[]): LigneOcr[] {
+  return lignes.map((l, i) => {
+    const autour = lignes.slice(Math.max(0, i - 1), i + 2).map((v) => v.texte).join(" ");
+    if (langueDe(l.texte) === "en" || langueDe(autour) !== "fr") return l;
+    const texte = l.texte.replace(/(?<![\p{L}-])\p{Ll}{4,}(?![\p{L}-])/gu, (m) => {
+      const sans = cle(m);
+      const sur = ACCENTUES.get(sans);
+      // Accent absent, ou d'une autre sorte (« mème ») ; un accent de PLUS est un
+      // autre mot (« modelé », « référencé »).
+      if (sur) return [...m.normalize("NFC")].some((c, j) => cle(c) !== c && cle(sur[j]) === sur[j]) ? m : sur;
+      if (/^pr[eéè]ts?$/.test(m)) return m.replace(/[eéè]/, "ê");
+      return m.replace(/(?<=\p{L}{2}[^e\P{L}])ee(?=s?$)/u, "ée");
+    });
+    return texte === l.texte ? l : { ...l, texte };
+  });
 }
 
 // ── Lignes physiques → segments logiques ────────────────────────────────────
@@ -312,6 +345,24 @@ function lireCartel(segs: Segment[]): { champs: CartelFields; html: string[] } |
   return { champs, html };
 }
 
+/**
+ * Les champs légendent l'œuvre d'à côté, sans personne pour vérifier : une année
+ * douteuse n'y entre pas. Dans les notes, elle reste, signalée.
+ */
+function sansDoutes(champs: CartelFields, lignes: LigneOcr[]): CartelFields {
+  const douteux = new Set(lignes.flatMap((l) => l.texte.match(new RegExp(`(?<=${DOUTE})\\d{4}`, "g")) ?? []));
+  if (!douteux.size) return champs;
+  const annees = `(?:${[...douteux].join("|")})`;
+  const out: CartelFields = { ...champs };
+  if (out.dateText && new RegExp(annees).test(out.dateText)) delete out.dateText;
+  for (const k of ["artworkTitle", "artist", "medium", "dimensions"] as const) {
+    const v = out[k]?.replace(new RegExp(`[\\s,(]*${annees}\\)?`, "g"), "").replaceAll(DOUTE, "").trim();
+    if (v) out[k] = v; else delete out[k];
+  }
+  if (out.notes) out.notes = montrerDoutes(out.notes);
+  return out;
+}
+
 const rendreNotes = (blocs: Bloc[]) => rendre(blocs.map((b) => ({ ...b, type: "p" as const })), { n: 1 });
 
 // ── Entrée ──────────────────────────────────────────────────────────────────
@@ -319,12 +370,13 @@ const rendreNotes = (blocs: Bloc[]) => rendre(blocs.map((b) => ({ ...b, type: "p
 export function composerTexte(entree: LigneOcr[]): TexteCompose | null {
   const lignes = corrigerLecture(entree.filter((l) => l.texte.trim()));
   if (!lignes.length) return null;
-  const brut = lignes.map((l) => l.texte).join("\n");
+  const brut = montrerDoutes(lignes.map((l) => l.texte).join("\n"));
   const poids = lignes.map((l) => l.texte.length);
   const confiance = lignes.reduce((t, l, i) => t + l.confiance * poids[i], 0) / poids.reduce((a, b) => a + b, 0) / 100;
   const segs = segmenter(lignes);
 
   const cartel = lireCartel(segs);
+  if (cartel) cartel.champs = sansDoutes(cartel.champs, lignes);
   if (cartel?.html.length) {
     return { ...assembler(cartel.html), brut, genre: "cartel", champs: cartel.champs, confiance };
   }

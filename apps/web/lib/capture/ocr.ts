@@ -113,7 +113,9 @@ export class Moteur {
 
   async lire(pgm: Uint8Array, psm: number, delai: number): Promise<BlocBrut[] | null> {
     if (psm !== this.psm) {
-      await this.tache("setParameters", { params: { tessedit_pageseg_mode: String(psm) } }, 5_000);
+      // Mode 8 : un nombre seul (ocrNombres.ts), les lettres n'ont pas lieu d'être.
+      const params = { tessedit_pageseg_mode: String(psm), tessedit_char_whitelist: psm === 8 ? "0123456789-()/.," : "" };
+      await this.tache("setParameters", { params }, 5_000);
       this.psm = psm;
     }
     const r = await this.tache("recognize", { image: pgm, options: {}, output: { text: false, blocks: true } }, delai) as { blocks: BlocBrut[] | null };

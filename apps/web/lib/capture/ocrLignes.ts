@@ -1,5 +1,6 @@
 // Sortie brute de Tesseract → lignes fiables, dans l'ordre de lecture. PUR.
 import { rogner, versPgm, type ImagePreparee, type Zone } from "./ocrImage";
+import { DOUTE, relireNombres } from "./ocrNombres";
 
 /** Sous-ensemble utilisé du JSON du moteur. */
 export interface MotBrut { text: string; confidence: number; bbox: Zone }
@@ -26,7 +27,7 @@ const alnum = (s: string) => (s.match(/[\p{L}\p{N}]/gu) ?? []).length;
 
 /** Suite de lettres plausible : le bruit donne « rrr », « xvq », « AiHbL »… */
 function motPlausible(t: string): boolean {
-  const m = t.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+  const m = t.replaceAll(DOUTE, "").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
   if (!m) return false;
   if (/^[\p{N}.,:x×/°-]+(cm|mm|m|e|er|ère|ème)?$/iu.test(m)) return true;
   if (/^\p{Lu}{1,6}[-./ ]?\d[\d./-]*$/u.test(m) || /^\p{Lu}{2,5}$/u.test(m)) return true; // cote, sigle
@@ -113,7 +114,7 @@ export function lignesFiables(blocs: BlocBrut[] | null, indulgent = false): Lign
           const hBoite = Math.max(...mots.map((m) => m.bbox.y1)) - Math.min(...mots.map((m) => m.bbox.y0));
           const corps = r && r.rowHeight > 0 && r.rowHeight < hBoite * 3 ? r.rowHeight : hBoite;
           lignes.push({
-            texte: mots.map((m) => m.text).join(" ").replace(/\s+/g, " ").trim(),
+            texte: mots.map((m) => m.text).join(" ").replace(/[ \t\n]+/g, " ").replace(/^ | $/g, ""), // garde DOUTE
             confiance: conf, corps, colonne: 0,
             x0: mots[0].bbox.x0, x1: mots[mots.length - 1].bbox.x1,
             y0: Math.min(...mots.map((m) => m.bbox.y0)), y1: Math.max(...mots.map((m) => m.bbox.y1)),
@@ -197,8 +198,8 @@ export function ordonner(lignes: LigneOcr[]): LigneOcr[] {
   return lire(lignes);
 }
 
-/** Lecture d'un PGM par le moteur ; `psm` : 3 = page (défaut), 6 = bloc, 7 = une ligne. */
-export type Lecteur = (pgm: Uint8Array, psm?: 3 | 6 | 7) => Promise<BlocBrut[] | null>;
+/** Lecture d'un PGM par le moteur ; `psm` : 3 = page (défaut), 6 = bloc, 7 = une ligne, 8 = un nombre. */
+export type Lecteur = (pgm: Uint8Array, psm?: 3 | 6 | 7 | 8) => Promise<BlocBrut[] | null>;
 
 /** Lit un morceau de l'image, à l'échelle donnée, en coordonnées de l'image entière. */
 async function lireZone(prep: ImagePreparee, z: Zone, marge: number, echelle: number, psm: 6 | 7, lire: Lecteur): Promise<BlocBrut[]> {
@@ -260,7 +261,9 @@ async function relireTitres(prep: ImagePreparee, lignes: LigneOcr[], lire: Lecte
   const lettres = grandes.reduce((t, l) => t + alnum(l.texte), 0);
   let mieux = grandes, score = note(grandes);
   for (const echelle of [1, Math.min(0.8, courant * 1.4 / corps)]) {
-    const lus = lignesFiables(await lireZone(prep, zone, corps * 0.25, echelle, 6, lire), true)
+    const relu = await lireZone(prep, zone, corps * 0.25, echelle, 6, lire);
+    await relireNombres(prep, relu, lire);
+    const lus = lignesFiables(relu, true)
       .map((l) => ({ ...l, colonne: grandes[0].colonne }));
     // Une relecture qui perd des lettres n'est pas meilleure, même plus sûre d'elle.
     if (lus.reduce((t, l) => t + alnum(l.texte), 0) < lettres * 0.85) continue;
@@ -275,10 +278,10 @@ async function relireTitres(prep: ImagePreparee, lignes: LigneOcr[], lire: Lecte
 export async function lirePreparee(prep: ImagePreparee, lire: Lecteur): Promise<LigneOcr[]> {
   const blocs = await lire(prep.pgm) ?? [];
   const lignes = lignesFiables(blocs);
-  let ajout = false;
   for (const r of rangeesOubliees(prep.rangees, lignes)) {
     const relu = await lireZone(prep, r, (r.y1 - r.y0) * 0.5, 1, 7, lire);
-    if (lignesFiables(relu).length) { blocs.push(...relu); ajout = true; }
+    if (lignesFiables(relu).length) blocs.push(...relu);
   }
-  return relireTitres(prep, ajout ? lignesFiables(blocs) : lignes, lire);
+  await relireNombres(prep, blocs, lire);
+  return relireTitres(prep, lignesFiables(blocs), lire);
 }
