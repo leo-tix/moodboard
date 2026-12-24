@@ -42,7 +42,7 @@ export function FormatPicker({ type, w, h, onChange, autoHeight }: FormatPickerP
   const textOnly = options.length === 2 && options.every((o) => o.h === 1);
   return (
     <div className="space-y-1.5">
-      <span className="text-[11px] text-[var(--text-tertiary)] uppercase tracking-wide">Format</span>
+      <span className="text-[11px] text-[var(--text-secondary)] uppercase tracking-wide">Format</span>
       <div className="flex items-center gap-2">
         {options.map((o) => {
           const active = sameFormat(o, w, h, textOnly);
@@ -61,7 +61,7 @@ export function FormatPicker({ type, w, h, onChange, autoHeight }: FormatPickerP
               <span className="h-6 flex items-center justify-center">
                 <FormatGlyph w={o.w} h={o.h} active={active} />
               </span>
-              <span className={cn("text-[10px]", active ? "text-[var(--text-primary)]" : "text-[var(--text-tertiary)]")}>{o.label}</span>
+              <span className={cn("text-[11px]", active ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]")}>{o.label}</span>
             </button>
           );
         })}

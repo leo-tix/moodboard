@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
-import { deleteFromR2 } from "@/lib/storage/r2";
+import { SELECT_FICHIERS, supprimerFichiersImages } from "@/lib/storage/nettoyage";
 import { z } from "zod";
 
 const batchSchema = z.object({
@@ -110,7 +110,7 @@ export async function DELETE(req: NextRequest) {
   // Collect R2 keys before deleting — scoped au propriétaire (anti-IDOR)
   const inspirations = await db.inspiration.findMany({
     where: { id: { in: ids }, userId },
-    include: { images: { select: { storageKey: true, thumbnailKey: true } } },
+    include: { images: { select: SELECT_FICHIERS } },
   });
   const ownedIds = inspirations.map((i) => i.id);
   if (ownedIds.length === 0) return NextResponse.json({ success: true, deleted: 0 });
@@ -118,12 +118,7 @@ export async function DELETE(req: NextRequest) {
   await db.inspiration.deleteMany({ where: { id: { in: ownedIds } } });
 
   // Clean up R2 objects
-  const keys = inspirations.flatMap((i) =>
-    i.images.flatMap((img) => [img.storageKey, img.thumbnailKey].filter(Boolean) as string[])
-  );
-  if (keys.length > 0) {
-    await Promise.allSettled(keys.map((k) => deleteFromR2(k)));
-  }
+  await supprimerFichiersImages(inspirations.flatMap((i) => i.images));
 
   return NextResponse.json({ success: true, deleted: ids.length });
 }

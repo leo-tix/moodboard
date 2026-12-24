@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Check, Pencil } from "lucide-react";
 import { PlaceAutocomplete, type PlaceGeo } from "@/components/visits/PlaceAutocomplete";
+import { useCompteImages } from "@/components/visits/compteImages";
 import { cn } from "@/lib/utils";
 
 interface VisitHeaderEditableProps {
@@ -22,6 +23,7 @@ interface VisitHeaderEditableProps {
 // permettait de renommer une visite ou corriger sa date après création.
 export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, imageCount, variant = "default" }: VisitHeaderEditableProps) {
   const router = useRouter();
+  const nbImages = useCompteImages(visitId, imageCount);
   const onCover = variant === "cover";
   const [editingField, setEditingField] = useState<"place" | "exhibition" | "date" | null>(null);
   const [localPlace, setLocalPlace] = useState(place);
@@ -124,8 +126,8 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
   const titleCls = onCover
     ? "text-white font-light text-3xl md:text-5xl leading-[1.05] tracking-tight drop-shadow-[0_2px_12px_rgba(0,0,0,0.6)]"
     : "text-xl md:text-2xl font-light text-[var(--text-primary)]";
-  const placeholderCls = onCover ? "text-white/70" : "text-[var(--text-tertiary)]";
-  const countCls = onCover ? "text-white/70" : "text-[var(--text-tertiary)]";
+  const placeholderCls = onCover ? "text-white/70" : "text-[var(--text-secondary)]";
+  const countCls = onCover ? "text-white/70" : "text-[var(--text-secondary)]";
   const subLineCls = onCover
     ? "text-white/85 drop-shadow-[0_1px_8px_rgba(0,0,0,0.6)]"
     : "text-[var(--text-secondary)]";
@@ -134,7 +136,10 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
     "rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2",
     onCover ? "focus-visible:ring-white/80 focus-visible:ring-offset-transparent" : "focus-visible:ring-[var(--text-primary)] focus-visible:ring-offset-[var(--bg-base)]",
   );
-  const dotCls = onCover ? "text-white/60" : "text-[var(--text-tertiary)]";
+  // Zone de touche de 44 px sans grossir le texte : le titre gagne vers le haut,
+  // lieu et date vers le bas, pour ne pas se recouvrir.
+  const toucheCls = "relative after:absolute after:-inset-x-1 after:top-0 after:-bottom-6 after:content-['']";
+  const dotCls = onCover ? "text-white/60" : "text-[var(--text-secondary)]";
 
   return (
     <div className="min-w-0">
@@ -162,11 +167,13 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
           <button
             type="button"
             onClick={() => setEditingField("exhibition")}
-            className={cn(focusCls, "flex items-baseline gap-2 flex-wrap cursor-text group/title text-left")}
+            className={cn(focusCls, "relative after:absolute after:inset-x-0 after:-top-3 after:bottom-0 after:content-[''] flex items-baseline gap-2 flex-wrap cursor-text group/title text-left")}
             title="Modifier le titre de l'exposition"
           >
             {exhibition || <span className={placeholderCls}>+ Titre de l&apos;exposition</span>}
-            <span className={cn("text-sm font-normal", countCls)} aria-label={`${imageCount} image${imageCount !== 1 ? "s" : ""}`}>{imageCount}</span>
+            {nbImages > 0 && (
+              <span className={cn("text-sm font-normal", countCls)}>{nbImages}<span className="sr-only"> image{nbImages > 1 ? "s" : ""}</span></span>
+            )}
             <Pencil size={12} strokeWidth={2} aria-hidden className={cn("self-center opacity-0 group-hover/title:opacity-100 group-focus-visible/title:opacity-100 pointer-coarse:opacity-100 transition-opacity", countCls)} />
           </button>
         </h1>
@@ -199,12 +206,12 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
             />
             {/* Valide un lieu tapé librement (sans suggestion). `onMouseDown`
                 neutralisé pour ne pas fermer la liste avant le clic. Cible
-                ≥ 40px au tactile (24px auparavant). */}
+                ≥ 44px au tactile (24px auparavant). */}
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => savePlace(null)}
-              className="w-6 h-6 pointer-coarse:w-10 pointer-coarse:h-10 flex items-center justify-center rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
+              className="w-6 h-6 pointer-coarse:w-11 pointer-coarse:h-11 flex items-center justify-center rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
               title="Valider le lieu"
               aria-label="Valider le lieu"
             >
@@ -215,7 +222,7 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
           <button
             type="button"
             onClick={() => setEditingField("place")}
-            className={cn(focusCls, "cursor-text text-left")}
+            className={cn(focusCls, toucheCls, "cursor-text text-left")}
             title="Modifier le lieu"
             aria-label={`Lieu : ${place} — modifier`}
           >
@@ -242,7 +249,7 @@ export function VisitHeaderEditable({ visitId, place, exhibition, visitDate, ima
           <button
             type="button"
             onClick={() => setEditingField("date")}
-            className={cn(focusCls, "cursor-text text-left")}
+            className={cn(focusCls, toucheCls, "cursor-text text-left")}
             title="Changer la date"
             aria-label={`Date : ${dateLabel} — modifier`}
           >

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
-import { deleteFromR2 } from "@/lib/storage/r2";
+import { SELECT_FICHIERS, supprimerFichiersImages } from "@/lib/storage/nettoyage";
 import type { CanvasElement, ImageElement } from "@/lib/moodboard/types";
 import type { JournalTile } from "@/lib/visits/bentoSpans";
 
@@ -45,7 +45,7 @@ export async function POST(req: NextRequest) {
         tags: { select: { tagId: true } },
         categories: { select: { categoryId: true, subcategoryId: true } },
         collections: { select: { collectionId: true, order: true, addedById: true } },
-        images: { select: { storageKey: true, thumbnailKey: true } },
+        images: { select: SELECT_FICHIERS },
       },
     }),
   ]);
@@ -136,10 +136,10 @@ export async function POST(req: NextRequest) {
     }
 
     // 5. Repointer Visit.journalLayout (tuiles image référençant deleteId)
-    const visits = await tx.visit.findMany({
-      where: { userId },
-      select: { id: true, journalLayout: true },
-    });
+    // Lignes verrouillées : une capture ou un réordonnancement arrivant pendant
+    // la fusion serait sinon effacé par cette réécriture.
+    const visits = await tx.$queryRaw<{ id: string; journalLayout: unknown }[]>`
+      SELECT "id", "journalLayout" FROM "visits" WHERE "userId" = ${userId} ORDER BY "id" FOR NO KEY UPDATE`;
     for (const visit of visits) {
       const tiles = visit.journalLayout as unknown as JournalTile[];
       if (!Array.isArray(tiles)) continue;
@@ -177,12 +177,7 @@ export async function POST(req: NextRequest) {
     await tx.inspiration.delete({ where: { id: deleteId } });
   });
 
-  const keysToDelete = toDelete.images.flatMap((img) =>
-    [img.storageKey, img.thumbnailKey].filter(Boolean) as string[]
-  );
-  if (keysToDelete.length > 0) {
-    await Promise.allSettled(keysToDelete.map((key) => deleteFromR2(key)));
-  }
+  await supprimerFichiersImages(toDelete.images);
 
   return NextResponse.json({ success: true, keptId: keepId });
 }

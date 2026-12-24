@@ -21,7 +21,10 @@ export const config = {
   // extension-version.json : interrogé par l'extension Chrome SANS session
   // (background.js, checkForUpdate) — redirigé vers /login, l'alerte de mise
   // à jour ne se déclenchait jamais. Fichier statique sans donnée sensible.
+  // ocr/ : moteur et modèles de lecture de texte (fichiers statiques publics).
+  // Le service worker les met en cache : une redirection vers /login, prise au
+  // moment où la session expire, y resterait et casserait l'OCR hors ligne.
   matcher: [
-    "/((?!api/auth|api/share|api/import|api/moodboards/[^/]+/comments|login|hors-ligne|_next/static|_next/image|favicon\\.ico|manifest\\.json|extension-version\\.json|sw\\.js|icon|carnet\\/[^\\/]+|share\\/(?!(?:upload|social|done|instagram)(?:\\/|$))[^\\/]+).*)",
+    "/((?!api/auth|api/share|api/import|api/moodboards/[^/]+/comments|login|hors-ligne|_next/static|_next/image|favicon\\.ico|manifest\\.json|extension-version\\.json|sw\\.js|ocr\\/|icon|carnet\\/[^\\/]+|share\\/(?!(?:upload|social|done|instagram)(?:\\/|$))[^\\/]+).*)",
   ],
 };

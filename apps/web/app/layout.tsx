@@ -66,11 +66,33 @@ if('serviceWorker' in navigator){
       if(document.visibilityState === 'visible') reg.update().catch(function(){});
     });
   }).catch(function(){});
-  var reloaded = false;
-  navigator.serviceWorker.addEventListener('controllerchange', function(){
-    if(reloaded) return;
-    reloaded = true;
+  // UNE NOUVELLE VERSION PREND LA MAIN : recharger, mais jamais sous les doigts.
+  // Le rechargement immédiat détruisait un mémo vocal en cours de dictée. On
+  // attend la fin de tout ce qui est déclaré « occupé » (lib/offline/occupe.ts),
+  // d'un dialogue ouvert, d'une saisie. Et pas de rechargement à la toute
+  // première installation : la page affichée est déjà la bonne.
+  var dejaServie = !!navigator.serviceWorker.controller;
+  var attend = false;
+  var occupe = function(){
+    for(var k in (window.__mbOccupe || {})) return true;
+    if(document.querySelector('[aria-modal="true"]')) return true;
+    var a = document.activeElement;
+    return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+  };
+  var recharger = function(){
+    if(!attend || occupe()) return;
+    attend = false;
     window.location.reload();
+  };
+  navigator.serviceWorker.addEventListener('controllerchange', function(){
+    if(!dejaServie){ dejaServie = true; prechauffer(); return; }
+    // Coquille préchauffée dans une iframe : elle va disparaître.
+    if(attend || window.top !== window) return;
+    attend = true;
+    // Un instant de répit : la fermeture d'une feuille en ouvre souvent une autre.
+    setInterval(recharger, 2000);
+    window.addEventListener('moodboard-libre', function(){ setTimeout(recharger, 1500); });
+    recharger();
   });
 }
 window.addEventListener('beforeinstallprompt',function(e){e.preventDefault();window.__pwaPrompt=e;});
@@ -88,9 +110,11 @@ if(navigator.storage && navigator.storage.persist){
 // sans réseau. On la charge donc une fois dans une iframe invisible, ce qui
 // fait passer tous ses sous-fichiers par le worker, qui les met en cache.
 // Une seule fois par session, au repos, et uniquement en ligne.
-(function(){
+// Le worker doit déjà servir la page, sinon ces fichiers lui échappent : à la
+// toute première visite, on attend sa prise de contrôle.
+function prechauffer(){
   try{
-    if(!('serviceWorker' in navigator) || !navigator.onLine) return;
+    if(!('serviceWorker' in navigator) || !navigator.onLine || !navigator.serviceWorker.controller) return;
     if(location.pathname === '/hors-ligne') return;
     if(sessionStorage.getItem('mb-offline-warm')) return;
     var run = function(){
@@ -105,7 +129,8 @@ if(navigator.storage && navigator.storage.persist){
     if('requestIdleCallback' in window) requestIdleCallback(run,{timeout:8000});
     else setTimeout(run,4000);
   }catch(e){}
-})();
+}
+prechauffer();
 `.trim(),
           }}
         />

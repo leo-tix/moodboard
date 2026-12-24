@@ -155,8 +155,15 @@ const REGLES = [
 // plus lourde fonction (une route /api qui embarque sharp). La marge est
 // volontairement large : il s'agit d'attraper une dérive d'un facteur deux,
 // pas de faire échouer un build parce qu'on a ajouté un composant.
+//
+// Relevé de 50 à 55 Mo le 2026-12-24 : les deux routes de capture de visite
+// (…/captures et …/convertir) sont les seules à réunir sharp (redresser la
+// photo) ET jsdom (nettoyer le texte lu sur un cartel), soit ~52 Mo. Les
+// autres routes de visite évitent ce cumul : voir lib/image/erreurs.ts.
+// Si TOUTES les routes d'image prennent ~17 Mo d'un coup, regarder d'abord si
+// pnpm-lock.yaml a perdu ses lignes « libc: » (sharp installé en double).
 const BUDGET_TOTAL_MO = 4500;
-const BUDGET_FONCTION_MO = 50;
+const BUDGET_FONCTION_MO = 55;
 
 // Échappatoire pour un déploiement urgent : le build passe, l'avertissement
 // reste. À n'utiliser que le temps de corriger.

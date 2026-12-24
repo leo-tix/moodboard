@@ -26,6 +26,7 @@
 import { DEFAULT_SPAN } from "@/lib/visits/bentoSpans";
 import {
   getLocalVisit,
+  libererCapture,
   listLocalVisits,
   updateLocalVisit,
   TYPE_TUILE,
@@ -34,7 +35,17 @@ import {
   type PendingDelete,
 } from "./localVisits";
 import { serverReachable } from "./useServerReachable";
-import { estRefusDefinitif, fetchAvecDelai, HttpError, OCCUPE, sousVerrou } from "./http";
+import {
+  chacunSonTour, delaiEnvoi, estRefusDefinitif, estSessionExpiree, fetchAvecDelai, HttpError, lireReponse as jsonOrThrow, MESSAGE_SESSION, OCCUPE,
+  POIDS_MAX, POIDS_PHOTO_MAX, sousVerrou, verifierPoids,
+} from "./http";
+import { ANALYSE_LOCALE_EVENT } from "./analyses";
+import { dater } from "./apercus";
+import { compteVerifie, estA } from "./compte";
+import { envoyerCapture } from "./envoiCapture";
+import { lireFichier } from "./fichiers";
+import { fondreDisposition, insererParPrisLe } from "./ordre";
+import { lireFiche } from "./outbox";
 
 export interface SyncResult {
   ok: boolean;
@@ -45,45 +56,24 @@ export interface SyncResult {
   occupe?: boolean;
 }
 
-async function jsonOrThrow(res: Response, quoi: string): Promise<Record<string, unknown>> {
-  // SESSION EXPIRÉE — cas courant après plusieurs heures hors ligne. Le proxy
-  // renvoie alors la page de connexion : une réponse 200 en HTML. Sans ce
-  // test, `res.ok` est vrai, `res.json()` échoue en silence et l'appelant
-  // conclut « le serveur n'a pas renvoyé d'identifiant » — un message trompeur
-  // pour un échec que seul un reconnexion résout (constaté le 2026-08-06).
-  const ct = res.headers.get("content-type") ?? "";
-  if (res.ok && !ct.includes("json")) {
-    throw new Error("Session expirée — rouvre l'application en ligne pour te reconnecter, puis réessaie.");
-  }
-  if (res.status === 401) {
-    throw new HttpError("Session expirée — reconnecte-toi, puis réessaie l'envoi.", 401);
-  }
-  if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: unknown };
-    // `error` est une CHAÎNE sur nos routes métier, mais un OBJET zod (issu de
-    // `error.flatten()`) sur un rejet de validation. Le passer tel quel à
-    // `new Error` donnait « [object Object] » — soit un échec de synchro sans
-    // motif lisible. On aplatit, et on garde toujours l'opération + le code.
-    const brut = data.error;
-    let motif = "";
-    if (typeof brut === "string") motif = brut;
-    else if (brut && typeof brut === "object") {
-      const f = brut as { fieldErrors?: Record<string, string[]>; formErrors?: string[] };
-      const champs = Object.entries(f.fieldErrors ?? {}).map(([c, m]) => `${c} : ${m.join(", ")}`);
-      motif = [...(f.formErrors ?? []), ...champs].join(" · ") || JSON.stringify(brut).slice(0, 120);
-    }
-    // HttpError (avec le code) : c'est lui qui permet de distinguer un refus
-    // définitif d'un bloc (on l'écarte, on continue) d'un incident passager
-    // (on arrête, on reprendra) — audit 2026-12-08.
-    throw new HttpError(`${quoi} — ${res.status}${motif ? ` : ${motif}` : ""}`, res.status);
-  }
-  return (await res.json().catch(() => ({}))) as Record<string, unknown>;
-}
-
 /** Bloc impossible à envoyer pour une raison locale (fichier disparu de
  *  l'appareil) : traité comme un refus définitif, il ne doit pas bloquer les
  *  autres. */
 class BlocIrrecuperable extends Error {}
+
+/** La session est-elle bien celle du propriétaire ? Redemandé au serveur. */
+async function aMoiEncore(proprietaire?: string): Promise<boolean> {
+  const s = await compteVerifie({ frais: true });
+  return s.etat === "ok" && estA({ proprietaire }, s.id);
+}
+
+/** Lève tant que la session n'est pas celle du propriétaire. */
+async function exigerCompte(proprietaire?: string): Promise<void> {
+  const s = await compteVerifie();
+  if (s.etat === "aucune") throw new HttpError(MESSAGE_SESSION, 401);
+  if (s.etat === "inconnue") throw new Error("Connexion interrompue — l'envoi reprendra tout seul.");
+  if (!estA({ proprietaire }, s.id)) throw new HttpError("Cette visite appartient à un autre compte. Elle partira quand il se reconnectera.", 401);
+}
 
 /** Écriture de la synchro : ciblée, sans toucher à la révision utilisateur. */
 const ecrire = (localId: string, mutate: (v: LocalVisit) => void | boolean) =>
@@ -102,10 +92,12 @@ const trouver = (v: LocalVisit, blockId: string) => v.blocks.find((b) => b.local
  *
  * `null` = on ne sait pas (réseau) : dans le doute on ne touche à rien.
  */
-async function visiteEncoreLa(serverId: string): Promise<boolean | null> {
+async function visiteEncoreLa(serverId: string, proprietaire?: string): Promise<boolean | null> {
   try {
     const res = await fetchAvecDelai(`/api/visits/${serverId}/layout`, {}, 15_000);
-    if (res.status === 404) return false;
+    // Connecté avec un AUTRE compte, la visite est tout aussi introuvable : la
+    // croire supprimée la recréerait chez lui.
+    if (res.status === 404) return (await aMoiEncore(proprietaire)) ? false : null;
     if (res.ok) return true;
     return null;                       // 401, 500… : indécidable
   } catch {
@@ -132,6 +124,7 @@ function oublierLeServeur(visit: LocalVisit): number {
   for (const b of visit.blocks) {
     b.dirty = undefined;
     b.syncError = undefined;
+    b.revTentee = undefined;
     if (b.type === "photo" && b.serverId) {
       b.uploadedId = b.serverId;
       b.serverId = undefined;
@@ -183,7 +176,8 @@ const SOUS_ROUTE: Partial<Record<string, string>> = {
 };
 
 function fichierOuErreur(block: LocalBlock): Blob {
-  if (!block.blob) throw new BlocIrrecuperable("Fichier introuvable sur l'appareil — impossible de l'envoyer.");
+  if (!block.blob?.size) throw new BlocIrrecuperable("Fichier introuvable sur l'appareil — impossible de l'envoyer.");
+  verifierPoids(block.blob, block.type === "photo" ? POIDS_PHOTO_MAX : POIDS_MAX);
   return block.blob;
 }
 
@@ -203,9 +197,13 @@ async function creerBloc(visitServerId: string, block: LocalBlock): Promise<stri
     const fd = new FormData();
     fd.append("file", fichierOuErreur(block), block.filename ?? "memo.webm");
     fd.append("durationSec", String(block.durationSec ?? 1));
+    if (block.captureId) fd.append("captureId", block.captureId);
+    if (block.prisLe) fd.append("prisLe", String(block.prisLe));
     if (block.transcript) fd.append("transcript", block.transcript);
     if (block.wordTimings?.length) fd.append("wordTimings", JSON.stringify(block.wordTimings));
-    const res = await fetchAvecDelai(`/api/visits/${visitServerId}/audio`, { method: "POST", body: fd });
+    const res = await fetchAvecDelai(
+      `/api/visits/${visitServerId}/audio`, { method: "POST", body: fd }, delaiEnvoi(block.blob?.size ?? 0),
+    );
     const audio = await jsonOrThrow(res, "Envoi d'un mémo vocal");
     return String(audio.id ?? "");
   }
@@ -244,6 +242,46 @@ async function creerBloc(visitServerId: string, block: LocalBlock): Promise<stri
   return block.localId;
 }
 
+/** La photo d'un bloc est encore en cours d'analyse : elle partira ensuite. */
+class PasEncore extends Error {}
+
+/**
+ * Capture (photo, texte lu) ou note : un seul envoi, rejouable. `placer: false`
+ * — la disposition est écrite à l'étape 3, avec tout le reste.
+ */
+async function envoyerBlocCapture(visitServerId: string, block: LocalBlock, titre: string): Promise<string> {
+  const captureId = block.captureId!;
+  const prisLe = block.prisLe ?? block.createdAt;
+  const fiche = await lireFiche(captureId);
+  if (!fiche) {
+    // Note tapée : tout est dans le bloc.
+    if (block.type !== "note") throw new BlocIrrecuperable("Fichier introuvable sur l'appareil — impossible de l'envoyer.");
+    return (await envoyerCapture(visitServerId, { captureId, prisLe, nature: "note", html: block.content ?? "" }, { placer: false })).id;
+  }
+  if (!fiche.analyse || !fiche.prete || fiche.correction) throw new PasEncore();
+  const fichier = await lireFichier(captureId);
+  if (!fichier) throw new BlocIrrecuperable("Fichier introuvable sur l'appareil — impossible de l'envoyer.");
+  verifierPoids(fichier, POIDS_PHOTO_MAX);
+  const texte = block.type === "note" ? fiche.analyse.texte : undefined;
+  const legende = typeof block.payload?.title === "string" ? block.payload.title.trim() : "";
+  const r = await envoyerCapture(visitServerId, {
+    captureId, prisLe, fichier,
+    nature: texte ? "texte" : "oeuvre",
+    cadre: fiche.analyse.cadre,
+    titre: legende || titre || undefined,
+    // Le texte du bloc, pas celui de la lecture : il a pu être corrigé.
+    html: texte ? block.content : undefined,
+    genre: texte?.genre,
+    champs: texte?.champs,
+  }, { placer: false });
+  // Le serveur a le dernier mot : un texte vidé de son texte y est une photo.
+  if (r.type === "image" && block.type === "note") block.type = "photo";
+  if (r.tile?.content.type === "image") await dater(r.id, r.tile.content.thumbnailKey).catch(() => {});
+  return r.id;
+}
+
+const parCapture = (b: LocalBlock) => !!b.captureId && !b.uploadedId && (b.type === "photo" || b.type === "note");
+
 /** Photo, temps 1 : envoi de l'image. Renvoie l'identifiant d'inspiration. */
 async function envoyerPhoto(block: LocalBlock, visitTitle: string): Promise<string> {
   const fd = new FormData();
@@ -255,7 +293,7 @@ async function envoyerPhoto(block: LocalBlock, visitTitle: string): Promise<stri
     ? block.payload.title.trim()
     : visitTitle;
   if (titrePhoto) fd.append("title", titrePhoto);
-  const up = await fetchAvecDelai("/api/upload/image", { method: "POST", body: fd });
+  const up = await fetchAvecDelai("/api/upload/image", { method: "POST", body: fd }, delaiEnvoi(block.blob?.size ?? 0));
   const img = await jsonOrThrow(up, "Envoi d'une photo");
   const inspirationId = String(img.inspirationId ?? "");
   if (!inspirationId) throw new Error("Le serveur n'a pas renvoyé d'identifiant d'image.");
@@ -384,7 +422,21 @@ async function traiterBloc(localId: string, visitServerId: string, blockId: stri
 
   if (!b.serverId) {
     let serverId: string;
-    if (b.type === "photo") {
+    if (parCapture(b)) {
+      // Avant de noter un envoi : tant que rien n'est parti, la photo se corrige.
+      const f = await lireFiche(b.captureId!);
+      if (f && (!f.analyse || !f.prete || f.correction)) throw new PasEncore();
+    }
+    if (b.captureId && b.revTentee === undefined) {
+      await ecrire(localId, (x) => {
+        const blk = trouver(x, blockId);
+        if (!blk) return false;
+        blk.revTentee = rev;
+      });
+    }
+    if (parCapture(b)) {
+      serverId = await envoyerBlocCapture(visitServerId, b, titre);
+    } else if (b.type === "photo") {
       let inspirationId = b.uploadedId;
       if (!inspirationId) {
         inspirationId = await envoyerPhoto(b, titre);
@@ -407,6 +459,7 @@ async function traiterBloc(localId: string, visitServerId: string, blockId: stri
     await ecrire(localId, (x) => {
       const blk = trouver(x, blockId);
       if (!blk) {
+        if ((x.pendingDeletes ?? []).some((p) => p.serverId === serverId)) return false;
         // Supprimé sur l'appareil PENDANT l'envoi : il existe maintenant côté
         // serveur, il faut donc l'y supprimer aussi.
         x.pendingDeletes = [...(x.pendingDeletes ?? []), { type: b.type, serverId }];
@@ -420,8 +473,14 @@ async function traiterBloc(localId: string, visitServerId: string, blockId: stri
       // protège plus rien et sature le téléphone (une visite = 50-100 Mo de
       // photos).
       blk.blob = undefined;
-      if ((blk.rev ?? 0) !== rev) blk.dirty = true;
+      // Modifié pendant l'envoi — ou depuis un premier envoi resté sans réponse,
+      // dont le serveur a pu garder l'ancienne version.
+      if ((blk.rev ?? 0) !== (b.revTentee ?? rev)) blk.dirty = true;
+      blk.type = b.type;
+      // L'envoi d'une capture ne porte que son titre.
+      if (parCapture(b) && b.type === "photo" && (b.payload?.author || b.payload?.year)) blk.dirty = true;
     });
+    if (b.captureId) await libererCapture(b.captureId);
     b.serverId = serverId;
   } else if (b.dirty && b.type !== "separator") {
     await modifierBloc(b, visitServerId);
@@ -466,7 +525,7 @@ async function rejouerSuppressions(localId: string, visitServerId: string): Prom
   return refusees;
 }
 
-type TuileServeur = { type: string; id: string; label?: unknown; [k: string]: unknown };
+type TuileServeur = { type: string; id: string; label?: unknown; prisLe?: number; [k: string]: unknown };
 
 /** Étape 3 — la disposition, construite à partir des identifiants SERVEUR.
  *
@@ -477,7 +536,13 @@ type TuileServeur = { type: string; id: string; label?: unknown; [k: string]: un
  *  — plus, pour les séparateurs (dont le libellé vit dans la disposition), les
  *  libellés modifiés et les séparateurs supprimés hors ligne.
  */
-async function pushLayout(visitServerId: string, visit: LocalVisit): Promise<void> {
+const pushLayout = (visitServerId: string, visit: LocalVisit): Promise<void> =>
+  // Lecture puis réécriture : deux visites hors ligne du même lieu et du même
+  // jour deviennent UNE visite côté serveur, et leurs synchros peuvent se
+  // croiser. À tour de rôle, sinon l'une efface les tuiles de l'autre.
+  chacunSonTour(`moodboard-disposition-${visitServerId}`, () => fondreEtEnvoyer(visitServerId, visit));
+
+async function fondreEtEnvoyer(visitServerId: string, visit: LocalVisit): Promise<void> {
   const tuileDe = (t: string) => TYPE_TUILE[t as keyof typeof TYPE_TUILE] ?? t;
   // Blocs refusés : pas d'identifiant serveur valable, pas de tuile.
   const blocks = visit.blocks.filter((b) => b.serverId && !b.syncError);
@@ -491,7 +556,7 @@ async function pushLayout(visitServerId: string, visit: LocalVisit): Promise<voi
   const parDefaut = (b: LocalBlock) => {
     const type = tuileDe(b.type);
     const span = DEFAULT_SPAN[type as keyof typeof DEFAULT_SPAN] ?? { w: 2, h: 1 };
-    return { type, id: b.serverId!, w: span.w, h: span.h, ...libelle(b) };
+    return { type, id: b.serverId!, w: span.w, h: span.h, prisLe: b.prisLe ?? b.createdAt, ...libelle(b) };
   };
 
   // REMAPPAGE : la disposition éditée hors ligne référence les identifiants
@@ -501,17 +566,20 @@ async function pushLayout(visitServerId: string, visit: LocalVisit): Promise<voi
   // tuiles de la grille (docs/carnet-hors-ligne.md §4).
   const layoutLocal = visit.layout ?? [];
   const placesLocalement = new Set(layoutLocal.map((t) => String(t.id)));
-  const locales: TuileServeur[] = [
+  let locales: TuileServeur[] = [
     // Disposition explicitement éditée hors ligne : on la respecte.
     ...layoutLocal.flatMap((t) => {
       const b = parLocal.get(String(t.id));
-      return b ? [{ ...t, id: b.serverId!, type: tuileDe(String(t.type)), ...libelle(b) }] : [];
+      return b
+        ? [{ ...t, prisLe: b.prisLe ?? b.createdAt, id: b.serverId!, type: tuileDe(b.type), ...libelle(b) }]
+        : [];
     }),
-    // Puis les blocs sans tuile (ordre de capture, formats par défaut) — un
-    // bloc capturé après la dernière édition de la disposition n'en aurait
-    // sinon jamais.
-    ...blocks.filter((b) => !placesLocalement.has(b.localId)).map(parDefaut),
   ];
+  // Puis les blocs sans tuile, à leur date de prise — un bloc capturé après la
+  // dernière édition de la disposition n'en aurait sinon jamais.
+  for (const b of blocks) {
+    if (!placesLocalement.has(b.localId)) locales = insererParPrisLe(locales, parDefaut(b));
+  }
 
   const sepSupprimes = new Set(
     (visit.pendingDeletes ?? []).filter((d) => d.type === "separator").map((d) => d.serverId),
@@ -546,14 +614,17 @@ async function pushLayout(visitServerId: string, visit: LocalVisit): Promise<voi
       return { ...t, label };
     });
 
-  const deja = new Set(existante.map((t) => `${t.type}:${t.id}`));
-  const ajouts = locales.filter((t) => !deja.has(`${t.type}:${t.id}`));
-  if (ajouts.length === 0 && !change) return; // rien de neuf à placer
+  const finale = fondreDisposition(fusion, locales, (t) => `${t.type}:${t.id}`);
+  if (finale.length === fusion.length && !change) return; // rien de neuf à placer
 
   const res = await fetchAvecDelai(`/api/visits/${visitServerId}/layout`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ layout: [...fusion, ...ajouts] }),
+    body: JSON.stringify({
+      layout: finale,
+      // Un intertitre ajouté ailleurs entre notre lecture et cet envoi reste.
+      separateursConnus: [...existante, ...finale].filter((t) => t.type === "separator").map((t) => t.id),
+    }),
   });
   await jsonOrThrow(res, "Mise en page du carnet");
 }
@@ -583,14 +654,18 @@ async function syncSousVerrou(localId: string, relancerRefus: boolean): Promise<
   const revDepart = depart.rev ?? 0;
   const titre = depart.exhibition?.trim() || depart.place;
 
+  // Réseau tombé entre-temps : rien n'est tenté, ce n'est pas un échec.
+  if ((await compteVerifie()).etat === "inconnue") return { ok: false, occupe: true, error: "Pas de connexion." };
+
   await ecrire(localId, (v) => { v.syncState = "syncing"; v.lastError = undefined; });
 
   try {
+    await exigerCompte(depart.proprietaire);
     // Visite déjà synchronisée : vérifier qu'elle EXISTE toujours avant de lui
     // envoyer quoi que ce soit. Sinon on retape indéfiniment sur un identifiant
     // mort et rien ne repart jamais.
     let perdus = 0;
-    if (depart.serverId && (await visiteEncoreLa(depart.serverId)) === false) {
+    if (depart.serverId && (await visiteEncoreLa(depart.serverId, depart.proprietaire)) === false) {
       await ecrire(localId, (v) => { perdus = oublierLeServeur(v); });
     }
 
@@ -605,6 +680,7 @@ async function syncSousVerrou(localId: string, relancerRefus: boolean): Promise<
     // Plusieurs passes : un bloc ajouté PENDANT l'envoi est pris dans la
     // suivante, au lieu d'attendre la prochaine synchro.
     const refusesIci = new Set<string>();
+    let passager: string | undefined;
     for (let passe = 0; passe < 3; passe++) {
       const v = await getLocalVisit(localId);
       if (!v) break;
@@ -614,14 +690,24 @@ async function syncSousVerrou(localId: string, relancerRefus: boolean): Promise<
       if (aTraiter.length === 0) break;
       for (const b of aTraiter) {
         try {
+          await exigerCompte(depart.proprietaire);
           await traiterBloc(localId, serverId, b.localId, titre);
         } catch (err) {
+          if (err instanceof PasEncore) { refusesIci.add(b.localId); continue; }
           const definitif = estRefusDefinitif(err) || err instanceof BlocIrrecuperable;
-          if (!definitif) throw err;
+          if (!definitif) {
+            // Session perdue ou réseau tombé : les suivants échoueraient
+            // pareil. Sinon c'est CET élément qui coince (trop lourd pour le
+            // réseau du moment, erreur du serveur) : les autres continuent.
+            if (estSessionExpiree(err) || !(await serverReachable())) throw err;
+            refusesIci.add(b.localId);
+            passager = (err as Error).message.slice(0, 200);
+            continue;
+          }
           // 404 : soit le bloc, soit la VISITE a disparu. Dans le second cas
           // tous les blocs seraient marqués refusés à tort — on arrête, la
           // prochaine synchro recréera la visite (cf. `visiteEncoreLa`).
-          if (err instanceof HttpError && err.status === 404 && (await visiteEncoreLa(serverId)) !== true) {
+          if (err instanceof HttpError && err.status === 404 && (await visiteEncoreLa(serverId, depart.proprietaire)) !== true) {
             throw err;
           }
           refusesIci.add(b.localId);
@@ -683,7 +769,9 @@ async function syncSousVerrou(localId: string, relancerRefus: boolean): Promise<
       }
       // Modifiée PENDANT la synchro (photo prise, note éditée…) : pas
       // « synchronisée » — la passe suivante enverra ce qui manque.
-      v.syncState = (v.rev ?? 0) !== revDepart ? "local" : "synced";
+      // De même s'il reste une photo en cours d'analyse.
+      v.syncState = (v.rev ?? 0) !== revDepart || v.blocks.some(aEnvoyer) ? "local" : "synced";
+      if (passager) avertissements.push(`Nouvel essai automatique — ${passager}`);
       v.lastError = avertissements.length > 0 ? avertissements.join(" ") : undefined;
     });
     return resultat;
@@ -780,5 +868,20 @@ export function ensureAutoSyncVisits(): void {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void tenter();
   });
+  // Une rafale analysée part en une fois, pas photo par photo.
+  let bientot: number | undefined;
+  window.addEventListener(ANALYSE_LOCALE_EVENT, () => {
+    window.clearTimeout(bientot);
+    bientot = window.setTimeout(() => void tenter(), 1500);
+  });
+  // Rester sur la même page suffit : sans ce réveil, un échec passager
+  // attendait le prochain changement de réseau. Les visites dont il ne reste
+  // que des éléments REFUSÉS n'y participent pas.
+  window.setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    void listLocalVisits().then((l) => {
+      if (l.some((v) => v.syncState !== "synced" && (v.syncState !== "error" || !v.blocks.some((b) => b.syncError)))) void tenter();
+    }).catch(() => {});
+  }, 45_000);
   void tenter();
 }

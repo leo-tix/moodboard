@@ -11,14 +11,14 @@ export function SectionNav({ tiles }: { tiles: BentoTile[] }) {
   if (sections.length === 0) return null;
 
   const go = (id: string) => {
-    document.getElementById(`sep-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    document.getElementById(`sep-${id}`)?.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
   };
 
   return (
     <nav aria-label="Parcours de la visite" className="mb-6 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4">
       <div className="flex items-center gap-2 mb-3">
-        <Route size={15} strokeWidth={2} className="text-[var(--text-tertiary)]" />
-        <span className="text-[11px] uppercase tracking-widest text-[var(--text-tertiary)] font-medium">Parcours de la visite</span>
+        <Route size={15} strokeWidth={2} className="text-[var(--text-secondary)]" />
+        <span className="text-[11px] uppercase tracking-widest text-[var(--text-secondary)] font-medium">Parcours de la visite</span>
       </div>
       <ol className="relative">
         {/* Trait vertical reliant les chapitres. */}

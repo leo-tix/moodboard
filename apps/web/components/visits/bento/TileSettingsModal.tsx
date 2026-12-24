@@ -3,7 +3,9 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Trash2, Star, Plus, CheckCircle2, Circle, ScanText, ImagePlus, Loader2, Palette, Pencil, Camera } from "lucide-react";
+import { ArrowDown, ArrowUp, X, Trash2, Star, Plus, CheckCircle2, Circle, ScanText, ImagePlus, Loader2, Palette, Pencil, Camera } from "lucide-react";
+import { ActionsPhoto } from "@/components/visits/capture/ActionsPhoto";
+import { ocrDisponible } from "@/lib/capture/ocr";
 import { NoteEditor } from "@/components/visits/NoteEditor";
 import { PlaceAutocomplete, type PlaceGeo } from "@/components/visits/PlaceAutocomplete";
 import { FormatPicker } from "@/components/visits/bento/FormatPicker";
@@ -12,7 +14,6 @@ import { isAutoHeight, isFicheContent, isNoteType, isSeparator, type TileWidth }
 import { getThumbnailUrl } from "@/lib/storage/urls";
 import { type CartelFields } from "@/lib/visits/cartelOcr";
 import { CartelScanModal } from "@/components/visits/bento/CartelScanModal";
-import { useServerReachable } from "@/lib/offline/useServerReachable";
 import { PaletteZoneModal } from "@/components/visits/bento/PaletteZoneModal";
 import { useBackToClose } from "@/hooks/useBackToClose";
 import { useKeyboardSafeViewport } from "@/components/visits/useKeyboardSafeViewport";
@@ -39,8 +40,15 @@ export interface TicketFormValues {
 }
 
 interface TileSettingsModalProps {
+  /** Visite EN LIGNE à laquelle appartient la tuile — active « Recadrer »,
+   *  « Lire le texte » et « Remplacer par la photo » (qui passent par le
+   *  serveur). Absent hors ligne. */
+  visitId?: string;
   tile: BentoTile | null;
   isMobile: boolean;
+  /** Avancer ou reculer la tuile d'un cran dans le carnet. */
+  onDeplacer?: (tile: BentoTile, sens: -1 | 1) => void;
+  position?: { rang: number; total: number };
   onClose: () => void;
   onSetFormat: (tile: BentoTile, w: TileWidth, h: 1 | 2) => void;
   onDelete: (tile: BentoTile) => void;
@@ -69,8 +77,11 @@ interface TileSettingsModalProps {
 // format, les champs propres au type, et la suppression. L'édition du texte se
 // fait ici UNIQUEMENT sur mobile (sur desktop elle est inline dans la tuile).
 export function TileSettingsModal({
+  visitId,
   tile,
   isMobile,
+  onDeplacer,
+  position,
   onClose,
   onSetFormat,
   onDelete,
@@ -189,7 +200,7 @@ export function TileSettingsModal({
           >
             <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)] flex-shrink-0">
               <p id="tile-settings-title" className="text-sm font-medium text-[var(--text-primary)]">{DRAWER_TITLES[tile.type]}</p>
-              <button onClick={requestClose} className="w-8 h-8 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors" aria-label="Fermer">
+              <button onClick={requestClose} className="-my-2 -mr-2.5 w-11 h-11 flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors" aria-label="Fermer">
                 <X size={16} strokeWidth={2} />
               </button>
             </div>
@@ -197,6 +208,11 @@ export function TileSettingsModal({
             <div className="p-4 overflow-y-auto flex-1 space-y-5">
               {!isSeparator(tile.type) && (
                 <FormatPicker type={tile.type} w={tile.w} h={tile.h} autoHeight={isAutoHeight(tile.type) || isFicheContent(tile.content)} onChange={(w, h) => onSetFormat(tile, w, h)} />
+              )}
+              {!isSeparator(tile.type) && tile.w === 1 && (
+                <p className="-mt-3 text-[11px] leading-snug text-[var(--text-secondary)]">
+                  Seule sur sa rangée, elle en prend toute la largeur{tile.type === "image" || tile.type === "sketch" ? ", image entière" : ""}.
+                </p>
               )}
 
               {tile.content.type === "separator" && (
@@ -215,6 +231,10 @@ export function TileSettingsModal({
                     placeholder="Écris… (titre, paragraphe, citation via la barre)"
                   />
                 </div>
+              )}
+
+              {visitId && (tile.content.type === "image" || tile.content.type === "note") && (
+                <ActionsPhoto key={`photo-${tile.id}`} visitId={visitId} tile={tile} onRemplacee={onClose} />
               )}
 
               {tile.content.type === "image" && (
@@ -246,10 +266,10 @@ export function TileSettingsModal({
                 />
               )}
               {tile.content.type === "embed" && tile.content.kind === "YOUTUBE" && (
-                <p className="text-xs text-[var(--text-tertiary)]">Vidéo YouTube — supprime et réajoute la tuile pour changer le lien.</p>
+                <p className="text-xs text-[var(--text-secondary)]">Vidéo YouTube — supprime et réajoute la tuile pour changer le lien.</p>
               )}
               {tile.content.type === "audio" && (
-                <p className="text-xs text-[var(--text-tertiary)]">Mémo vocal — passe la tuile en format « Grand » pour voir et éditer la transcription.</p>
+                <p className="text-xs text-[var(--text-secondary)]">Mémo vocal — passe la tuile en format « Grand » pour voir et éditer la transcription.</p>
               )}
               {tile.content.type === "map" && (
                 <MapForm key={tile.id} locationName={tile.content.locationName} latitude={tile.content.latitude} longitude={tile.content.longitude} onSave={(n, la, lo) => onSaveMap(tile.id, n, la, lo)} />
@@ -303,15 +323,34 @@ export function TileSettingsModal({
             </div>
 
             <div className="px-4 py-3 border-t border-[var(--border-subtle)] flex-shrink-0">
+              {onDeplacer && position && position.total > 1 && !confirmDelete && (
+                <div className="flex items-center gap-2 mb-1">
+                  {([-1, 1] as const).map((sens) => (
+                    <button
+                      key={sens}
+                      type="button"
+                      onClick={() => onDeplacer(tile, sens)}
+                      // Pas `disabled` : au clavier, le focus serait perdu en butée.
+                      aria-disabled={sens === -1 ? position.rang <= 0 : position.rang >= position.total - 1}
+                      aria-label={sens === -1 ? "Placer avant la précédente" : "Placer après la suivante"}
+                      className={cn("flex-1 min-h-11 flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-default)] text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface)] aria-disabled:opacity-40 transition-colors touch-manipulation", sens === 1 && "order-3")}
+                    >
+                      {sens === -1 ? <><ArrowUp size={14} strokeWidth={2} aria-hidden /> Avant</> : <>Après <ArrowDown size={14} strokeWidth={2} aria-hidden /></>}
+                    </button>
+                  ))}
+                  {/* La grille est derrière : c'est ici qu'on voit la tuile bouger. */}
+                  <span role="status" className="order-2 text-xs text-[var(--text-secondary)] tabular-nums whitespace-nowrap">{position.rang + 1} sur {position.total}</span>
+                </div>
+              )}
               {confirmDelete ? (
                 <div className="flex items-center gap-2">
-                  <button onClick={() => { onDelete(tile); onClose(); }} className="flex-1 px-3 py-2 text-xs rounded-lg bg-red-500/90 text-white hover:bg-red-500 transition-colors">
+                  <button onClick={() => { onDelete(tile); onClose(); }} className="flex-1 px-3 min-h-11 text-xs rounded-lg bg-red-700 text-white hover:bg-red-600 transition-colors">
                     {tile.type === "image" ? "Retirer du carnet" : "Supprimer définitivement"}
                   </button>
-                  <button onClick={() => setConfirmDelete(false)} className="px-3 py-2 text-xs rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors">Annuler</button>
+                  <button onClick={() => setConfirmDelete(false)} className="px-3 min-h-11 text-xs rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors">Annuler</button>
                 </div>
               ) : (
-                <button onClick={() => setConfirmDelete(true)} className="flex items-center gap-2 px-3 py-2 text-xs rounded-lg text-red-400 hover:bg-[var(--bg-surface)] transition-colors">
+                <button onClick={() => setConfirmDelete(true)} className="flex items-center gap-2 px-3 min-h-11 text-xs rounded-lg text-red-400 hover:bg-[var(--bg-surface)] transition-colors">
                   <Trash2 size={13} strokeWidth={1.75} />
                   {tile.type === "image" ? "Retirer du carnet" : "Supprimer"}
                 </button>
@@ -353,9 +392,7 @@ function ImageForm({ title, author, year, showTitle, fitContain, onSave, onToggl
   const [scanFile, setScanFile] = useState<File | null>(null);
   const galleryRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
-  // Le scan repose sur tesseract.js et ses données de langue, téléchargés à
-  // l'usage : indisponible sans réseau. La saisie manuelle, elle, fonctionne.
-  const scanHorsLigne = useServerReachable() === false;
+  const scanIndisponible = !ocrDisponible();
 
   const onPick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -380,14 +417,14 @@ function ImageForm({ title, author, year, showTitle, fitContain, onSave, onToggl
       {/* Scan d'un cartel pour pré-remplir (même OCR que le module Cartel). */}
       <div>
         <div className="flex items-center gap-1.5">
-          <button type="button" disabled={scanHorsLigne} onClick={() => galleryRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+          <button type="button" disabled={scanIndisponible} onClick={() => galleryRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
             <ImagePlus size={13} strokeWidth={2} /> Galerie
           </button>
-          <button type="button" disabled={scanHorsLigne} onClick={() => cameraRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)] transition-opacity disabled:opacity-40 disabled:cursor-not-allowed">
+          <button type="button" disabled={scanIndisponible} onClick={() => cameraRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)] transition-opacity disabled:opacity-40 disabled:cursor-not-allowed">
             <ScanText size={13} strokeWidth={2} /> Scanner le cartel
           </button>
         </div>
-        <p className="text-[10px] text-[var(--text-tertiary)] mt-1 leading-snug">{scanHorsLigne ? "Scan indisponible hors ligne (la reconnaissance de texte se télécharge à l'usage). La saisie manuelle fonctionne." : "Prends le cartel en photo pour pré-remplir titre / auteur / année."}</p>
+        <p className="text-[11px] text-[var(--text-secondary)] mt-1 leading-snug">{scanIndisponible ? "Ce navigateur ne sait pas lire le texte d'une photo. La saisie manuelle fonctionne." : "Prends le cartel en photo pour pré-remplir titre / auteur / année, même hors ligne."}</p>
         <input ref={galleryRef} type="file" accept="image/*" onChange={onPick} className="hidden" />
         <input ref={cameraRef} type="file" accept="image/*" capture="environment" onChange={onPick} className="hidden" />
       </div>
@@ -429,7 +466,7 @@ function SeparatorForm({ label, onSave }: { label: string; onSave: (label: strin
           placeholder="Ex. Salle des impressionnistes"
         />
       </Field>
-      <p className="text-[10px] text-[var(--text-tertiary)] leading-snug">Le séparateur prend toute la largeur et apparaît dans le sommaire en haut du carnet.</p>
+      <p className="text-[11px] text-[var(--text-secondary)] leading-snug">Le séparateur prend toute la largeur et apparaît dans le sommaire en haut du carnet.</p>
     </div>
   );
 }
@@ -456,7 +493,7 @@ function FicheForm({
 }) {
   return (
     <div className="space-y-3">
-      <p className="text-[11px] text-[var(--text-tertiary)] uppercase tracking-wide">Affichage</p>
+      <p className="text-[11px] text-[var(--text-secondary)] uppercase tracking-wide">Affichage</p>
       {hasImage && (
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs text-[var(--text-secondary)]">Portrait</span>
@@ -540,7 +577,7 @@ function ChecklistForm({ title, items, onSave }: { title: string; items: Checkli
         {list.map((it) => (
           <div key={it.id} className="flex items-center gap-2">
             <button type="button" onClick={() => toggle(it.id)} className="flex-shrink-0" aria-label={it.done ? "Décocher" : "Cocher"}>
-              {it.done ? <CheckCircle2 size={18} strokeWidth={2} className="text-[var(--accent)]" /> : <Circle size={18} strokeWidth={2} className="text-[var(--text-tertiary)]" />}
+              {it.done ? <CheckCircle2 size={18} strokeWidth={2} className="text-[var(--accent)]" /> : <Circle size={18} strokeWidth={2} className="text-[var(--text-secondary)]" />}
             </button>
             <input
               value={it.text}
@@ -549,7 +586,7 @@ function ChecklistForm({ title, items, onSave }: { title: string; items: Checkli
               placeholder="Élément…"
               className="flex-1 bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--text-tertiary)] placeholder:text-[var(--text-tertiary)]"
             />
-            <button type="button" onClick={() => remove(it.id)} className="flex-shrink-0 w-7 h-7 flex items-center justify-center text-[var(--text-tertiary)] hover:text-red-400 transition-colors" aria-label="Supprimer l'élément">
+            <button type="button" onClick={() => remove(it.id)} className="flex-shrink-0 w-7 h-7 flex items-center justify-center text-[var(--text-secondary)] hover:text-red-400 transition-colors" aria-label="Supprimer l'élément">
               <X size={14} strokeWidth={2} />
             </button>
           </div>
@@ -580,7 +617,7 @@ function TimelineForm({ title, events, onSave }: { title: string; events: Timeli
       <div className="space-y-3">
         {list.map((ev) => (
           <div key={ev.id} className="rounded-lg border border-[var(--border-subtle)] p-2.5 space-y-2 relative">
-            <button type="button" onClick={() => remove(ev.id)} className="absolute top-1.5 right-1.5 w-6 h-6 flex items-center justify-center text-[var(--text-tertiary)] hover:text-red-400 transition-colors" aria-label="Supprimer le jalon">
+            <button type="button" onClick={() => remove(ev.id)} className="absolute top-1.5 right-1.5 w-6 h-6 flex items-center justify-center text-[var(--text-secondary)] hover:text-red-400 transition-colors" aria-label="Supprimer le jalon">
               <X size={13} strokeWidth={2} />
             </button>
             <input value={ev.dateText} onChange={(e) => patch(ev.id, "dateText", e.target.value)} onBlur={() => onSave(t, list)} placeholder="Date (ex. 1872)" className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--text-tertiary)] placeholder:text-[var(--text-tertiary)]" />
@@ -612,9 +649,7 @@ function CartelForm({
     room: content.room ?? "",
     notes: content.notes ?? "",
   });
-  // Le scan repose sur tesseract.js et ses données de langue, téléchargés à
-  // l'usage : indisponible sans réseau. La saisie manuelle, elle, fonctionne.
-  const scanHorsLigne = useServerReachable() === false;
+  const scanIndisponible = !ocrDisponible();
   const [scanFile, setScanFile] = useState<File | null>(null);
   const galleryRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
@@ -650,14 +685,14 @@ function CartelForm({
           recadrage → OCR → pré-remplissage. L'image n'est PAS stockée. */}
       <div>
         <div className="flex items-center gap-1.5">
-          <button type="button" disabled={scanHorsLigne} onClick={() => galleryRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+          <button type="button" disabled={scanIndisponible} onClick={() => galleryRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
             <ImagePlus size={13} strokeWidth={2} /> Galerie
           </button>
-          <button type="button" disabled={scanHorsLigne} onClick={() => cameraRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)] transition-opacity disabled:opacity-40 disabled:cursor-not-allowed">
+          <button type="button" disabled={scanIndisponible} onClick={() => cameraRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)] transition-opacity disabled:opacity-40 disabled:cursor-not-allowed">
             <ScanText size={13} strokeWidth={2} /> Scanner un cartel
           </button>
         </div>
-        <p className="text-[10px] text-[var(--text-tertiary)] mt-1 leading-snug">{scanHorsLigne ? "Scan indisponible hors ligne (la reconnaissance de texte se télécharge à l'usage). La saisie manuelle fonctionne." : "Recadre la zone du cartel, l'OCR pré-remplit les champs (image non conservée)."}</p>
+        <p className="text-[11px] text-[var(--text-secondary)] mt-1 leading-snug">{scanIndisponible ? "Ce navigateur ne sait pas lire le texte d'une photo. La saisie manuelle fonctionne." : "Recadre la zone du cartel, les champs se pré-remplissent, même hors ligne (image non conservée)."}</p>
         <input ref={galleryRef} type="file" accept="image/*" onChange={onPick} className="hidden" />
         <input ref={cameraRef} type="file" accept="image/*" capture="environment" onChange={onPick} className="hidden" />
       </div>
@@ -721,7 +756,7 @@ function TicketForm({
           <img src={getThumbnailUrl(content.thumbnailKey)} alt="" className="w-14 h-14 rounded-lg object-cover border border-[var(--border-subtle)] flex-shrink-0" />
         ) : (
           <div className="w-14 h-14 rounded-lg bg-[var(--bg-base)] border border-dashed border-[var(--border-default)] flex items-center justify-center flex-shrink-0">
-            <ImagePlus size={18} className="text-[var(--text-tertiary)]" />
+            <ImagePlus size={18} className="text-[var(--text-secondary)]" />
           </div>
         )}
         {/* Deux options : choisir dans la galerie (input sans `capture`) ou
@@ -745,7 +780,7 @@ function TicketForm({
               <Camera size={13} strokeWidth={2} /> Photo
             </button>
           </div>
-          {content.thumbnailKey && <span className="text-[10px] text-[var(--text-tertiary)]">Remplacer la photo du billet</span>}
+          {content.thumbnailKey && <span className="text-[11px] text-[var(--text-secondary)]">Remplacer la photo du billet</span>}
         </div>
         <input ref={galleryRef} type="file" accept="image/*" onChange={onPick} className="hidden" />
         <input ref={cameraRef} type="file" accept="image/*" capture="environment" onChange={onPick} className="hidden" />
@@ -843,7 +878,7 @@ function PaletteForm({
             <div key={i} className="flex items-center gap-2">
               <input type="color" value={c} onChange={(e) => setColorAt(i, e.target.value)} onBlur={() => onSave(title, colors)} className="w-8 h-8 rounded border border-[var(--border-subtle)] bg-transparent cursor-pointer flex-shrink-0 p-0" />
               <span className="text-xs font-mono text-[var(--text-secondary)] uppercase flex-1">{c}</span>
-              <button type="button" onClick={() => removeAt(i)} className="w-7 h-7 flex items-center justify-center text-[var(--text-tertiary)] hover:text-red-400 transition-colors" aria-label="Retirer la couleur">
+              <button type="button" onClick={() => removeAt(i)} className="w-7 h-7 flex items-center justify-center text-[var(--text-secondary)] hover:text-red-400 transition-colors" aria-label="Retirer la couleur">
                 <X size={13} strokeWidth={2} />
               </button>
             </div>
@@ -895,7 +930,7 @@ function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boolean) =
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <label className="block space-y-1">
-      <span className="text-[11px] text-[var(--text-tertiary)] uppercase tracking-wide">{label}</span>
+      <span className="text-[11px] text-[var(--text-secondary)] uppercase tracking-wide">{label}</span>
       {children}
     </label>
   );

@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
-import { db } from "@/lib/db";
-import { uploadToR2 } from "@/lib/storage/r2";
+import { ImportDecodeError } from "@/lib/image/erreurs";
 import { processImage } from "@/lib/image/process";
-import { extractColors } from "@/lib/image/colors";
+import { persistImportedImage } from "@/lib/image/persistImport";
 import { checkUploadAllowed, checkMimeType, checkImageFormat, QUOTA } from "@/lib/storage/quota";
-import { randomUUID } from "crypto";
 import path from "path";
 
 export async function POST(req: NextRequest) {
@@ -49,6 +47,7 @@ export async function POST(req: NextRequest) {
     const buffer = Buffer.from(await file.arrayBuffer());
     processed = await processImage(buffer);
   } catch (error) {
+    if (error instanceof ImportDecodeError) return NextResponse.json({ error: error.message }, { status: 400 });
     // Décodage impossible : format exotique (HEIC non converti par le client,
     // RAW…) ou fichier corrompu. Message EXPLICITE — un 500 générique laissait
     // l'utilisateur sans piste (retour 2026-08-05).
@@ -76,75 +75,21 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: finalCheck.reason }, { status: 413 });
     }
 
-    const uuid = randomUUID();
-    const storageKey = `images/${uuid}.webp`;
-    const thumbnailKey = `thumbs/${uuid}.webp`;
-
     // Titre par défaut = nom du fichier sans extension
     const defaultTitle =
       title.trim() ||
       path.basename(file.name, path.extname(file.name)).replace(/[-_]/g, " ");
 
-    // Upload vers R2 et création en DB en parallèle
-    const [inspiration] = await Promise.all([
-      db.inspiration.create({
-        data: {
-          userId,
-          title: defaultTitle,
-          status: "PROCESSING",
-          mediaType: "IMAGE",
-          source: source.trim() || undefined,
-          sourceUrl: sourceUrl.trim() || undefined,
-        },
-      }),
-      uploadToR2(storageKey, processed.original, "image/webp"),
-      uploadToR2(thumbnailKey, processed.thumbnail, "image/webp"),
-    ]);
-
-    // Couleurs extraites en parallèle avec création de l'image
-    const colors = await extractColors(processed.original);
-
-    await db.image.create({
-      data: {
-        inspirationId: inspiration.id,
-        filename: `${uuid}.webp`,
-        originalName: file.name,
-        mimeType: processed.mimeType,
-        size: processed.size,
-        thumbnailSize: processed.thumbnail.length,
-        width: processed.width,
-        height: processed.height,
-        storageKey,
-        thumbnailKey,
-        blurHash: processed.blurHash,
-        isMain: true,
-        isAnimated: processed.isAnimated,
-      },
-    });
-
-    if (colors.length > 0) {
-      await db.inspirationColor.createMany({
-        data: colors.map((c, i) => ({
-          inspirationId: inspiration.id,
-          hex: c.hex,
-          r: c.r,
-          g: c.g,
-          b: c.b,
-          percentage: c.percentage,
-          order: i,
-        })),
-      });
-    }
-
-    // Passe en READY
-    await db.inspiration.update({
-      where: { id: inspiration.id },
-      data: { status: "READY" },
+    const { inspirationId, storageKey, thumbnailKey } = await persistImportedImage({
+      userId,
+      processed,
+      originalName: file.name,
+      inspiration: { title: defaultTitle, source: source.trim(), sourceUrl: sourceUrl.trim() },
     });
 
     return NextResponse.json({
       success: true,
-      inspirationId: inspiration.id,
+      inspirationId,
       image: { storageKey, thumbnailKey, blurHash: processed.blurHash },
     });
   } catch (error) {

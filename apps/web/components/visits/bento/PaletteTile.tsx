@@ -52,7 +52,7 @@ export function PaletteTile({ content, w, h }: { content: PaletteContent; w: num
       </div>
 
       {empty && (
-        <p className="text-[10px] text-[var(--text-tertiary)] italic px-3 py-1.5 leading-tight">{compact ? "Palette vide" : "Appuie pour extraire une palette d\u2019une photo"}</p>
+        <p className="text-[11px] text-[var(--text-secondary)] italic px-3 py-1.5 leading-tight">{compact ? "Palette vide" : "Appuie pour extraire une palette d\u2019une photo"}</p>
       )}
     </div>
   );

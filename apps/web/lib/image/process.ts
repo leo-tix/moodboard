@@ -1,5 +1,6 @@
 import sharp from "sharp";
 import { encode } from "blurhash";
+import { ImportDecodeError } from "@/lib/image/erreurs";
 
 const MAX_WIDTH = 2400;
 const MAX_WIDTH_ANIMATED = 1200; // limite plus basse pour les animés (perf)
@@ -21,6 +22,32 @@ export interface ProcessedImage {
   // déclaré par le client (souvent vide sous Windows pour .webp / .avif).
   sourceFormat: string;
 }
+
+// ── Garde-fou mémoire ─────────────────────────────────────────────────────────
+//
+// Le poids d'un fichier ne dit rien de sa taille décodée : un PNG uni de 757 Ko
+// en 16000×16000 occupe 1 Go en mémoire, assez pour tuer la fonction. Le plafond
+// laisse passer les capteurs de 108 Mpx (12000×9000) ; au-delà, refus clair.
+export const MAX_PIXELS = 120_000_000;
+
+/** Vérifie les dimensions ANNONCÉES par l'en-tête, avant tout décodage. Une
+ *  image illisible passe : le décodage qui suit donnera le bon message. */
+export async function exigerPixelsRaisonnables(buffer: Buffer): Promise<void> {
+  const m = await sharp(buffer).metadata().catch(() => null);
+  if (m) refuserSiTropGrande(m.width ?? 0, m.height ?? 0);
+}
+
+function refuserSiTropGrande(w: number, h: number) {
+  if (w * h > MAX_PIXELS) {
+    throw new ImportDecodeError(
+      `Image trop grande (${w} × ${h} pixels). Maximum : ${MAX_PIXELS / 1e6} millions de pixels.`,
+    );
+  }
+}
+
+/** Lecture séquentielle : l'image est réduite au fil du décodage au lieu d'être
+ *  dépliée en entier. */
+export const ouvrirBorne = (buffer: Buffer) => sharp(buffer, { limitInputPixels: MAX_PIXELS, sequentialRead: true });
 
 // ── Détection animation ────────────────────────────────────────────────────────
 
@@ -44,32 +71,59 @@ async function detectAnimation(
 
 export async function processImage(inputBuffer: Buffer): Promise<ProcessedImage> {
   const info = await detectAnimation(inputBuffer);
+  refuserSiTropGrande(info.width, info.height); // par image de l'animation
   const processed = info.animated
     ? await processAnimated(inputBuffer, info)
     : await processStatic(inputBuffer);
   return { ...processed, sourceFormat: info.format };
 }
 
-// ── Pipeline image statique (inchangé) ────────────────────────────────────────
+/** Pixels bruts issus d'un redressement (lib/capture/geometrie.ts). */
+export interface PixelsBruts {
+  data: Uint8Array | Uint8ClampedArray;
+  width: number;
+  height: number;
+  channels: 3 | 4;
+}
+
+/** Même pipeline que processImage, depuis des pixels déjà décodés : passer par
+ *  un encodage intermédiaire coûterait une seconde pour rien. */
+export async function processPixels(px: PixelsBruts): Promise<ProcessedImage> {
+  const data = Buffer.from(px.data.buffer, px.data.byteOffset, px.data.byteLength);
+  const ouvrir = () => sharp(data, { raw: { width: px.width, height: px.height, channels: px.channels } });
+  return { ...(await encoderStatique(ouvrir, px.width)), sourceFormat: "raw" };
+}
+
+// ── Pipeline image statique ───────────────────────────────────────────────────
 
 async function processStatic(inputBuffer: Buffer): Promise<Omit<ProcessedImage, "sourceFormat">> {
   const meta = await sharp(inputBuffer).metadata();
-  const originalWidth = meta.width ?? MAX_WIDTH;
+  return encoderStatique(() => ouvrirBorne(inputBuffer), meta.width ?? MAX_WIDTH);
+}
+
+async function encoderStatique(
+  ouvrir: () => sharp.Sharp,
+  originalWidth: number,
+): Promise<Omit<ProcessedImage, "sourceFormat">> {
   const needsResize = originalWidth > MAX_WIDTH;
 
-  const original = await sharp(inputBuffer)
+  const original = await ouvrir()
     .resize(needsResize ? MAX_WIDTH : undefined, undefined, { withoutEnlargement: true })
     .webp({ quality: QUALITY })
     .toBuffer();
 
   const originalMeta = await sharp(original).metadata();
 
-  const thumbnail = await sharp(inputBuffer)
+  // Grande source : la suite part de l'original déjà réduit. La redécoder à
+  // chaque fois montait à 1 Go pour un JPEG progressif de 108 Mpx.
+  const reduite = needsResize ? () => sharp(original) : ouvrir;
+
+  const thumbnail = await reduite()
     .resize(THUMB_WIDTH, undefined, { withoutEnlargement: true })
     .webp({ quality: 80 })
     .toBuffer();
 
-  const { data: pixelData, info: rawInfo } = await sharp(inputBuffer)
+  const { data: pixelData, info: rawInfo } = await reduite()
     .resize(32, 32, { fit: "inside" })
     .ensureAlpha()
     .raw()

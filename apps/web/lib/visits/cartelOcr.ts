@@ -1,6 +1,6 @@
 // OCR d'un cartel de musée → pré-remplissage des champs (Phase 4, 2026-07-18 ;
-// parseur repensé 2026-07-19). tesseract.js est importé DYNAMIQUEMENT (~lourd,
-// wasm + données de langue chargées à la demande) : hors du bundle initial.
+// parseur repensé 2026-07-19). La lecture elle-même est dans lib/capture/ocr.ts
+// (moteur embarqué, hors ligne), importé dynamiquement.
 // Tout est best-effort : en cas d'échec on retombe sur la saisie manuelle.
 //
 // Le découpage en champs gère les DEUX conventions de cartel :
@@ -26,6 +26,8 @@ const MEDIUM_KEYWORDS = [
   "céramique", "porcelaine", "faïence", "verre", "tapisserie", "estampe",
   "linogravure", "sérigraphie", "collage", "vélin", "marouflé",
   "oil on canvas", "oil on", "acrylic", "engraving", "etching", "print on",
+  "oil paint", "on canvas", "on paper", "on board", "on wood", "on linen", "watercolour", "watercolor",
+  "charcoal", "gelatin silver", "photogravure", "screenprint", "lithograph", "woodcut", "mixed media",
 ];
 
 const NOISE_RES: RegExp[] = [
@@ -33,13 +35,14 @@ const NOISE_RES: RegExp[] = [
   /^collection particuli/i, /^private collection/i, /^coll\.\s/i,
   /^don\b/i, /\bachat\b/i, /\bpurchase\b/i, /^mnbaq/i, /^mus[ée]e\b/i, /^museum\b/i,
   /^\(?\d{3,4}\.\d+\)?$/,          // inventaire (1934.148)
-  /^[A-Z]{1,3}\s?\d{3,}[A-Z]?$/,   // cote type W21839
+  /^[A-Z]{1,3}\s?\d{3,}[A-Z]?(?:[-–]\d+)?$/, // cote type W21839, T13750-8
+  /^(?:presented|purchased|lent|bequeathed|accepted|acquired) (?:by|from|as|with|in|\d)/i,
   /estampe num[ée]rot/i, /numbered/i, /^[ée]dition\b/i,
 ];
 
 const YEAR = "(?:1[0-9]{3}|20[0-9]{2})";
 const DASH = "[-–—]";
-const dimRe = /\d+([.,]\d+)?\s*[x×]\s*\d+([.,]\d+)?(\s*[x×]\s*\d+([.,]\d+)?)?\s*(cm|mm|m)\b/i;
+export const dimRe = /\d+([.,]\d+)?\s*[x×]\s*\d+([.,]\d+)?(\s*[x×]\s*\d+([.,]\d+)?)?\s*(cm|mm|m)\b/i;
 const lifeInline = new RegExp(`^(.+?)\\s*[(（]\\s*${YEAR}\\s*${DASH}\\s*${YEAR}\\s*[)）]\\s*$`);
 const lifeStandalone = new RegExp(`^[(（]?\\s*${YEAR}\\s*${DASH}\\s*${YEAR}\\s*[)）]?$`);
 const lifeWithPlaces = new RegExp(`${YEAR}\\D{0,40}${DASH}\\D{0,40}${YEAR}`);
@@ -48,11 +51,20 @@ const standaloneYear = new RegExp(`^[(（]?\\s*(${YEAR})\\s*[)）]?$`);
 const trailingYear = new RegExp(`[,]\\s*(${YEAR})\\s*$`);
 
 const isNoise = (l: string) => NOISE_RES.some((re) => re.test(l.trim()));
-const isLifeLine = (l: string) => lifeStandalone.test(l) || (lifeWithPlaces.test(l) && l.length < 60 && !dimRe.test(l));
+// Une vie dure : « 1865-1870 » est la date d'une œuvre, pas celle d'un peintre.
+const dureeDeVie = (l: string) => {
+  const a = l.match(new RegExp(YEAR, "g"));
+  return !!a && a.length >= 2 && Number(a[1]) - Number(a[0]) >= 15 && Number(a[1]) - Number(a[0]) <= 110;
+};
+export const isLifeLine = (l: string) => dureeDeVie(l)
+  && (lifeStandalone.test(l.trim()) || (lifeWithPlaces.test(l) && l.length < 60 && !dimRe.test(l)));
+// Dates d'œuvre écrites en toutes lettres : « Vers 1893 », « 1865-1870 », « XIXe siècle ».
+const dateOeuvre = new RegExp(`^(?:(?:vers|v\\.|c\\.|ca\\.?|circa|avant|après|before|after)\\s*)?${YEAR}(?:\\s*${DASH}\\s*(?:${YEAR}|\\d{2}))?$`, "i");
+const siecle = /\b[IVX]{1,5}(?:e|ème|er)?\s+si[èe]cle\b|\b\d{1,2}(?:th|st|nd|rd) century\b/i;
 
 // Détection d'un mot-clé « technique » en respectant les frontières de mot
 // (Unicode) — sinon « étoiles » contiendrait « toile ».
-function hasMediumKeyword(line: string): boolean {
+export function hasMediumKeyword(line: string): boolean {
   const low = line.toLowerCase();
   return MEDIUM_KEYWORDS.some((k) => {
     let from = 0;
@@ -109,8 +121,46 @@ function joinWrappedLines(lines: string[]): string {
   return out.join("\n");
 }
 
+const nomEtAnnees = new RegExp(`^(\\p{Lu}[^\\d,;:]{2,45}?)\\s+(?:born\\s+|b\\.\\s*)?${YEAR}(?:\\s*${DASH}\\s*${YEAR})?$`, "u");
+const origines = /^(?:born|lives|works|worked|née?)\b/i;
+const finAnnee = new RegExp(`^(.*\\S)\\s+((?:c\\.\\s*)?${YEAR}(?:\\s*${DASH}\\s*(?:${YEAR}|\\d{1,2}))?)$`);
+
+/**
+ * Convention des musées britanniques, sans ponctuation : « René Magritte
+ * 1898–1967 » / « Born Belgium, … » / « Man with a Newspaper 1928 » / titre
+ * traduit / technique. Rend ces lignes d'en-tête (le titre replié recollé), ou
+ * null. L'année du nom seul (« Peter Doig 1959 ») est une naissance.
+ */
+export function enteteAnglais(lines: string[]): { champs: CartelFields; lignes: string[]; prises: number } | null {
+  const nom = lines[0]?.match(nomEtAnnees);
+  if (!nom || !origines.test(lines[1] ?? "")) return null;
+  // Le lieu de naissance peut se replier ; le titre, lui, finit par son année.
+  let fin = -1;
+  for (let i = 2; i < Math.min(lines.length, 5) && fin < 0; i++) if (finAnnee.test(lines[i])) fin = i;
+  if (fin < 0) return null;
+  const titre = lines.slice(2, fin + 1).join(" "), t = titre.match(finAnnee)!;
+  const champs: CartelFields = { artist: nom[1].trim(), artworkTitle: t[1].replace(/,$/, ""), dateText: t[2] };
+  const lignes = [lines[0], lines[1], titre];
+  let prises = fin + 1;
+  const support = lines.findIndex((l, i) => i > fin && i <= fin + 3 && l.length < 90 && hasMediumKeyword(l) && !/[.!?]$/.test(l));
+  if (support > 0) {
+    champs.medium = lines[support].replace(dimRe, "").replace(/[,;]\s*$/, "").trim();
+    const l = lines.slice(prises, support + 1);
+    lignes.push(...l.map((x) => x.replace(/^l(?=['’]\p{Lu})/u, "L")));
+    prises = support + 1;
+  }
+  return { champs, lignes, prises };
+}
+
 export function parseCartel(raw: string): CartelFields {
   let lines = raw.split("\n").map((l) => l.trim()).filter((l) => l.length > 1);
+  const anglais = enteteAnglais(lines);
+  if (anglais) {
+    const { champs, lignes, prises } = anglais;
+    const dims = lines.find((l) => dimRe.test(l))?.match(dimRe)![0].trim();
+    const notes = [...lignes.slice(3).filter((l) => !champs.medium || !l.startsWith(champs.medium)), ...lines.slice(prises)].filter((l) => !isNoise(l));
+    return { ...champs, ...(dims ? { dimensions: dims } : {}), ...(notes.length ? { notes: joinWrappedLines(notes) } : {}) };
+  }
   lines = dropBilingualDuplicate(lines);
   const fields: CartelFields = {};
   const used = new Set<number>();
@@ -169,7 +219,7 @@ export function parseCartel(raw: string): CartelFields {
 
   // Titre + convention (titre-d'abord si un candidat précède l'artiste)
   const isCandidate = (i: number) =>
-    i >= 0 && i < lines.length && !used.has(i) && !isNoise(lines[i]) && !isLifeLine(lines[i]) && i !== mediumIdx && i !== dimsIdx;
+    i >= 0 && i < lines.length && !used.has(i) && !isNoise(lines[i]) && !isLifeLine(lines[i]) && !dateOeuvre.test(lines[i]) && i !== mediumIdx && i !== dimsIdx;
   let titleIdx = -1;
   for (let i = 0; i < artistIdx; i++) { if (isCandidate(i)) { titleIdx = i; break; } }
   if (titleIdx === -1) {
@@ -181,13 +231,21 @@ export function parseCartel(raw: string): CartelFields {
     let title = lines[titleIdx];
     const ty = title.match(trailingYear);
     if (ty) { fields.dateText = ty[1]; title = title.replace(trailingYear, "").trim(); }
+    // Objet sans auteur (« Masque Punu » / « Gabon, XIXe siècle ») : ce qu'on
+    // prenait pour l'artiste est le titre, la ligne suivante sa date.
+    if (artistIdx !== -1 && lifeIdx === -1 && artistIdx < titleIdx && !lifeInline.test(lines[artistIdx])
+      && (siecle.test(title) || dateOeuvre.test(title))) {
+      fields.dateText = title;
+      title = lines[artistIdx];
+      delete fields.artist;
+    }
     fields.artworkTitle = title.replace(/^[«"]\s*|\s*[»"]$/g, "").trim();
     used.add(titleIdx);
   }
   // Date de l'œuvre si pas encore trouvée
   if (!fields.dateText) {
     for (let i = 0; i < lines.length; i++) {
-      if (!used.has(i) && /^(entre|between)\b/i.test(lines[i])) { fields.dateText = lines[i].trim(); dateIdx = i; break; }
+      if (!used.has(i) && (/^(entre|between)\b/i.test(lines[i]) || dateOeuvre.test(lines[i].trim()))) { fields.dateText = lines[i].trim(); dateIdx = i; break; }
     }
   }
   if (!fields.dateText && titleIdx !== -1) {
@@ -212,19 +270,19 @@ export function parseCartel(raw: string): CartelFields {
   return fields;
 }
 
+/**
+ * Scan manuel d'un cartel déjà cadré (CartelScanModal). Même moteur que la
+ * capture automatique : embarqué, réutilisé, et donc utilisable hors ligne.
+ */
 export async function runCartelOcr(
   file: File | Blob,
   onProgress?: (pct: number) => void,
 ): Promise<{ raw: string; fields: CartelFields }> {
-  const { createWorker } = await import("tesseract.js");
-  const worker = await createWorker("fra", undefined, {
-    logger: onProgress ? (m: { status: string; progress: number }) => { if (m.status === "recognizing text") onProgress(Math.round(m.progress * 100)); } : undefined,
-  });
-  try {
-    const { data } = await worker.recognize(file);
-    const raw = data.text || "";
-    return { raw, fields: parseCartel(raw) };
-  } finally {
-    await worker.terminate();
-  }
+  const { lireTexteDetaille } = await import("@/lib/capture/ocr");
+  // Pas de progression fine côté moteur : on signale le départ et l'arrivée.
+  onProgress?.(10);
+  const { texte } = await lireTexteDetaille(file);
+  onProgress?.(100);
+  const raw = texte?.brut ?? "";
+  return { raw, fields: texte?.champs ?? parseCartel(raw) };
 }

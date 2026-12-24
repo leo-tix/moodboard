@@ -1,7 +1,11 @@
 import { uploadToR2 } from "@/lib/storage/r2";
-import { processImage } from "@/lib/image/process";
+import { decodeForImport, ImportDecodeError } from "@/lib/image/persistImport";
 import { checkUploadAllowed, checkMimeType } from "@/lib/storage/quota";
 import { randomUUID } from "crypto";
+
+/** Image illisible ou démesurée → motif à relayer, au lieu d'une erreur 500. */
+const decoder = (buffer: Buffer) =>
+  decodeForImport(buffer).catch((e) => { if (e instanceof ImportDecodeError) return e; throw e; });
 
 // Upload d'une photo attachée à une tuile bento (cartel, billet…). Réutilise le
 // pipeline d'image existant (sharp → webp + vignette) et le contrôle de quota.
@@ -26,7 +30,8 @@ export async function uploadTilePhoto(userId: string, file: File): Promise<TileP
   if (!pre.allowed) return { ok: false, status: 413, error: pre.reason ?? "Quota dépassé" };
 
   const buffer = Buffer.from(await file.arrayBuffer());
-  const processed = await processImage(buffer);
+  const processed = await decoder(buffer);
+  if (processed instanceof ImportDecodeError) return { ok: false, status: 422, error: processed.message };
 
   const post = await checkUploadAllowed(userId, processed.size);
   if (!post.allowed) return { ok: false, status: 413, error: post.reason ?? "Quota dépassé" };
@@ -56,7 +61,8 @@ export async function uploadTileThumbnailOnly(userId: string, file: File): Promi
   if (!pre.allowed) return { ok: false, status: 413, error: pre.reason ?? "Quota dépassé" };
 
   const buffer = Buffer.from(await file.arrayBuffer());
-  const processed = await processImage(buffer);
+  const processed = await decoder(buffer);
+  if (processed instanceof ImportDecodeError) return { ok: false, status: 422, error: processed.message };
 
   const post = await checkUploadAllowed(userId, processed.thumbnail.length);
   if (!post.allowed) return { ok: false, status: 413, error: post.reason ?? "Quota dépassé" };

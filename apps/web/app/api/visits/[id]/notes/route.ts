@@ -14,7 +14,8 @@ const createSchema = z.object({
   // l'écriture (liste blanche de balises) : ce HTML est réinjecté par
   // dangerouslySetInnerHTML dans le carnet, page publique /carnet/<token>
   // comprise, donc on ne fait jamais confiance à ce qui arrive ici.
-  content: z.string().max(20000).default("").transform(sanitizeRichText),
+  // 100 000 : un grand panneau de salle lu automatiquement doit rester modifiable.
+  content: z.string().max(100_000).default("").transform(sanitizeRichText),
   // Position dans le carnet ; si absent → fin de séquence
   order: z.number().int().optional(),
 });

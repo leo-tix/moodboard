@@ -10,6 +10,9 @@ import { PageTransition } from "@/components/layout/PageTransition";
 import { TopProgressBar } from "@/components/layout/TopProgressBar";
 import { OfflineSyncBoot } from "@/components/offline/OfflineSyncBoot";
 
+/** Heure du rendu (hors du composant : lecture impure). */
+const heure = () => Date.now();
+
 export default async function AppLayout({
   children,
   modal,
@@ -63,7 +66,7 @@ export default async function AppLayout({
       {/* Rattrapage hors ligne pour TOUTE l'application : sans ça, ni l'outbox
           ni les visites locales ne repartaient si l'on rouvrait la PWA
           ailleurs que sur /hors-ligne. */}
-      <OfflineSyncBoot />
+      <OfflineSyncBoot compte={session.user.id} rendu={heure()} />
 
       {/* Intercepted modal (e.g. /library/[id] opened from library grid) */}
       {modal}

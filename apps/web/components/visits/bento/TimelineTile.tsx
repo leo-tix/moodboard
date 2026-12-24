@@ -20,7 +20,7 @@ export function TimelineTile({ content }: { content: TimelineContent }) {
       </div>
 
       {events.length === 0 ? (
-        <p className="text-xs text-[var(--text-tertiary)] italic">Frise vide — appuie pour ajouter des jalons</p>
+        <p className="text-xs text-[var(--text-secondary)] italic">Frise vide — appuie pour ajouter des jalons</p>
       ) : (
         <ol className="relative">
           {/* trait vertical de liaison */}
@@ -29,7 +29,7 @@ export function TimelineTile({ content }: { content: TimelineContent }) {
             <li key={ev.id} className="relative pl-6 pb-3 last:pb-0">
               <span className="absolute left-0 top-1 w-[11px] h-[11px] rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-elevated)]" aria-hidden />
               {ev.dateText && (
-                <p className="text-[11px] uppercase tracking-wide text-[var(--text-tertiary)] leading-tight break-words">{ev.dateText}</p>
+                <p className="text-[11px] uppercase tracking-wide text-[var(--text-secondary)] leading-tight break-words">{ev.dateText}</p>
               )}
               <p className="text-sm text-[var(--text-primary)] leading-snug break-words">{ev.label || "…"}</p>
               {ev.description && (

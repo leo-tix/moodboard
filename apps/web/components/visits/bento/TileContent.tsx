@@ -3,10 +3,10 @@
 import Link from "next/link";
 import { ExternalLink, Sprout, Cross, Flag, Briefcase, Brush, Shapes, Frame, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { getThumbnailUrl } from "@/lib/storage/urls";
 import { parseYouTubeId } from "@/lib/visits/linkPreview";
 import { AudioBlockCard } from "@/components/audio/AudioBlockCard";
 import { useJournalAuthor } from "@/components/visits/JournalAuthorContext";
+import { PhotoTuile } from "@/components/visits/bento/PhotoTuile";
 import { MapTile } from "@/components/visits/bento/MapTile";
 import { HighlightTile } from "@/components/visits/bento/HighlightTile";
 import { ChecklistTile } from "@/components/visits/bento/ChecklistTile";
@@ -38,14 +38,19 @@ function parseLifeDates(extract: string | null): string | null {
 }
 
 interface TileContentProps {
-  tile: BentoTile;
+  /** `entiere`, `formatChoisi` : cadrage de l'image (cf. BentoTile). */
+  tile: BentoTile & { entiere?: true; formatChoisi?: boolean };
+  /** Largeur / hauteur de l'image, dès qu'on le connaît. */
+  rapport?: number;
+  onRapport?: (rapport: number) => void;
   /** true = carnet en édition ; false = lecture seule (carnet public, sans session). */
   editable: boolean;
   onPersistAudioTranscript?: (audioId: string, transcript: string) => Promise<void>;
   onToggleChecklistItem?: (checklistId: string, itemId: string) => void;
   imageNav?: ImageNavItem[];
-  /** Lecture seule : ouvrir l'image en grand (carnet public). Absent → image
-   *  non cliquable, comportement d'origine. */
+  /** Ouvrir l'image en grand sur place (carnet public, mode lecture, hors
+   *  ligne) au lieu de suivre le lien vers la bibliothèque. Absent en lecture
+   *  seule → image non cliquable. */
   onOpenImage?: (id: string) => void;
 }
 
@@ -54,7 +59,7 @@ interface TileContentProps {
 // est dimensionnée par BentoTile pour tout afficher (auto-hauteur), donc plus
 // de coupe ni de centrage (qui rognait le texte des deux côtés). Le fond des
 // tuiles texte est porté par BentoTile.
-export function TileContent({ tile, editable, onPersistAudioTranscript, onToggleChecklistItem, imageNav, onOpenImage }: TileContentProps) {
+export function TileContent({ tile, rapport, onRapport, editable, onPersistAudioTranscript, onToggleChecklistItem, imageNav, onOpenImage }: TileContentProps) {
   const author = useJournalAuthor();
 
   // Séparateur de section : ligne pleine largeur + puce centrée (multi-ligne si
@@ -80,7 +85,7 @@ export function TileContent({ tile, editable, onPersistAudioTranscript, onToggle
       <div className="pointer-events-none absolute bottom-0 inset-x-0 px-2.5 py-2 backdrop-blur-md bg-gradient-to-t from-black/70 to-transparent">
         {c.title && <p className="text-[12px] font-medium text-white truncate">{c.title}</p>}
         {(c.author || c.year) && (
-          <p className="text-[10px] text-white/70 italic truncate">
+          <p className="text-[11px] text-white/70 italic truncate">
             {c.author}
             {c.author && c.year ? " · " : ""}
             {c.year ?? ""}
@@ -90,26 +95,14 @@ export function TileContent({ tile, editable, onPersistAudioTranscript, onToggle
     );
     const picture = (
       <>
-        {c.thumbnailKey ? (
-          tile.fitContain ? (
-            // Ratio d'origine : image entière, marge + coins arrondis.
-            <div className="absolute inset-0 flex items-center justify-center p-2">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={getThumbnailUrl(c.thumbnailKey)} alt={c.title} loading="lazy" draggable={false} className="max-w-full max-h-full w-auto h-auto object-contain rounded-xl" />
-            </div>
-          ) : (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img src={getThumbnailUrl(c.thumbnailKey)} alt={c.title} loading="lazy" draggable={false} className="absolute inset-0 w-full h-full object-cover" />
-          )
-        ) : (
-          <div className="absolute inset-0 flex items-center justify-center">
-            <span className="text-[var(--text-tertiary)] text-xs">—</span>
-          </div>
-        )}
+        <PhotoTuile id={c.id} thumbnailKey={c.thumbnailKey} grandeCle={c.storageKey} alt={c.title} rapport={rapport} onRapport={onRapport}
+          cadrage={tile.entiere ? "entiere" : tile.fitContain ? "marge" : tile.formatChoisi ? "remplir" : "auto"} />
         {cartel}
       </>
     );
-    if (!editable) {
+    // Sur place aussi en édition quand la bibliothèque est injoignable (hors
+    // ligne) ou n'a pas encore l'image : le lien mènerait nulle part.
+    if (!editable || onOpenImage) {
       // Lecture seule (carnet public / mode lecture) : l'image s'ouvre en grand
       // avec zoom via ImmersiveViewer, SANS exposer la visionneuse de la
       // bibliothèque (qui est réservée aux sessions connectées).
@@ -153,12 +146,15 @@ export function TileContent({ tile, editable, onPersistAudioTranscript, onToggle
     // base, et ce composant sert la page publique /carnet/<token>.
     return (
       <div className="px-4 py-3">
+        {/* Le texte contourne le bouton de la tuile (tactile) au lieu de passer
+            dessous. */}
+        {editable && <span aria-hidden className="hidden pointer-coarse:block float-right w-7 h-7" />}
         <div
           className="note-prose text-sm leading-relaxed break-words"
           dangerouslySetInnerHTML={{
             __html:
               sanitizeRichText(tile.content.content || "") ||
-              "<p class='text-[var(--text-tertiary)] italic'>Texte vide</p>",
+              "<p class='text-[var(--text-secondary)] italic'>Texte vide</p>",
           }}
         />
       </div>
@@ -218,7 +214,7 @@ export function TileContent({ tile, editable, onPersistAudioTranscript, onToggle
   }
 
   if (tile.content.type === "sketch") {
-    return <SketchTile content={tile.content} fitContain={!!tile.fitContain} />;
+    return <SketchTile content={tile.content} fitContain={!!tile.fitContain && !tile.entiere} entier={!!tile.entiere || !tile.formatChoisi} />;
   }
 
   // embed — YouTube (iframe) ou lien externe / fiche artiste (carte d'aperçu)
@@ -238,7 +234,7 @@ export function TileContent({ tile, editable, onPersistAudioTranscript, onToggle
               allowFullScreen
             />
           ) : (
-            <div className="w-full h-full flex items-center justify-center text-[var(--text-tertiary)] text-xs">Vidéo indisponible</div>
+            <div className="w-full h-full flex items-center justify-center text-[var(--text-secondary)] text-xs">Vidéo indisponible</div>
           )}
         </div>
       );
@@ -297,15 +293,15 @@ export function TileContent({ tile, editable, onPersistAudioTranscript, onToggle
             <div>
               <p className="font-serif text-[15px] text-[var(--text-primary)] leading-tight break-words">{c.title || "Fiche"}</p>
               {c.siteName && <p className="text-[11px] text-[var(--text-secondary)] italic leading-snug mt-0.5">{c.siteName}</p>}
-              {fallbackLife && <p className="text-[10px] uppercase tracking-wide text-[var(--text-tertiary)] mt-0.5">{fallbackLife}</p>}
+              {fallbackLife && <p className="text-[11px] uppercase tracking-wide text-[var(--text-secondary)] mt-0.5">{fallbackLife}</p>}
             </div>
             {showInfo && (
               <dl className="mt-0.5 space-y-1.5">
                 {rows.map((r) => (
                   <div key={r.label} className="flex items-start gap-2">
-                    <r.Icon size={13} strokeWidth={1.75} className="text-[var(--text-tertiary)] shrink-0 mt-[3px]" />
+                    <r.Icon size={13} strokeWidth={1.75} className="text-[var(--text-secondary)] shrink-0 mt-[3px]" />
                     <div className="min-w-0 flex-1">
-                      <dt className="text-[9px] uppercase tracking-wide text-[var(--text-tertiary)] leading-none">{r.label}</dt>
+                      <dt className="text-[11px] uppercase tracking-wide text-[var(--text-secondary)] leading-none">{r.label}</dt>
                       <dd className="text-[12px] text-[var(--text-primary)] leading-snug break-words mt-[1px]">{r.value}</dd>
                     </div>
                   </div>
@@ -317,7 +313,7 @@ export function TileContent({ tile, editable, onPersistAudioTranscript, onToggle
                 {c.description}
               </p>
             )}
-            <p className="text-[10px] text-[var(--text-tertiary)] flex items-center gap-1 mt-1">
+            <p className="text-[11px] text-[var(--text-secondary)] flex items-center gap-1 mt-1">
               <ExternalLink size={10} strokeWidth={1.75} /> Wikipédia
             </p>
           </div>
@@ -345,7 +341,7 @@ export function TileContent({ tile, editable, onPersistAudioTranscript, onToggle
         <div className={cn("min-w-0 px-4 py-3 flex flex-col justify-center gap-1", tall ? "flex-shrink-0" : "flex-1")}>
           <p className={cn("text-sm font-medium text-[var(--text-primary)]", tall ? "line-clamp-2" : "line-clamp-1")}>{c.title || domain}</p>
           {c.description && <p className="text-xs text-[var(--text-secondary)] line-clamp-2 leading-snug">{c.description}</p>}
-          <p className="text-[11px] text-[var(--text-tertiary)] flex items-center gap-1 mt-0.5 truncate">
+          <p className="text-[11px] text-[var(--text-secondary)] flex items-center gap-1 mt-0.5 truncate">
             <ExternalLink size={11} strokeWidth={1.75} /> {c.siteName || domain}
           </p>
         </div>

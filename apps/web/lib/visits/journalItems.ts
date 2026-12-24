@@ -1,6 +1,7 @@
 import type { JournalItem, JournalBlock } from "@/lib/visits/legacyJournalTypes";
 import { DEFAULT_SPAN, type JournalTile } from "@/lib/visits/bentoSpans";
 import type { BentoTile, JournalTileContent, ChecklistItem, TimelineEvent } from "@/lib/visits/bentoTypes";
+import { estContenuCapture } from "@/lib/capture/types";
 import { parseWordTimings } from "@/lib/audio/wordTimings";
 
 // Construit la séquence de blocs du carnet (façon Notion) à partir des 6 tables
@@ -130,22 +131,22 @@ export interface BentoSourceVisit {
   // Comme JournalSourceVisit["embeds"] mais kind élargi à ARTIST (fiche wiki) +
   // data (infobox Wikidata en Json).
   embeds: { id: string; kind: "LINK" | "YOUTUBE" | "ARTIST"; url: string; title: string | null; description: string | null; image: string | null; siteName: string | null; data?: unknown; order: number; createdAt: Date }[];
-  mapBlocks: { id: string; locationName: string; latitude: number; longitude: number }[];
+  mapBlocks: { createdAt?: Date; id: string; locationName: string; latitude: number; longitude: number }[];
   // Modules « musée » (2026-07-18)
   cartels: {
-    id: string; artworkTitle: string; artist: string | null; dateText: string | null;
+    createdAt?: Date; id: string; artworkTitle: string; artist: string | null; dateText: string | null;
     medium: string | null; dimensions: string | null; room: string | null; notes: string | null;
     storageKey: string | null; thumbnailKey: string | null; width: number | null; height: number | null;
   }[];
-  palettes: { id: string; title: string | null; colors: unknown; sourceKey: string | null }[];
+  palettes: { createdAt?: Date; id: string; title: string | null; colors: unknown; sourceKey: string | null }[];
   tickets: {
-    id: string; eventName: string; place: string | null; dateText: string | null; price: string | null;
+    createdAt?: Date; id: string; eventName: string; place: string | null; dateText: string | null; price: string | null;
     category: string | null; storageKey: string | null; thumbnailKey: string | null; width: number | null; height: number | null;
   }[];
-  sketches: { id: string; storageKey: string; thumbnailKey: string | null; width: number | null; height: number | null }[];
-  highlights: { id: string; title: string; rating: number; note: string | null }[];
-  checklists: { id: string; title: string | null; items: unknown }[];
-  timelines: { id: string; title: string | null; events: unknown }[];
+  sketches: { createdAt?: Date; id: string; storageKey: string; thumbnailKey: string | null; width: number | null; height: number | null }[];
+  highlights: { createdAt?: Date; id: string; title: string; rating: number; note: string | null }[];
+  checklists: { createdAt?: Date; id: string; title: string | null; items: unknown }[];
+  timelines: { createdAt?: Date; id: string; title: string | null; events: unknown }[];
 }
 
 // Coercions défensives des champs Json (colors/items/events) — la base peut
@@ -173,28 +174,38 @@ function asTimelineEvents(v: unknown): TimelineEvent[] {
     .filter((x) => x.id);
 }
 
+// Contenu résolu d'une photo / d'une note / d'un mémo — partagé avec les routes
+// de capture, qui renvoient la tuile toute prête au client.
+export function contenuImage(i: Omit<BentoSourceVisit["inspirations"][number], "visitOrder" | "createdAt">): JournalTileContent {
+  return {
+    type: "image",
+    id: i.id,
+    title: i.title,
+    author: i.author,
+    year: i.year,
+    thumbnailKey: i.images[0]?.thumbnailKey ?? null,
+    storageKey: i.images[0]?.storageKey ?? null,
+    width: i.images[0]?.width ?? null,
+    height: i.images[0]?.height ?? null,
+  };
+}
+export function contenuNote(n: { id: string; content: string }): JournalTileContent {
+  return { type: "note", id: n.id, content: n.content };
+}
+export function contenuAudio(a: Omit<BentoSourceVisit["audioClips"][number], "order" | "createdAt">): JournalTileContent {
+  return { type: "audio", id: a.id, storageKey: a.storageKey, durationSec: a.durationSec, transcript: a.transcript, wordTimings: parseWordTimings(a.wordTimings) };
+}
+
 // Résout Visit.journalLayout (position/format) vers son contenu réel, table
 // par table — remplace buildJournalItems() comme source de vérité pour
 // l'éditeur (VisitJournal) et le carnet public (VisitJournalReadOnly).
 export function buildBentoLayout(visit: BentoSourceVisit): BentoTile[] {
   const content = new Map<string, JournalTileContent>();
   visit.inspirations.forEach((i) => {
-    content.set(`image-${i.id}`, {
-      type: "image",
-      id: i.id,
-      title: i.title,
-      author: i.author,
-      year: i.year,
-      thumbnailKey: i.images[0]?.thumbnailKey ?? null,
-      storageKey: i.images[0]?.storageKey ?? null,
-      width: i.images[0]?.width ?? null,
-      height: i.images[0]?.height ?? null,
-    });
+    content.set(`image-${i.id}`, contenuImage(i));
   });
-  visit.noteBlocks.forEach((n) => content.set(`note-${n.id}`, { type: "note", id: n.id, content: n.content }));
-  visit.audioClips.forEach((a) =>
-    content.set(`audio-${a.id}`, { type: "audio", id: a.id, storageKey: a.storageKey, durationSec: a.durationSec, transcript: a.transcript, wordTimings: parseWordTimings(a.wordTimings) }),
-  );
+  visit.noteBlocks.forEach((n) => content.set(`note-${n.id}`, contenuNote(n)));
+  visit.audioClips.forEach((a) => content.set(`audio-${a.id}`, contenuAudio(a)));
   visit.embeds.forEach((e) =>
     content.set(`embed-${e.id}`, {
       type: "embed",
@@ -259,10 +270,40 @@ export function buildBentoLayout(visit: BentoSourceVisit): BentoTile[] {
   // échoué (PATCH réseau perdu juste après la création du contenu) resterait
   // sinon invisible pour toujours — on l'ajoute en fin de grille avec son
   // format par défaut plutôt que de le faire disparaître silencieusement.
-  for (const [key, c] of content) {
-    if (seen.has(key)) continue;
+  //
+  // Dans l'ordre CHRONOLOGIQUE (date de prise pour une capture, de création
+  // sinon), tous types confondus : groupés par type, une photo, son cartel et
+  // le mémo dicté devant se retrouvaient éparpillés en fin de carnet. Une date
+  // absente (select restreint) passe en dernier, dans l'ordre d'origine.
+  const dates = new Map<string, number>();
+  const noter = (type: string, lignes: { id: string; createdAt?: Date }[]) =>
+    lignes.forEach((l) => { if (l.createdAt) dates.set(`${type}-${l.id}`, l.createdAt.getTime()); });
+  noter("image", visit.inspirations);
+  noter("note", visit.noteBlocks);
+  noter("audio", visit.audioClips);
+  noter("embed", visit.embeds);
+  noter("map", visit.mapBlocks);
+  noter("cartel", visit.cartels);
+  noter("palette", visit.palettes);
+  noter("ticket", visit.tickets);
+  noter("sketch", visit.sketches);
+  noter("highlight", visit.highlights);
+  noter("checklist", visit.checklists);
+  noter("timeline", visit.timelines);
+
+  const absents = [...content]
+    .filter(([key]) => !seen.has(key))
+    .map(([key, c]) => ({ c, date: dates.get(key) }))
+    .sort((a, b) => (a.date ?? Number.MAX_VALUE) - (b.date ?? Number.MAX_VALUE));
+  for (const { c, date } of absents) {
     const span = DEFAULT_SPAN[c.type];
-    resolved.push({ type: c.type, id: c.id, w: span.w, h: span.h, content: c });
+    resolved.push({
+      type: c.type, id: c.id, w: span.w, h: span.h,
+      // createdAt d'une capture = instant de la prise : on le remet sur la
+      // tuile pour que la prochaine sauvegarde du client le persiste.
+      ...(date !== undefined && estContenuCapture(c.id) ? { prisLe: date } : {}),
+      content: c,
+    });
   }
   return resolved;
 }

@@ -4,9 +4,12 @@ import { useEffect, useState } from "react";
 import {
   ensureAutoFlush,
   listPending,
+  sessionExpiree,
   subscribeOutbox,
   type OutboxItem,
 } from "./outbox";
+import { listerModifs, type Modif } from "./modifs";
+import { ecouter } from "./signal";
 import { useServerReachable } from "./useServerReachable";
 
 // Suit la file de capture hors ligne pour une visite donnée (ou toutes si
@@ -16,6 +19,7 @@ import { useServerReachable } from "./useServerReachable";
 // ligne » sur un wifi de musée sans accès réel (audit 2026-12-08).
 export function useOutbox(visitId?: string) {
   const [items, setItems] = useState<OutboxItem[]>([]);
+  const [expiree, setExpiree] = useState(false);
   const joignable = useServerReachable();
   // `null` = première sonde pas encore revenue : on n'affirme pas « hors ligne ».
   const online = joignable !== false;
@@ -27,7 +31,9 @@ export function useOutbox(visitId?: string) {
     const refresh = () => {
       listPending(visitId)
         .then((list) => {
-          if (!cancelled) setItems(list);
+          if (cancelled) return;
+          setItems(list);
+          setExpiree(sessionExpiree());
         })
         .catch(() => {});
     };
@@ -40,5 +46,18 @@ export function useOutbox(visitId?: string) {
     };
   }, [visitId]);
 
-  return { items, count: items.length, online };
+  return { items, count: items.length, online, sessionExpiree: expiree };
+}
+
+/** Modifications du carnet pas encore confirmées par le serveur. */
+export function useModifs(visitId: string): Modif[] {
+  const [modifs, setModifs] = useState<Modif[]>([]);
+  useEffect(() => {
+    let vivant = true;
+    const relire = () => { listerModifs(visitId).then((l) => { if (vivant) setModifs(l); }).catch(() => {}); };
+    relire();
+    const stop = ecouter("modifs", relire);
+    return () => { vivant = false; stop(); };
+  }, [visitId]);
+  return modifs;
 }

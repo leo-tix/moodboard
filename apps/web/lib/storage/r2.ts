@@ -8,9 +8,15 @@ import {
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 // Client S3 compatible Cloudflare R2
+//
+// R2_ENDPOINT (facultatif) remplace l'adresse Cloudflare par n'importe quel
+// serveur S3 — sert aux tests de bout en bout en local. Absent en production.
+// Un serveur local ne résout pas `<bucket>.localhost` : adressage par chemin.
+const ENDPOINT = process.env.R2_ENDPOINT;
 const r2 = new S3Client({
   region: "auto",
-  endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+  endpoint: ENDPOINT || `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+  ...(ENDPOINT ? { forcePathStyle: true } : {}),
   credentials: {
     accessKeyId: process.env.R2_ACCESS_KEY_ID!,
     secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
@@ -35,6 +41,20 @@ export async function uploadToR2(
     })
   );
   return `${PUBLIC_URL}/${key}`;
+}
+
+// Relit un objet de R2 (recadrage depuis l'original). Renvoie null si l'objet
+// N'EXISTE PAS — à distinguer d'une panne passagère, qui lève.
+export async function readFromR2(key: string): Promise<Buffer | null> {
+  try {
+    const res = await r2.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    if (!res.Body) return null;
+    return Buffer.from(await res.Body.transformToByteArray());
+  } catch (error) {
+    const e = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+    if (e?.name === "NoSuchKey" || e?.name === "NotFound" || e?.$metadata?.httpStatusCode === 404) return null;
+    throw error;
+  }
 }
 
 // Supprime un objet de R2

@@ -20,6 +20,9 @@
 # production
 /build
 
+# OCR embarqué (copié de node_modules par scripts/copier-ocr.mjs)
+/public/ocr/
+
 # misc
 .DS_Store
 *.pem

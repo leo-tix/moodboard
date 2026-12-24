@@ -3,12 +3,13 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { X, ChevronLeft, ChevronRight, Copy, ClipboardPaste, Check, Minus, Plus, Maximize2 } from "lucide-react";
+import { X, ChevronLeft, ChevronRight, Copy, ClipboardPaste, Check, Minus, Plus, Maximize2, Crop } from "lucide-react";
 import { getImageUrl } from "@/lib/storage/urls";
 import { MetadataPanel } from "@/components/inspiration/MetadataPanel";
 import { GalleryStrip, type StripItem } from "@/components/library/GalleryStrip";
 import { ImmersiveViewer } from "@/components/library/ImmersiveViewer";
 import { SwipeableImage } from "@/components/library/SwipeableImage";
+import { RecadrageModal } from "@/components/visits/capture/RecadrageModal";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -55,6 +56,9 @@ function ZoomableImage({ storageKey, title, zoom }: {
           src={url}
           alt={title}
           className={`absolute inset-0 w-full h-full object-contain transition-opacity duration-300 ${loaded ? "opacity-100" : "opacity-0"}`}
+          // Image déjà arrivée avant l'hydratation (cache, réseau rapide) :
+          // `onLoad` est passé sans nous et elle restait invisible.
+          ref={(el) => { if (el?.complete && el.naturalWidth > 0) setLoaded(true); }}
           onLoad={() => setLoaded(true)}
         />
       ) : (
@@ -79,6 +83,7 @@ const SHORTCUTS = [
   { keys: ["←", "→"], label: "Image précédente / suivante" },
   { keys: ["+", "−"], label: "Zoom avant / arrière" },
   { keys: ["0"], label: "Réinitialiser le zoom" },
+  { keys: ["r"], label: "Recadrer l'image" },
   { keys: ["p"], label: "Masquer / afficher le panneau" },
   { keys: ["?"], label: "Afficher / masquer les raccourcis" },
   { keys: ["⌘ Scroll", "Pinch"], label: "Zoom à la molette / geste" },
@@ -155,6 +160,11 @@ export function DetailPageClient({ data, onClose, isModal }: Props) {
   const [navContextChecked, setNavContextChecked] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [immersive, setImmersive] = useState(false);
+  const [recadrage, setRecadrage] = useState(false);
+  // Clé servie après un recadrage, sans attendre le rafraîchissement serveur
+  // (le cache du routeur peut rendre l'ancienne pendant 30 s).
+  const [cleRecadree, setCleRecadree] = useState<{ pour: string; cle: string } | null>(null);
+  const mainImageStorageKey = cleRecadree?.pour === data.id ? cleRecadree.cle : data.mainImageStorageKey;
   const [copied, setCopied] = useState(false);
   const [pasted, setPasted] = useState(false);
   const [hasCopied, setHasCopied] = useState(false);
@@ -227,6 +237,7 @@ export function DetailPageClient({ data, onClose, isModal }: Props) {
   // ── Keyboard shortcuts ──
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (recadrage) return; // les flèches déplacent les coins, pas l'image
       const tag = (e.target as HTMLElement).tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || (e.target as HTMLElement).isContentEditable) return;
 
@@ -236,13 +247,14 @@ export function DetailPageClient({ data, onClose, isModal }: Props) {
         case "+": case "=": zoomIn(); break;
         case "-": zoomOut(); break;
         case "0": setZoomIdx(DEFAULT_ZOOM_IDX); break;
+        case "r": if (mainImageStorageKey && !e.metaKey && !e.ctrlKey) setRecadrage(true); break;
         case "p": togglePanel(); break;
         case "?": setShowShortcuts((v) => !v); break;
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [prevItem, nextItem, router, zoomIn, zoomOut]);
+  }, [prevItem, nextItem, router, zoomIn, zoomOut, togglePanel, recadrage, mainImageStorageKey]);
 
   // Préchauffe les voisins pour que le glissement vers une photo adjacente soit
   // instantané : (1) prefetch de la route interceptée → le modal se recommit vite
@@ -415,6 +427,18 @@ export function DetailPageClient({ data, onClose, isModal }: Props) {
 
         <div className="w-px h-4 bg-[var(--border-subtle)] flex-shrink-0 hidden sm:block" />
 
+        {mainImageStorageKey && (
+          <button
+            onClick={() => setRecadrage(true)}
+            title="Recadrer l'image (r)"
+            aria-label="Recadrer l'image"
+            className="flex items-center justify-center gap-1 h-9 px-2 pointer-coarse:h-11 pointer-coarse:min-w-11 pointer-coarse:-my-1 sm:h-6 sm:px-1.5 rounded transition-colors flex-shrink-0 text-xs sm:text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
+          >
+            <span className="sm:hidden flex"><Crop size={14} strokeWidth={1.75} /></span>
+            <span className="hidden sm:inline-flex items-center gap-1"><Crop size={12} strokeWidth={1.75} /> Recadrer</span>
+          </button>
+        )}
+
         {/* Copy / Paste metadata — libellé complet sur desktop, icône seule sur mobile */}
         <button
           onClick={handleCopyMetadata}
@@ -486,7 +510,7 @@ export function DetailPageClient({ data, onClose, isModal }: Props) {
         {/* Image sticky avec carrousel glissant */}
         <div className="sticky top-0 z-0 w-full bg-[var(--bg-surface)]">
           <SwipeableImage
-            storageKey={data.mainImageStorageKey}
+            storageKey={mainImageStorageKey}
             currentThumbKey={currentIdx !== -1 ? stripItems[currentIdx]?.thumbnailKey ?? null : null}
             prevThumbKey={prevItem?.thumbnailKey ?? null}
             nextThumbKey={nextItem?.thumbnailKey ?? null}
@@ -512,7 +536,7 @@ export function DetailPageClient({ data, onClose, isModal }: Props) {
             id={data.id}
             initialData={panelData}
             colorPalette={data.colorPalette}
-            imageStorageKey={data.mainImageStorageKey}
+            imageStorageKey={mainImageStorageKey}
             imageId={data.mainImageId}
             initialCollections={data.initialCollections}
             initialVisit={data.initialVisit}
@@ -533,7 +557,7 @@ export function DetailPageClient({ data, onClose, isModal }: Props) {
           {isTouch ? (
             <SwipeableImage
               fill
-              storageKey={data.mainImageStorageKey}
+              storageKey={mainImageStorageKey}
               currentThumbKey={currentIdx !== -1 ? stripItems[currentIdx]?.thumbnailKey ?? null : null}
               prevThumbKey={prevItem?.thumbnailKey ?? null}
               nextThumbKey={nextItem?.thumbnailKey ?? null}
@@ -544,7 +568,7 @@ export function DetailPageClient({ data, onClose, isModal }: Props) {
             />
           ) : (
             <>
-              <ZoomableImage key={data.id} storageKey={data.mainImageStorageKey} title={data.title} zoom={zoom} />
+              <ZoomableImage key={data.id} storageKey={mainImageStorageKey} title={data.title} zoom={zoom} />
               {isZoomed && (
                 <div className="absolute bottom-3 right-3 px-2 py-0.5 bg-black/50 text-white/60 text-[10px] rounded font-mono pointer-events-none select-none backdrop-blur-sm">
                   {formatZoom(zoom)}
@@ -561,7 +585,7 @@ export function DetailPageClient({ data, onClose, isModal }: Props) {
             id={data.id}
             initialData={panelData}
             colorPalette={data.colorPalette}
-            imageStorageKey={data.mainImageStorageKey}
+            imageStorageKey={mainImageStorageKey}
             imageId={data.mainImageId}
             initialCollections={data.initialCollections}
             initialVisit={data.initialVisit}
@@ -580,10 +604,24 @@ export function DetailPageClient({ data, onClose, isModal }: Props) {
       {/* ── Shortcuts overlay ── */}
       {showShortcuts && <ShortcutsOverlay onClose={() => setShowShortcuts(false)} />}
 
+      {recadrage && (
+        <RecadrageModal
+          inspirationId={data.id}
+          titre={data.title}
+          onClose={() => setRecadrage(false)}
+          onSaved={(r) => {
+            setRecadrage(false);
+            setCleRecadree({ pour: data.id, cle: r.storageKey });
+            setStripItems((l) => l.map((it) => (it.id === data.id ? { ...it, thumbnailKey: r.thumbnailKey } : it)));
+            router.refresh();
+          }}
+        />
+      )}
+
       {/* ── Visionneuse immersive plein écran (mobile : tap sur l'image) ── */}
       {immersive && (
         <ImmersiveViewer
-          storageKey={data.mainImageStorageKey}
+          storageKey={mainImageStorageKey}
           title={data.title}
           counter={
             currentIdx !== -1 && stripItems.length > 0

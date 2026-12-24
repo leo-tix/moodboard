@@ -17,6 +17,8 @@ export async function saveImageToLibrary(imageId: string, userId: string): Promi
   });
   if (!img) return { ok: false, error: "Introuvable", status: 404 };
 
+  // Plafond haut : pour une image recadrée, thumbnailSize compte aussi
+  // l'original conservé, qui n'est pas copié (poids exact écrit plus bas).
   const bytes = img.size + img.thumbnailSize;
   const check = await checkUploadAllowed(userId, bytes);
   if (!check.allowed) return { ok: false, error: check.reason ?? "Quota dépassé", status: 413 };
@@ -40,7 +42,7 @@ export async function saveImageToLibrary(imageId: string, userId: string): Promi
       originalName: img.originalName,
       mimeType: img.mimeType,
       size: img.size,
-      thumbnailSize: thumbBuf ? img.thumbnailSize : 0,
+      thumbnailSize: thumbBuf?.length ?? 0,
       width: img.width,
       height: img.height,
       storageKey,

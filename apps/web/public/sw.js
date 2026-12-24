@@ -1,4 +1,11 @@
-const CACHE = 'mb-v12';
+const CACHE = 'mb-v14';
+// Fichiers de l'OCR embarqué (cf. scripts/copier-ocr.mjs). Version identique à
+// lib/capture/ocr.ts — la construction échoue sinon.
+const OCR_VERSION = '7.0.0-1';
+// Cache À PART, durable : ~6,7 Mo qu'on ne veut ni re-télécharger à chaque
+// déploiement (CACHE change de nom), ni voir évincés par le taillage. Sans eux,
+// plus de lecture des cartels dans un musée sans réseau.
+const CACHE_OCR = `mb-ocr-${OCR_VERSION}`;
 const SHARE_DB = 'moodboard-share';
 // Coquille hors ligne : page entièrement rendue côté client, servie en repli
 // quand une navigation échoue faute de réseau (cf. docs/carnet-hors-ligne.md).
@@ -149,6 +156,13 @@ async function ajouterAuManifeste(c, urls) {
   }));
 }
 
+// Le cache courant d'abord : tant qu'un ancien est gardé en secours (voir
+// purgerAnciens), `caches.match` rendrait SA version, plus vieille.
+async function chercher(request) {
+  const c = await caches.open(CACHE);
+  return (await c.match(request)) || caches.match(request);
+}
+
 async function precache() {
   const c = await caches.open(CACHE);
   try {
@@ -175,7 +189,11 @@ async function precache() {
 
     // Échecs unitaires tolérés : une ressource manquante ne doit pas empêcher
     // l'installation du worker ni annuler la mise en cache des autres.
-    await Promise.allSettled([...urls].map((u) => c.add(u)));
+    const faits = await Promise.allSettled([...urls].map((u) => c.add(u)));
+    // Coquille incomplète (réseau coupé au milieu) alors qu'une ancienne,
+    // entière, est encore là : garder l'ancienne. La nouvelle se complétera au
+    // prochain préchauffage.
+    if (faits.some((f) => f.status === 'rejected') && await caches.match(OFFLINE_URL)) return;
     // Inscrites au manifeste : le taillage ne doit JAMAIS les évincer.
     await ajouterAuManifeste(c, [...urls]);
 
@@ -209,7 +227,7 @@ function planifierTaillage() {
   if (tailleEnAttente) return;
   // Débounce : une rafale de mises en cache (chargement d'une page) ne
   // déclenche qu'un seul passage.
-  tailleEnAttente = setTimeout(() => { tailleEnAttente = null; taillerCache(); }, 10000);
+  tailleEnAttente = setTimeout(() => { tailleEnAttente = null; purgerAnciens().then(taillerCache).catch(() => {}); }, 10000);
 }
 
 async function taillerCache() {
@@ -239,12 +257,71 @@ async function taillerCache() {
   await Promise.all(evinçables.slice(0, trop).map((r) => c.delete(r)));
 }
 
+// ── OCR embarqué ─────────────────────────────────────────────────────────────
+
+// Une seule variante du moteur par appareil : mêmes tests que varianteMoteur()
+// dans lib/capture/ocr.ts.
+function fichiersOcr() {
+  const ok = (o) => WebAssembly.validate(new Uint8Array(o));
+  let moteur = 'tesseract-core-lstm';
+  if (ok([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 15, 1, 13, 0, 65, 1, 253, 15, 65, 2, 253, 15, 253, 128, 2, 11])) moteur = 'tesseract-core-relaxedsimd-lstm';
+  else if (ok([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11])) moteur = 'tesseract-core-simd-lstm';
+  return ['worker.min.js', `${moteur}.js`, `${moteur}.wasm`, 'fra.traineddata.gz', 'eng.traineddata.gz']
+    .map((f) => `/ocr/${OCR_VERSION}/${f}`);
+}
+
+// Un fichier déjà en vol n'est pas demandé deux fois (préchauffage du SW et
+// démarrage du moteur arrivent ensemble).
+const ocrEnVol = new Map();
+
+async function chargerOcr(chemin) {
+  const c = await caches.open(CACHE_OCR);
+  const deja = await c.match(chemin);
+  if (deja) return deja;
+  let p = ocrEnVol.get(chemin);
+  if (!p) {
+    p = fetch(chemin).then(async (res) => {
+      // Jamais une redirection ni une page d'erreur : elles resteraient là.
+      if (res.status === 200 && !res.redirected && !(res.headers.get('content-type') || '').includes('text/html')) {
+        // `await` : le quota plein ne doit pas empêcher de servir la réponse.
+        await c.put(chemin, res.clone()).catch(() => {});
+      }
+      return res;
+    }).finally(() => ocrEnVol.delete(chemin));
+    ocrEnVol.set(chemin, p);
+  }
+  return (await p).clone();
+}
+
+async function precacheOcr() {
+  const c = await caches.open(CACHE_OCR);
+  // L'un après l'autre : sur un réseau faible, mieux vaut un fichier complet
+  // que cinq inachevés. Ce qui manque sera repris au prochain passage.
+  for (const f of fichiersOcr()) {
+    if (!(await c.match(f))) {
+      const r = await chargerOcr(f);
+      if (r.status !== 200) return;
+    }
+  }
+  // L'ancienne version n'est jetée qu'une fois la nouvelle COMPLÈTE.
+  const noms = await caches.keys();
+  await Promise.all(noms.filter((n) => n.startsWith('mb-ocr-') && n !== CACHE_OCR).map((n) => caches.delete(n)));
+}
+
+// Un ancien cache n'est jeté que lorsque la nouvelle coquille est là : installée
+// sans réseau, la mise à jour laissait sinon l'app sans rien à montrer hors
+// ligne.
+async function purgerAnciens() {
+  const noms = (await caches.keys()).filter((n) => n !== CACHE && !n.startsWith('mb-ocr-'));
+  if (noms.length === 0 || !(await (await caches.open(CACHE)).match(OFFLINE_URL))) return;
+  await Promise.all(noms.map((n) => caches.delete(n)));
+}
+
 // Purge les anciennes VERSIONS de cache (documents périmés, place occupée pour
 // rien) puis ramène la version courante sous son plafond.
 self.addEventListener('activate', (e) => {
   e.waitUntil(
-    caches.keys()
-      .then((noms) => Promise.all(noms.filter((n) => n !== CACHE).map((n) => caches.delete(n))))
+    purgerAnciens()
       .then(() => taillerCache())
       .then(() => clients.claim())
   );
@@ -257,6 +334,11 @@ self.addEventListener('activate', (e) => {
 // mais SANS hydratation — inerte (constaté sur mobile le 2026-08-06).
 self.addEventListener('message', (e) => {
   const data = e.data;
+  // Envoyé par preparerOcr() à l'ouverture de l'appareil photo.
+  if (data && data.type === 'precache-ocr') {
+    e.waitUntil(precacheOcr().catch(() => {}));
+    return;
+  }
   if (!data || data.type !== 'cache-urls' || !Array.isArray(data.urls)) return;
   e.waitUntil(
     caches.open(CACHE).then(async (c) => {
@@ -267,10 +349,72 @@ self.addEventListener('message', (e) => {
       await ajouterAuManifeste(c, urls.map((u) => {
         try { return new URL(u, self.location.origin).pathname; } catch { return u; }
       }));
+      await purgerAnciens();
     },
     ),
   );
 });
+
+// ── Navigation ───────────────────────────────────────────────────────────────
+//
+// Réseau d'abord, puis repli en cascade. Auparavant on retombait sur
+// `caches.match(request)` seul : une page jamais visitée n'était pas en cache,
+// la promesse résolvait `undefined`, et le navigateur affichait sa propre page
+// d'erreur (cf. docs/carnet-hors-ligne.md §1a).
+
+// Le wifi d'un musée accepte volontiers la connexion sans jamais répondre :
+// passé ce délai, on affiche ce qu'on a au lieu d'un écran blanc sans fin.
+const DELAI_NAVIGATION_MS = 6000;
+
+// Page d'UNE visite. La coquille y lit location.pathname et rouvre la copie
+// locale, à jour des captures faites hors ligne ; la page HTML en cache, elle,
+// est une photographie périmée où ces captures n'apparaîtraient pas.
+const estVisite = (pathname) => /^\/visites\/(?!carte(?:\/|$))[^/]+\/?$/.test(pathname);
+
+async function repliNavigation(request, url) {
+  if (!estVisite(url.pathname)) {
+    const exact = await chercher(request);
+    if (exact) return exact;
+  }
+  const shell = await chercher(OFFLINE_URL);
+  if (shell) return shell;
+  // Coquille absente : une page périmée vaut encore mieux que rien.
+  const exact = await chercher(request);
+  if (exact) return exact;
+  // Dernier filet : jamais la page d'erreur du navigateur.
+  return new Response(
+    '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<title>Hors ligne</title>'
+    + '<body style="margin:0;display:grid;place-items:center;height:100vh;background:#0a0a0a;color:#e5e5e5;'
+    + 'font-family:system-ui,sans-serif;text-align:center;padding:24px">'
+    + '<div><p style="font-size:15px">Pas de connexion.</p>'
+    + '<p style="font-size:13px;opacity:.6">Rouvre l\'application une fois le réseau revenu.</p></div>',
+    { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+  );
+}
+
+function attendre(e, request) {
+  const reseau = fetch(request).then((res) => {
+    // `res.redirected` : `cache.put()` REFUSE une réponse redirigée et lève une
+    // TypeError. Sans ce garde-fou, chaque passage sur `/` (307 vers /library)
+    // produisait un rejet non traité, et la page n'était jamais mise en cache.
+    if (res.ok && !res.redirected) {
+      const clone = res.clone();
+      e.waitUntil(caches.open(CACHE).then((c) => c.put(request, clone)).then(planifierTaillage).catch(() => {}));
+    }
+    return res;
+  });
+  // Une réponse arrivée APRÈS le délai sert quand même : elle est mise en cache.
+  e.waitUntil(reseau.catch(() => {}));
+  let minuterie;
+  const delai = new Promise((_, ko) => { minuterie = setTimeout(() => ko(new Error('delai')), DELAI_NAVIGATION_MS); });
+  return Promise.race([reseau, delai]).finally(() => clearTimeout(minuterie));
+}
+
+const naviguer = (e, request, url) => attendre(e, request).catch(() => repliNavigation(request, url));
+
+const naviguerRsc = (e, request, url) => attendre(e, request).catch(async () =>
+  (!estVisite(url.pathname) && await chercher(request)) || Response.error());
 
 self.addEventListener('fetch', (e) => {
   const { request } = e;
@@ -285,50 +429,36 @@ self.addEventListener('fetch', (e) => {
 
   if (request.method !== 'GET') return;
 
+  // Sonde du réseau (lib/offline/useServerReachable.ts) : chaque adresse est
+  // unique, une copie de chacune remplissait le cache.
+  if (request.cache === 'no-store' || url.searchParams.has('ping')) return;
+
   // Don't cache API routes — always network
   if (url.pathname.startsWith('/api/')) {
     e.respondWith(fetch(request));
     return;
   }
 
-  // NAVIGATION (ouverture d'une page) : réseau d'abord, puis repli en cascade.
-  // Auparavant on retombait sur `caches.match(request)` seul : une page jamais
-  // visitée n'était pas en cache, la promesse résolvait `undefined`, et le
-  // navigateur affichait sa propre page d'erreur — d'où l'impossibilité
-  // d'ouvrir l'app hors ligne (cf. docs/carnet-hors-ligne.md §1a).
+  // OCR embarqué : fichiers versionnés, donc immuables → cache d'abord. Une
+  // autre version que la courante (page restée ouverte pendant un déploiement)
+  // passe par le réseau ou par l'ancien cache s'il est encore là.
+  if (url.pathname.startsWith('/ocr/')) {
+    e.respondWith(url.pathname.startsWith(`/ocr/${OCR_VERSION}/`)
+      ? chargerOcr(url.pathname)
+      : caches.match(request).then((r) => r || fetch(request)));
+    return;
+  }
+
   if (request.mode === 'navigate') {
-    e.respondWith(
-      fetch(request)
-        .then((res) => {
-          // `res.redirected` : `cache.put()` REFUSE une réponse redirigée et
-          // lève une TypeError. Sans ce garde-fou, chaque passage sur `/` (307
-          // vers /library) produisait un rejet de promesse non traité, et la
-          // page n'était jamais mise en cache.
-          if (res.ok && !res.redirected) {
-            const clone = res.clone();
-            caches.open(CACHE).then((c) => c.put(request, clone)).then(planifierTaillage).catch(() => {});
-          }
-          return res;
-        })
-        .catch(async () => {
-          // 1. la page elle-même si on l'a déjà visitée
-          const exact = await caches.match(request);
-          if (exact) return exact;
-          // 2. sinon la coquille hors ligne
-          const shell = await caches.match(OFFLINE_URL);
-          if (shell) return shell;
-          // 3. dernier filet : jamais la page d'erreur du navigateur
-          return new Response(
-            '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            + '<title>Hors ligne</title>'
-            + '<body style="margin:0;display:grid;place-items:center;height:100vh;background:#0a0a0a;color:#e5e5e5;'
-            + 'font-family:system-ui,sans-serif;text-align:center;padding:24px">'
-            + '<div><p style="font-size:15px">Pas de connexion.</p>'
-            + '<p style="font-size:13px;opacity:.6">Rouvre l\'application une fois le réseau revenu.</p></div>',
-            { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
-          );
-        })
-    );
+    e.respondWith(naviguer(e, request, url));
+    return;
+  }
+
+  // Changement de page DANS l'app : Next demande la page en RSC (fetch, pas
+  // navigation). Échec ou réseau muet → on répond en erreur, Next bascule alors
+  // sur une vraie navigation, et `naviguer` prend le relais (coquille ou cache).
+  if (request.headers.get('RSC') === '1' && !request.headers.get('Next-Router-Prefetch')) {
+    e.respondWith(naviguerRsc(e, request, url));
     return;
   }
 
@@ -342,6 +472,6 @@ self.addEventListener('fetch', (e) => {
         }
         return res;
       })
-      .catch(() => caches.match(request))
+      .catch(() => chercher(request))
   );
 });

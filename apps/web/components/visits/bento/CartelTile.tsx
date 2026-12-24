@@ -15,13 +15,13 @@ export function CartelTile({ content }: { content: CartelContent }) {
   return (
     <div className="w-full px-4 py-3.5 flex flex-col gap-1">
       {content.artist && (
-        <p className="uppercase tracking-wide text-[10px] text-[var(--text-tertiary)] break-words">{content.artist}</p>
+        <p className="uppercase tracking-wide text-[11px] text-[var(--text-secondary)] break-words">{content.artist}</p>
       )}
       <p className="font-serif text-lg text-[var(--text-primary)] leading-tight break-words">
         {content.artworkTitle || "Sans titre"}
       </p>
       {meta && <p className="text-[11px] text-[var(--text-secondary)] italic leading-snug break-words">{meta}</p>}
-      {content.room && <p className="text-[10px] text-[var(--text-tertiary)] break-words">Salle · {content.room}</p>}
+      {content.room && <p className="text-[11px] text-[var(--text-secondary)] break-words">Salle · {content.room}</p>}
       {content.notes && (
         <p className="text-xs text-[var(--text-secondary)] leading-relaxed break-words whitespace-pre-wrap mt-1.5">{content.notes}</p>
       )}

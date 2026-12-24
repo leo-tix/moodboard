@@ -1,10 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Prisma } from "@prisma/client";
+import type { Prisma, VisitAudio } from "@prisma/client";
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
 import { canEditResource } from "@/lib/access/resolve";
 import { uploadToR2, deleteFromR2 } from "@/lib/storage/r2";
 import { checkUploadAllowed, checkAudioMimeType, QUOTA } from "@/lib/storage/quota";
+import { idContenuCapture } from "@/lib/capture/types";
+import { RefusImage } from "@/lib/image/erreurs";
+import type { JournalTile } from "@/lib/visits/bentoSpans";
+import { contenuAudio } from "@/lib/visits/journalItems";
+import { normaliserPrise, placerTuile, sousVerrouVisite, tuileParDefaut } from "@/lib/visits/placerTuile";
+import { lireFormulaire, reponseErreur, UUID } from "@/lib/visits/reponseErreur";
 import { nextBlockOrder } from "@/lib/visits/blockOrder";
 import { parseWordTimingsField } from "@/lib/audio/wordTimings";
 import { randomUUID } from "crypto";
@@ -27,7 +33,8 @@ export async function POST(req: NextRequest, { params }: Params) {
   const { id } = await params;
   if (!(await canEditResource("VISIT", id, userId))) return NextResponse.json({ error: "Introuvable" }, { status: 404 });
 
-  const formData = await req.formData();
+  const formData = await lireFormulaire(req);
+  if (formData instanceof NextResponse) return formData;
   const file = formData.get("file") as File | null;
   const durationSec = Number(formData.get("durationSec") ?? 0) || null;
   // Audit 2026-12-08 : transcript non borné à la création (le PATCH plafonne
@@ -38,6 +45,26 @@ export async function POST(req: NextRequest, { params }: Params) {
   // Timings par mot (Whisper) — JSON sérialisé, best-effort : parsé
   // défensivement, ignoré si malformé (le mémo reste enregistrable sans).
   const wordTimings = parseWordTimingsField(formData.get("wordTimings"));
+
+  // Capture de visite (facultatif) : `captureId` rend l'envoi rejouable sans
+  // doublon, `prisLe` place le mémo dans le carnet à l'heure où il a été dicté.
+  const captureId = formData.get("captureId");
+  if (captureId !== null && (typeof captureId !== "string" || !UUID.test(captureId))) {
+    return NextResponse.json({ error: "Identifiant de capture invalide." }, { status: 400 });
+  }
+  const prise = formData.get("prisLe");
+  const prisLe = captureId || prise ? normaliserPrise(prise) : undefined;
+  const placer = prisLe !== undefined && formData.get("placer") !== "0";
+  const idVoulu = captureId ? idContenuCapture(captureId) : undefined;
+  if (idVoulu) {
+    try {
+      const deja = await reprendre(id, idVoulu, placer);
+      if (deja) return deja;
+    } catch (error) {
+      return reponseErreur(error, "VISIT AUDIO");
+    }
+  }
+
   if (!file) return NextResponse.json({ error: "Fichier manquant" }, { status: 400 });
 
   if (!checkAudioMimeType(file.type)) {
@@ -66,18 +93,18 @@ export async function POST(req: NextRequest, { params }: Params) {
   }
 
   try {
-    const order = await nextBlockOrder(id);
-    const audio = await db.visitAudio.create({
-      data: { visitId: id, storageKey, size: buffer.length, durationSec, transcript, wordTimings: (wordTimings ?? undefined) as Prisma.InputJsonValue | undefined, order },
-    });
-
-    return NextResponse.json({
-      id: audio.id,
-      storageKey: audio.storageKey,
-      size: audio.size,
-      durationSec: audio.durationSec,
-      transcript: audio.transcript,
-      wordTimings: audio.wordTimings,
+    return await sousVerrouVisite(id, async (tx, layout) => {
+      const order = await nextBlockOrder(id, tx);
+      const audio = await tx.visitAudio.create({
+        data: {
+          ...(idVoulu ? { id: idVoulu } : {}),
+          ...(prisLe !== undefined ? { createdAt: new Date(prisLe) } : {}),
+          visitId: id, storageKey, size: buffer.length, durationSec, transcript,
+          wordTimings: (wordTimings ?? undefined) as Prisma.InputJsonValue | undefined, order,
+        },
+      });
+      const tuile = tuileParDefaut("audio", audio.id, prisLe);
+      return repondre(audio, placer ? await placerTuile(tx, id, layout, tuile) : tuile);
     });
   } catch (error) {
     // L'upload R2 a réussi mais la création en base a échoué (visite
@@ -85,8 +112,39 @@ export async function POST(req: NextRequest, { params }: Params) {
     // orphelin, sinon il reste indéfiniment sans aucune ligne VisitAudio pour
     // le référencer (voir aussi lib/storage/orphanAudio.ts, filet de
     // sécurité pour les orphelins déjà existants).
-    await deleteFromR2(storageKey).catch(() => {});
-    console.error("[VISIT AUDIO CREATE ERROR]", error);
-    return NextResponse.json({ error: "Erreur lors du traitement" }, { status: 500 });
+    // Vérifié avant : une coupure au moment du commit peut signaler un échec
+    // alors que le mémo est bel et bien enregistré.
+    const ecrit = await db.visitAudio.findFirst({ where: { storageKey }, select: { id: true } }).catch(() => true);
+    if (!ecrit) await deleteFromR2(storageKey).catch(() => {});
+    // Requête jumelle passée la première : on rend SON mémo.
+    if (idVoulu) {
+      const deja = await reprendre(id, idVoulu, placer).catch(() => null);
+      if (deja) return deja;
+    }
+    return reponseErreur(error, "VISIT AUDIO CREATE");
   }
+}
+
+function repondre(audio: VisitAudio, tuile: JournalTile) {
+  return NextResponse.json({
+    id: audio.id,
+    storageKey: audio.storageKey,
+    size: audio.size,
+    durationSec: audio.durationSec,
+    transcript: audio.transcript,
+    wordTimings: audio.wordTimings,
+    tile: { ...tuile, content: contenuAudio(audio) },
+  });
+}
+
+/** Mémo déjà reçu : rendu tel quel (sa transcription a pu être corrigée). */
+async function reprendre(visitId: string, audioId: string, placer: boolean) {
+  return sousVerrouVisite(visitId, async (tx, layout) => {
+    const audio = await tx.visitAudio.findUnique({ where: { id: audioId } });
+    if (!audio) return null;
+    if (audio.visitId !== visitId) throw new RefusImage("Ce mémo appartient déjà à une autre visite.", 409);
+    const tuile = tuileParDefaut("audio", audioId, audio.createdAt.getTime());
+    const enPlace = layout.find((t) => t.type === "audio" && t.id === audioId);
+    return repondre(audio, enPlace ?? (placer ? await placerTuile(tx, visitId, layout, tuile) : tuile));
+  });
 }
