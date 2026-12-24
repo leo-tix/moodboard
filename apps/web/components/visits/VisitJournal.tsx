@@ -23,7 +23,7 @@ import {
 import { supprimerApercu, useApercus } from "@/lib/offline/apercus";
 import { ecrireInstantane, lireInstantane, type Instantane } from "@/lib/offline/instantanes";
 import {
-  abandonnerModif, appliquerModifs, DISPOSITION, DISPOSITION_ENREGISTREE_EVENT, enregistrerModif, listerModifs, MODIF_REFUSEE_EVENT, type Modif,
+  abandonnerModif, annulerSuppression, appliquerModifs, DISPOSITION, DISPOSITION_ENREGISTREE_EVENT, enregistrerModif, listerModifs, MODIF_REFUSEE_EVENT, poserSuppression, type Modif,
 } from "@/lib/offline/modifs";
 import { libererCapture } from "@/lib/offline/localVisits";
 import { insererParPrisLe, insererToutes } from "@/lib/offline/ordre";
@@ -92,6 +92,8 @@ interface PendingDelete {
   /** Position d'origine — l'annulation la remet au même endroit. */
   index: number;
   timer: number;
+  /** Écriture du sursis sur l'appareil. */
+  pose?: Promise<void>;
 }
 
 export function VisitJournal({ visitId, initialTiles, authorName, authorImage, visitPlace, visitExhibition, visitDate, origine = "serveur" }: VisitJournalProps) {
@@ -338,7 +340,8 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
       if (!vivant) return;
       const enCours = new Set(modifs.filter((m) => m.methode === "DELETE").map((m) => m.cible));
       for (const m of modifsRef.current) {
-        if (m.methode === "DELETE" && !enCours.has(m.cible)) supprimeesRef.current.set(m.cible, Date.now());
+        // Sursis disparu avant son terme : suppression annulée, pas effectuée.
+        if (m.methode === "DELETE" && !enCours.has(m.cible) && !((m.pasAvant ?? 0) > Date.now())) supprimeesRef.current.set(m.cible, Date.now());
       }
       // Transcription d'un mémo arrivée au serveur.
       if (modifsRef.current.some((m) => m.attendre && !modifs.some((x) => x.cle === m.cle))) refetchRef.current();
@@ -900,7 +903,7 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     supprimeesRef.current.set(key, Infinity);
     setSupprimees((s) => new Set(s).add(key));
     suppressionsRef.current.set(key, p);
-    enregistrer(key, "DELETE", url).catch(() => {
+    (p.pose && !enPartant ? p.pose.then(() => enregistrer(key, "DELETE", url)) : enregistrer(key, "DELETE", url)).catch(() => {
       supprimeesRef.current.delete(key);
       restoreTile(p);
       setSaveError("La suppression a échoué : la tuile a été remise en place. Réessayez.");
@@ -914,7 +917,9 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
 
   const undoDelete = (key: string) => {
     const p = takePending(key);
-    if (p) restoreTile(p);
+    if (!p) return;
+    void (p.pose ?? Promise.resolve()).then(() => annulerSuppression(visitId, key)).catch(() => {});
+    restoreTile(p);
   };
 
   // Suppression ANNULABLE (audit 2026-12-08) : la tuile quitte la grille tout
@@ -938,7 +943,10 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     setSettingsKey((k) => (k === key ? null : k));
     setEditingContentKey((k) => (k === key ? null : k));
     const timer = window.setTimeout(() => executeDeleteRef.current(key), UNDO_DELAY_MS);
-    pendingDeletesRef.current = [...pendingDeletesRef.current, { key, tile: original, index, timer }];
+    const url = deleteUrl(original);
+    // Marge : c'est le minuteur, page ouverte, qui décide de l'envoi.
+    const pose = url ? poserSuppression({ visitId, cible: key, url }, UNDO_DELAY_MS + 2_000).catch(() => {}) : undefined;
+    pendingDeletesRef.current = [...pendingDeletesRef.current, { key, tile: original, index, timer, pose }];
     setPendingDeletes(pendingDeletesRef.current);
   };
 

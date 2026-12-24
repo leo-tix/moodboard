@@ -48,6 +48,8 @@ export interface Modif {
   echecs?: number;
   nextAttemptAt?: number;
   lastError?: string;
+  /** Suppression encore annulable : à ne pas envoyer avant, même en forçant. */
+  pasAvant?: number;
 }
 
 export type NouvelleModif = Pick<Modif, "visitId" | "cible" | "url" | "methode" | "corps" | "attendre">;
@@ -98,10 +100,30 @@ export async function enregistrerModif(m: NouvelleModif): Promise<void> {
         majLe: Date.now(),
       } satisfies Modif);
     };
+    if (m.methode === "DELETE") s.delete(cleSursis(m));
   }));
   signaler("modifs");
   void flushModifs();
 }
+
+// Fiche à part : écrite par-dessus une correction en attente de la même tuile,
+// elle la ferait perdre en cas d'annulation.
+const cleSursis = (m: { visitId: string; cible: string }) => `${m.visitId}|${m.cible}|sursis`;
+
+/** Suppression encore annulable, écrite TOUT DE SUITE : l'app fermée sans réseau
+ *  pendant le délai d'annulation ne doit pas faire revenir la tuile.
+ *  `enregistrerModif` la remplace, `annulerSuppression` l'efface. */
+export async function poserSuppression(m: Omit<NouvelleModif, "methode" | "corps">, delaiMs: number): Promise<void> {
+  await avecPlace(() => withStore(STORE_MODIFS, "readwrite", (s) => {
+    s.put({
+      ...m, methode: "DELETE", cle: cleSursis(m), ...signature(),
+      rev: crypto.randomUUID(), majLe: Date.now(), pasAvant: Date.now() + delaiMs,
+    } satisfies Modif);
+  }));
+  signaler("modifs");
+}
+
+export const annulerSuppression = (visitId: string, cible: string) => abandonnerModif(cleSursis({ visitId, cible }));
 
 export async function listerModifs(visitId?: string): Promise<Modif[]> {
   const tout = await toutLire<Modif>(STORE_MODIFS);
@@ -155,6 +177,10 @@ export async function flushModifs({ force = false }: { force?: boolean } = {}): 
     repasse ??= setTimeout(() => { repasse = null; void flushModifs(); }, 1_500);
   } else if (r === "encore") {
     void flushModifs();
+  } else {
+    // Suppression en sursis retrouvée après un rechargement : la renvoyer à terme.
+    const fin = Math.min(...(await listerModifs().catch(() => [])).map((m) => (m.pasAvant ?? 0) > Date.now() ? m.pasAvant! : Infinity));
+    if (fin < Infinity) repasse ??= setTimeout(() => { repasse = null; void flushModifs(); }, fin - Date.now() + 50);
   }
 }
 
@@ -167,6 +193,7 @@ async function prochaine(vues: Set<string>, force: boolean, compte: string | nul
   return modifs.find((m) =>
     !vues.has(m.rev) &&
     !(m.attendre && enFile.has(m.attendre)) &&
+    !((m.pasAvant ?? 0) > Date.now()) &&
     (force || !m.nextAttemptAt || m.nextAttemptAt <= Date.now()));
 }
 
