@@ -3,10 +3,10 @@
 import Link from "next/link";
 import { ExternalLink, Sprout, Cross, Flag, Briefcase, Brush, Shapes, Frame, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { getThumbnailUrl } from "@/lib/storage/urls";
 import { parseYouTubeId } from "@/lib/visits/linkPreview";
 import { AudioBlockCard } from "@/components/audio/AudioBlockCard";
 import { useJournalAuthor } from "@/components/visits/JournalAuthorContext";
+import { PhotoTuile } from "@/components/visits/bento/PhotoTuile";
 import { MapTile } from "@/components/visits/bento/MapTile";
 import { HighlightTile } from "@/components/visits/bento/HighlightTile";
 import { ChecklistTile } from "@/components/visits/bento/ChecklistTile";
@@ -44,8 +44,9 @@ interface TileContentProps {
   onPersistAudioTranscript?: (audioId: string, transcript: string) => Promise<void>;
   onToggleChecklistItem?: (checklistId: string, itemId: string) => void;
   imageNav?: ImageNavItem[];
-  /** Lecture seule : ouvrir l'image en grand (carnet public). Absent → image
-   *  non cliquable, comportement d'origine. */
+  /** Ouvrir l'image en grand sur place (carnet public, mode lecture, hors
+   *  ligne) au lieu de suivre le lien vers la bibliothèque. Absent en lecture
+   *  seule → image non cliquable. */
   onOpenImage?: (id: string) => void;
 }
 
@@ -90,26 +91,13 @@ export function TileContent({ tile, editable, onPersistAudioTranscript, onToggle
     );
     const picture = (
       <>
-        {c.thumbnailKey ? (
-          tile.fitContain ? (
-            // Ratio d'origine : image entière, marge + coins arrondis.
-            <div className="absolute inset-0 flex items-center justify-center p-2">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={getThumbnailUrl(c.thumbnailKey)} alt={c.title} loading="lazy" draggable={false} className="max-w-full max-h-full w-auto h-auto object-contain rounded-xl" />
-            </div>
-          ) : (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img src={getThumbnailUrl(c.thumbnailKey)} alt={c.title} loading="lazy" draggable={false} className="absolute inset-0 w-full h-full object-cover" />
-          )
-        ) : (
-          <div className="absolute inset-0 flex items-center justify-center">
-            <span className="text-[var(--text-tertiary)] text-xs">—</span>
-          </div>
-        )}
+        <PhotoTuile id={c.id} thumbnailKey={c.thumbnailKey} alt={c.title} fitContain={!!tile.fitContain} />
         {cartel}
       </>
     );
-    if (!editable) {
+    // Sur place aussi en édition quand la bibliothèque est injoignable (hors
+    // ligne) ou n'a pas encore l'image : le lien mènerait nulle part.
+    if (!editable || onOpenImage) {
       // Lecture seule (carnet public / mode lecture) : l'image s'ouvre en grand
       // avec zoom via ImmersiveViewer, SANS exposer la visionneuse de la
       // bibliothèque (qui est réservée aux sessions connectées).

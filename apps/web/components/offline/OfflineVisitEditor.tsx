@@ -9,6 +9,12 @@ import { compressImageForUpload } from "@/lib/image/clientResize";
 import { BlockTypeModal } from "@/components/visits/BlockTypeModal";
 import { TileSettingsModal, type CartelFormValues, type TicketFormValues } from "@/components/visits/bento/TileSettingsModal";
 import { BentoGrid } from "@/components/visits/bento/BentoGrid";
+import type { AttenteTuile } from "@/components/visits/bento/EtatCapture";
+import { AppareilVisite } from "@/components/visits/capture/AppareilVisite";
+import { estAnimee, instantsDePrise } from "@/components/visits/capture/galerie";
+import { ajouterCapture, useCapturesVisite } from "@/lib/capture/file";
+import { useApercus } from "@/lib/offline/apercus";
+import { syncLocalVisit } from "@/lib/offline/syncVisits";
 import { useSortableGrid } from "@/hooks/useSortableGrid";
 import {
   isAutoHeight, isFicheContent, tileKey,
@@ -34,10 +40,9 @@ const DEFAUT: Record<string, Record<string, unknown>> = {
   separator: { label: "Section" },
 };
 
-// Carnet HORS LIGNE d'une visite : volontairement centré sur la CAPTURE
-// (photo, mémo vocal, note), qui est ce qu'on fait réellement pendant une
-// visite. La mise en page bento, les modules riches et la réorganisation
-// restent en ligne — ils s'appliquent au carnet une fois la visite synchronisée.
+// Carnet HORS LIGNE d'une visite créée sur l'appareil. Le même appareil photo
+// qu'en ligne y range ses prises : la tuile apparaît aussitôt, recadrée (ou lue,
+// si c'est un cartel) dès que l'analyse est faite, sans réseau.
 
 export function OfflineVisitEditor({
   visit,
@@ -60,7 +65,8 @@ export function OfflineVisitEditor({
   // la croyait prise (audit 2026-12-08).
   const [erreur, setErreur] = useState<string | null>(null);
   const galerieRef = useRef<HTMLInputElement>(null);
-  const cameraRef = useRef<HTMLInputElement>(null);
+  const [appareilOuvert, setAppareilOuvert] = useState(false);
+  const captures = useCapturesVisite({ localVisitId: visit.localId });
 
   const synced = visit.syncState === "synced";
 
@@ -82,19 +88,25 @@ export function OfflineVisitEditor({
 
   const addPhotos = async (files: FileList | null) => {
     if (!files?.length) return;
-    setBusy(`Enregistrement de ${files.length} photo${files.length > 1 ? "s" : ""}…`);
+    const liste = Array.from(files);
+    if (galerieRef.current) galerieRef.current.value = "";
+    setBusy(`Enregistrement de ${liste.length} photo${liste.length > 1 ? "s" : ""}…`);
     setErreur(null);
     try {
-      // Compression AVANT stockage : on garde ~1 Mo par photo au lieu de 10-20,
-      // ce qui compte doublement hors ligne (quota IndexedDB) et à la synchro.
-      for (const f of Array.from(files)) {
-        const blob = await compressImageForUpload(f);
-        const maj = await appendLocalBlock(visit.localId, {
-          type: "photo",
-          blob,
-          filename: blob.name || `photo-${Date.now()}.jpg`,
-        });
-        if (maj) onChange(maj);
+      const instants = await instantsDePrise(liste, visit.visitDate);
+      for (const [i, f] of liste.entries()) {
+        if (await estAnimee(f)) {
+          // Recadrer une animation l'aplatirait à sa première image.
+          const maj = await appendLocalBlock(visit.localId, {
+            type: "photo", blob: f, filename: f.name || "animation.gif", prisLe: instants[i],
+          });
+          if (maj) onChange(maj);
+        } else {
+          await ajouterCapture({
+            cible: { localVisitId: visit.localId }, blob: f, mode: "auto", prisLe: instants[i],
+            titre: visit.exhibition || visit.place,
+          });
+        }
       }
     } catch (err) {
       // Stockage plein en cours de lot : les photos déjà gardées le restent,
@@ -102,8 +114,6 @@ export function OfflineVisitEditor({
       setErreur(err instanceof Error ? err.message : "Photo non enregistrée sur l'appareil.");
     } finally {
       setBusy(null);
-      if (galerieRef.current) galerieRef.current.value = "";
-      if (cameraRef.current) cameraRef.current.value = "";
     }
   };
 
@@ -179,7 +189,25 @@ export function OfflineVisitEditor({
 
   // ── Le carnet, en tuiles ─────────────────────────────────────────────────
   const urls = useBlobUrls(visit.blocks);
-  const tuiles = useMemo(() => tuilesLocales(visit, urls), [visit, urls]);
+  const apercus = useApercus();
+  const tuiles = useMemo(() => tuilesLocales(visit, urls, apercus), [visit, urls, apercus]);
+  // Dit seulement ce qui se passe ICI (lecture en cours, refus) : que la visite
+  // entière attende le réseau est déjà affiché.
+  const enAttente = useMemo(() => {
+    const analyses = new Set(captures.filter((c) => c.etat === "analyse").map((c) => c.id));
+    const m = new Map<string, AttenteTuile>();
+    for (const b of visit.blocks) {
+      const t = tuiles.find((x) => x.id === b.localId);
+      const etat = b.syncError ? "refusee" : b.captureId && analyses.has(b.captureId) ? "analyse" : null;
+      if (!t || !etat) continue;
+      m.set(tileKey(t), {
+        etat, erreur: b.syncError, figee: false,
+        onRelancer: () => { void syncLocalVisit(visit.localId); },
+        onAbandonner: () => { void removeLocalBlock(visit.localId, b.localId).catch(() => {}); },
+      });
+    }
+    return m;
+  }, [captures, tuiles, visit]);
   // Miroir des tuiles pour les rappels du glisser-déposer. Assigné dans un
   // EFFET (et non pendant le rendu) ; `onReorder` le met à jour lui-même, sans
   // quoi deux survols successifs pendant un même geste repartiraient tous deux
@@ -301,7 +329,7 @@ export function OfflineVisitEditor({
           {/* Capture */}
           <div className="grid grid-cols-2 gap-2">
             <button
-              onClick={() => cameraRef.current?.click()}
+              onClick={() => setAppareilOuvert(true)}
               className="flex flex-col items-center gap-1.5 py-4 rounded-xl border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
             >
               <Camera size={20} strokeWidth={1.6} />
@@ -329,8 +357,6 @@ export function OfflineVisitEditor({
               <span className="text-xs">Galerie</span>
             </button>
           </div>
-          <input ref={cameraRef} type="file" accept="image/*" capture="environment" multiple hidden
-            onChange={(e) => addPhotos(e.target.files)} />
           <input ref={galerieRef} type="file" accept="image/*" multiple hidden
             onChange={(e) => addPhotos(e.target.files)} />
       </>
@@ -373,6 +399,8 @@ export function OfflineVisitEditor({
           (demande utilisateur 2026-08-06). */}
       <BentoGrid
         tiles={tuiles}
+        enAttente={enAttente}
+        imagesSurPlace
         editable
         sortable={sortable}
         isMobile
@@ -429,8 +457,8 @@ export function OfflineVisitEditor({
         onSaveSeparator={(id, label) => majModule(id, { label })}
         // Sans objet hors ligne : formats et médias se règlent une fois en ligne.
         onSetFormat={() => {}}
-        onSaveText={() => {}}
-        onPersistText={async () => {}}
+        onSaveText={(t, v) => void majNote(String(t.id), v)}
+        onPersistText={async (t, v) => { await majNote(String(t.id), v); }}
         onSaveImage={(id, title, author, year) => majModule(id, {
           title: title.trim(), author: author.trim() || null,
           year: year.trim() ? Number(year) : null,
@@ -490,6 +518,13 @@ export function OfflineVisitEditor({
             });
           }}
         />
+
+      <AppareilVisite
+        open={appareilOuvert}
+        onClose={() => setAppareilOuvert(false)}
+        cible={{ localVisitId: visit.localId }}
+        titre={visit.exhibition || visit.place}
+      />
 
       <VoiceMemoRecorder open={recorderOpen} onClose={() => setRecorderOpen(false)} onRecorded={addMemo} />
     </div>

@@ -52,6 +52,60 @@ export function estRefusDefinitif(err: unknown): boolean {
   );
 }
 
+export const MESSAGE_SESSION =
+  "Session expirée — reconnecte-toi, l'envoi reprendra tout seul. Rien n'est perdu.";
+
+/** Session expirée : aucun autre envoi ne passera avant reconnexion. */
+export const estSessionExpiree = (err: unknown): boolean => err instanceof HttpError && err.status === 401;
+
+/** `error` est une CHAÎNE sur nos routes métier, un OBJET zod (`flatten()`) sur
+ *  un rejet de validation : on aplatit pour ne jamais afficher « [object
+ *  Object] ». */
+function motifDe(brut: unknown): string {
+  if (typeof brut === "string") return brut;
+  if (!brut || typeof brut !== "object") return "";
+  const f = brut as { fieldErrors?: Record<string, string[]>; formErrors?: string[] };
+  const champs = Object.entries(f.fieldErrors ?? {}).map(([c, m]) => `${c} : ${m.join(", ")}`);
+  return [...(f.formErrors ?? []), ...champs].join(" · ") || JSON.stringify(brut).slice(0, 120);
+}
+
+/**
+ * Lit la réponse JSON d'une de NOS routes, ou lève une erreur classée.
+ *
+ * Le piège : session expirée, le proxy renvoie la page de connexion — une
+ * réponse 200, en HTML. La prendre pour un succès effaçait la capture de
+ * l'appareil alors que rien n'était arrivé. Une réponse n'est donc un succès
+ * que si elle est JSON, et une page HTML n'est jamais un refus définitif : ce
+ * n'est pas notre serveur qui a parlé.
+ */
+export async function lireReponse<T = Record<string, unknown>>(res: Response, quoi: string): Promise<T> {
+  const json = (res.headers.get("content-type") ?? "").includes("json");
+  let versLogin = false;
+  try { versLogin = res.redirected && new URL(res.url).pathname.startsWith("/login"); } catch { /* URL absente */ }
+  if (res.status === 401 || versLogin || (res.ok && !json)) throw new HttpError(MESSAGE_SESSION, 401);
+  if (!res.ok) {
+    if (!json) {
+      // 413 : la plateforme refuse le poids avant même notre code (texte brut).
+      if (res.status === 413) throw new HttpError("Fichier trop lourd pour le serveur", 413);
+      throw new HttpError(`${quoi} — réponse inattendue du serveur (${res.status})`, res.status >= 500 ? res.status : 503);
+    }
+    const data = (await res.json().catch(() => ({}))) as { error?: unknown };
+    const motif = motifDe(data.error);
+    throw new HttpError(motif ? `${quoi} — ${motif}` : `${quoi} — erreur ${res.status}`, res.status);
+  }
+  try {
+    return (await res.json()) as T;
+  } catch {
+    // Réponse coupée en route : on ne sait pas, donc on rejouera.
+    throw new HttpError(`${quoi} — réponse illisible`, 502);
+  }
+}
+
+/** Délai d'un envoi selon son poids : 45 s pour 2 Mo condamnaient d'avance
+ *  toute photo sur un réseau à 40 ko/s. */
+export const delaiEnvoi = (octets: number): number =>
+  Math.min(240_000, DELAI_REQUETE_MS + Math.round(octets / 20));
+
 /** Stockage de l'appareil plein (IndexedDB a refusé l'écriture). */
 export function estQuotaDepasse(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -88,5 +142,18 @@ export async function sousVerrou<T>(nom: string, fn: () => Promise<T>): Promise<
     return await fn();
   } finally {
     verrousLocaux.delete(nom);
+  }
+}
+
+/** Même verrou, mais en ATTENDANT son tour. */
+export async function chacunSonTour<T>(nom: string, fn: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== "undefined"
+    ? (navigator as Navigator & { locks?: LockManager }).locks
+    : undefined;
+  if (locks?.request) return (await locks.request(nom, fn)) as T;
+  for (;;) {
+    const r = await sousVerrou(nom, fn);
+    if (r !== OCCUPE) return r as T;
+    await new Promise((ok) => setTimeout(ok, 50));
   }
 }

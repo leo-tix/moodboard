@@ -35,8 +35,11 @@ const csp = [
   // En dev : autorise un gif-worker local en http (localhost:8099) pour
   // tester l'import par lien de bout en bout sans passer par le VPS.
   `connect-src 'self' blob: data: https:${isDev ? " http://localhost:*" : ""}`,
-  // Lecteur YouTube intégré aux carnets de visite.
-  "frame-src https://www.youtube.com https://www.youtube-nocookie.com",
+  // Lecteur YouTube intégré aux carnets de visite. `'self'` : app/layout.tsx
+  // charge /hors-ligne dans une iframe invisible pour mettre la page et ses
+  // scripts en cache — sans lui, la page était bloquée et l'app n'était PAS
+  // prête à s'ouvrir sans réseau.
+  "frame-src 'self' https://www.youtube.com https://www.youtube-nocookie.com",
   "frame-ancestors 'self'",
   "object-src 'none'",
   "base-uri 'self'",
@@ -58,11 +61,13 @@ const securityHeaders = [
   // sans ça, `getUserMedia`/`getCurrentPosition` échouent instantanément
   // (NotAllowedError / PERMISSION_DENIED) et le navigateur n'affiche jamais
   // la demande native, quel que soit le choix de l'utilisateur. Microphone
-  // (enregistrement carnet) et geolocation ("ma position" à la création
-  // d'une visite) sont utilisés ; camera ne l'est pas.
+  // (enregistrement carnet), geolocation ("ma position" à la création d'une
+  // visite) et camera (appareil photo du carnet de visite, AppareilVisite)
+  // sont utilisés. `camera=()` bloquait l'appareil photo intégré sans même
+  // que la question soit posée.
   {
     key: "Permissions-Policy",
-    value: "camera=(), microphone=(self), geolocation=(self)",
+    value: "camera=(self), microphone=(self), geolocation=(self)",
   },
   { key: "Content-Security-Policy", value: csp },
   // HSTS : une fois la page servie en HTTPS, le navigateur refuse tout retour

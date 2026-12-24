@@ -104,7 +104,7 @@ export async function DELETE(_req: NextRequest, { params }: Params) {
   // Récupère les storageKey des mémos audio AVANT la suppression — le
   // cascade delete Prisma nettoie les lignes MoodboardAudio mais jamais les
   // objets R2 sous-jacents (même filet que la suppression d'une visite,
-  // voir deleteAllAudioForVisit).
+  // voir lib/visits/fichiersVisite.ts).
   const audioClips = await db.moodboardAudio.findMany({
     where: { moodboardId: id, moodboard: { userId: session.user.id } },
     select: { storageKey: true },

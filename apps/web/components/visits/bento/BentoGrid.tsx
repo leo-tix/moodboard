@@ -6,6 +6,8 @@ import { cn } from "@/lib/utils";
 import { tileKey, type TileWidth } from "@/lib/visits/bentoSpans";
 import { BentoTile } from "@/components/visits/bento/BentoTile";
 import { TileContent, type ImageNavItem } from "@/components/visits/bento/TileContent";
+import type { AttenteTuile } from "@/components/visits/bento/EtatCapture";
+import { useApercusLocaux } from "@/components/visits/bento/PhotoTuile";
 import { AddTileButton } from "@/components/visits/bento/AddTileButton";
 import { TileErrorBoundary } from "@/components/visits/bento/TileErrorBoundary";
 import type { SortableGrid } from "@/hooks/useSortableGrid";
@@ -14,6 +16,12 @@ import type { BentoTile as BentoTileData } from "@/lib/visits/bentoTypes";
 interface BentoGridProps {
   tiles: BentoTileData[];
   editable: boolean;
+  /** Captures encore sur l'appareil, par clé de tuile : elles sont à leur place
+   *  dans `tiles`, mais ne se déplacent ni ne se règlent tant qu'elles ne sont
+   *  pas arrivées. */
+  enAttente?: Map<string, AttenteTuile>;
+  /** Hors ligne : ouvrir les photos ici plutôt que dans la bibliothèque. */
+  imagesSurPlace?: boolean;
   sortable?: SortableGrid;
   isMobile?: boolean;
   /** Clé de la tuile dont le pop-up de réglages est ouvert (surcouche de sélection). */
@@ -42,6 +50,8 @@ interface BentoGridProps {
 export function BentoGrid({
   tiles,
   editable,
+  enAttente,
+  imagesSurPlace,
   sortable,
   isMobile,
   selectedKey,
@@ -78,6 +88,7 @@ export function BentoGrid({
       return { id: c.id, title: c.title, thumbnailKey: c.thumbnailKey, storageKey: c.storageKey };
     });
 
+  const apercus = useApercusLocaux();
   const viewerIdx = viewerId ? imageNav.findIndex((i) => i.id === viewerId) : -1;
 
   return (
@@ -91,18 +102,21 @@ export function BentoGrid({
       >
         {/* Chaque tuile a sa propre barrière d'erreur : une tuile qui plante
             n'emporte plus tout le carnet (audit 2026-12-08). */}
-        {tiles.map((tile) => (
+        {tiles.map((tile) => {
+          const attente = enAttente?.get(tileKey(tile));
+          return (
           <TileErrorBoundary key={tileKey(tile)} w={tile.w} h={tile.h} fullWidth={tile.content.type === "separator"}>
           <BentoTile
             tile={tile}
             editable={editable}
+            attente={attente}
             sortable={sortable}
             isMobile={isMobile}
             isDragging={sortable?.draggingKey === tileKey(tile)}
             selected={selectedKey === tileKey(tile)}
             editingInline={editingContentKey === tileKey(tile)}
             imageNav={imageNav}
-            onOpenImage={editable ? undefined : (id) => setViewerId(id)}
+            onOpenImage={editable && !imagesSurPlace && !attente ? undefined : (id) => setViewerId(id)}
             onSetFormat={onSetFormat}
             onOpenSettings={onOpenSettings}
             onStartInlineEdit={onStartInlineEdit}
@@ -114,14 +128,15 @@ export function BentoGrid({
             onAutoRows={onAutoRows}
           />
           </TileErrorBoundary>
-        ))}
+          );
+        })}
       </div>
 
       {editable && <AddTileButton onClick={() => onAddClick?.()} />}
 
-      {!editable && viewerIdx !== -1 && (
+      {viewerIdx !== -1 && (
         <ImmersiveViewer
-          storageKey={imageNav[viewerIdx].storageKey}
+          storageKey={(imagesSurPlace ? apercus.url(imageNav[viewerIdx].id, imageNav[viewerIdx].thumbnailKey) : null) ?? imageNav[viewerIdx].storageKey}
           title={imageNav[viewerIdx].title}
           counter={`${viewerIdx + 1} / ${imageNav.length}`}
           onClose={() => setViewerId(null)}

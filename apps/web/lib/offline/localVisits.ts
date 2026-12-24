@@ -10,12 +10,14 @@
 // disposition ne peut pas référencer d'identifiants qui n'existent pas encore,
 // puisqu'elle n'est fabriquée qu'à la toute fin.
 //
-// Types de blocs limités à ce qu'on capture réellement pendant une visite :
-// photo, mémo vocal, note de texte. Les modules riches (cartel, billet,
-// palette, frise…) restent en ligne — ils s'ajoutent au carnet après coup.
+// Une photo prise dans l'appareil de visite n'est PAS dans son bloc : la fiche
+// et l'image vivent dans la file de captures (`captureId`), qui l'analyse. Le
+// bloc n'en porte que la place et, si c'était un texte, le texte lu.
 
-import { openDb, STORE_VISITS } from "./db";
+import { dansTransaction, openDb, STORE_CAPTURES, STORE_FICHIERS, STORE_VISITS } from "./db";
 import { estQuotaDepasse, MESSAGE_STOCKAGE_PLEIN } from "./http";
+import { notifierFile } from "./outbox";
+import { ecouter, signaler } from "./signal";
 import type { JournalTileType } from "@/lib/visits/bentoSpans";
 
 // Tous les types éditables hors ligne. Les types intrinsèquement distants
@@ -45,6 +47,14 @@ export const TYPE_TUILE: Record<LocalBlockType, JournalTileType> = {
 export interface LocalBlock {
   localId: string;
   type: LocalBlockType;
+  /** Identifiant de la prise : l'envoi du bloc peut être rejoué sans doublon.
+   *  Pour une photo, c'est aussi celui de sa fiche dans la file de captures. */
+  captureId?: string;
+  /** Instant de la prise — sa place dans le carnet une fois en ligne. */
+  prisLe?: number;
+  /** Révision lors du premier envoi tenté : si le serveur l'avait reçu sans
+   *  qu'on le sache, une correction faite depuis doit repartir à part. */
+  revTentee?: number;
   /** Rempli au fil de la synchro — sert aussi de marqueur « déjà envoyé ». */
   serverId?: string;
   /** note */
@@ -126,10 +136,13 @@ export interface LocalVisit {
 
 export const LOCAL_VISITS_EVENT = "moodboard-local-visits";
 
+// Le signal couvre aussi les autres onglets ; il est relayé en événement DOM,
+// que les écrans écoutent déjà.
+if (typeof window !== "undefined") {
+  ecouter("visites", () => window.dispatchEvent(new CustomEvent(LOCAL_VISITS_EVENT)));
+}
 function notify() {
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent(LOCAL_VISITS_EVENT));
-  }
+  signaler("visites");
 }
 
 export function newLocalId(prefix = "loc"): string {
@@ -303,7 +316,14 @@ export async function appendLocalBlock(
     // conservé, donc la synchro n'en recréera pas une seconde : elle se contente
     // d'envoyer les nouveaux blocs et de les AJOUTER à la disposition existante.
     return await updateLocalVisit(localId, (visit) => {
-      visit.blocks.push({ ...block, localId: newLocalId("blk"), createdAt: Date.now() });
+      const createdAt = Date.now();
+      visit.blocks.push({
+        ...block,
+        ...(block.type === "note" || block.type === "memo" ? { captureId: block.captureId ?? crypto.randomUUID() } : {}),
+        prisLe: block.prisLe ?? createdAt,
+        localId: newLocalId("blk"),
+        createdAt,
+      });
     });
   } catch (err) {
     if (estQuotaDepasse(err)) throw new Error(MESSAGE_STOCKAGE_PLEIN);
@@ -379,8 +399,15 @@ export async function attachLocalFile(
 /** Supprime un bloc local (et sa tuile dans la disposition). Un bloc déjà
  *  confirmé par le serveur y est supprimé à la prochaine synchro. */
 export async function removeLocalBlock(localId: string, blockLocalId: string): Promise<LocalVisit | null> {
-  return updateLocalVisit(localId, (visit) => {
+  let captureId: string | undefined;
+  const maj = await updateLocalVisit(localId, (visit) => {
     const b = visit.blocks.find((x) => x.localId === blockLocalId);
+    captureId = b?.captureId;
+    // Envoi tenté sans réponse : le serveur l'a peut-être. Son identifiant est
+    // connu d'avance, on demande donc la suppression (sans effet s'il ne l'a pas).
+    if (b && !b.serverId && b.captureId && b.revTentee !== undefined) {
+      visit.pendingDeletes = [...(visit.pendingDeletes ?? []), { type: b.type, serverId: `cap_${b.captureId}` }];
+    }
     // (Une photo seulement ENVOYÉE — `uploadedId` sans `serverId` — n'a
     // jamais été rattachée : rien à retirer du carnet, elle reste dans la
     // bibliothèque.)
@@ -390,6 +417,18 @@ export async function removeLocalBlock(localId: string, blockLocalId: string): P
     visit.blocks = visit.blocks.filter((x) => x.localId !== blockLocalId);
     visit.layout = (visit.layout ?? []).filter((t) => t.id !== blockLocalId);
   });
+  if (captureId) await libererCapture(captureId);
+  return maj;
+}
+
+/** Retire une capture de la file : confirmée par le serveur, ou supprimée par
+ *  l'utilisateur. */
+export async function libererCapture(captureId: string): Promise<void> {
+  await dansTransaction([STORE_CAPTURES, STORE_FICHIERS], "readwrite", (tx) => {
+    tx.objectStore(STORE_CAPTURES).delete(captureId);
+    tx.objectStore(STORE_FICHIERS).delete(captureId);
+  });
+  notifierFile();
 }
 
 /** Poids approximatif des blobs d'une visite — pour l'affichage du stockage. */

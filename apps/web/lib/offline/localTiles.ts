@@ -1,7 +1,10 @@
 "use client";
 
-import { DEFAULT_SPAN, type JournalTileType, type TileWidth } from "@/lib/visits/bentoSpans";
+import { DEFAULT_SPAN, type JournalTile, type JournalTileType, type TileWidth } from "@/lib/visits/bentoSpans";
 import type { BentoTile, ChecklistItem, TimelineEvent } from "@/lib/visits/bentoTypes";
+import { idContenuCapture } from "@/lib/capture/types";
+import { AUCUN_APERCU, type ApercusLocaux } from "./apercus";
+import { insererToutes } from "./ordre";
 import { TYPE_TUILE, type LocalBlock, type LocalVisit } from "./localVisits";
 
 /**
@@ -19,35 +22,40 @@ import { TYPE_TUILE, type LocalBlock, type LocalVisit } from "./localVisits";
 export function tuilesLocales(
   visit: LocalVisit,
   urls: Record<string, string>,
+  /** Vignettes des photos prises avec l'appareil de visite : leur image est
+   *  dans la file de captures, pas dans le bloc. */
+  apercus: ApercusLocaux = AUCUN_APERCU,
 ): BentoTile[] {
   const parId = new Map(visit.blocks.map((b) => [b.localId, b]));
 
-  // Disposition explicite si elle existe, puis les blocs capturés depuis —
-  // ils ne doivent pas disparaître faute de tuile qui les référence.
-  const placees = new Set((visit.layout ?? []).map((t) => String(t.id)));
-  const rangs: { id: string; w: TileWidth; h: number }[] = [
-    ...(visit.layout ?? [])
-      .filter((t) => parId.has(String(t.id)))
-      .map((t) => ({ id: String(t.id), w: t.w as TileWidth, h: t.h })),
-    ...visit.blocks
-      .filter((b) => !placees.has(b.localId))
-      .map((b) => {
-        const span = DEFAULT_SPAN[TYPE_TUILE[b.type]];
-        return { id: b.localId, w: span.w, h: span.h as number };
-      }),
-  ];
+  // Disposition explicite si elle existe, puis les blocs capturés depuis, à leur
+  // heure — ils ne doivent pas disparaître faute de tuile qui les référence.
+  const quand = (id: string) => { const b = parId.get(id); return b?.prisLe ?? b?.createdAt; };
+  // Les réglages portés par la tuile (cartel affiché, ratio d'origine) suivent.
+  type Rang = Pick<JournalTile, "w" | "h" | "showTitle" | "fitContain" | "prisLe"> & { id: string };
+  const disposees = (visit.layout ?? [])
+    .filter((t) => parId.has(String(t.id)))
+    .map((t): Rang => ({
+      id: String(t.id), w: t.w as TileWidth, h: t.h, prisLe: quand(String(t.id)),
+      ...(t.showTitle ? { showTitle: true } : {}), ...(t.fitContain ? { fitContain: true } : {}),
+    }));
+  const placees = new Set(disposees.map((t) => t.id));
+  const rangs = insererToutes(disposees, visit.blocks
+    .filter((b) => !placees.has(b.localId))
+    .map((b): Rang => {
+      const span = DEFAULT_SPAN[TYPE_TUILE[b.type]];
+      return { id: b.localId, w: span.w, h: span.h, prisLe: b.prisLe ?? b.createdAt };
+    }));
 
   const tuiles: BentoTile[] = [];
   for (const rang of rangs) {
     const bloc = parId.get(rang.id);
     if (!bloc) continue;
-    const content = contenuDe(bloc, urls);
+    const content = contenuDe(bloc, urls, apercus);
     if (!content) continue;
     tuiles.push({
       type: TYPE_TUILE[bloc.type] as JournalTileType,
-      id: bloc.localId,
-      w: rang.w,
-      h: rang.h,
+      ...rang,
       content,
     } as BentoTile);
   }
@@ -61,17 +69,18 @@ function texteOuNull(v: unknown): string | null {
   return typeof v === "string" && v.trim() ? v : null;
 }
 
-function contenuDe(b: LocalBlock, urls: Record<string, string>): BentoTile["content"] | null {
+function contenuDe(b: LocalBlock, urls: Record<string, string>, apercus: ApercusLocaux): BentoTile["content"] | null {
   const id = b.localId;
   const p = b.payload ?? {};
   // URL du fichier principal (photo, croquis, mémo) ou du fichier joint à un
   // module (photo de billet, source de palette).
-  const media = urls[id] ?? null;
+  const media = urls[id] ?? (b.captureId ? apercus.url(idContenuCapture(b.captureId)) : null);
   const joint = urls[`${id}:photo`] ?? null;
 
   switch (b.type) {
     case "photo":
-      return { type: "image", id, title: "", author: null, year: null,
+      return { type: "image", id, title: texte(p.title), author: texteOuNull(p.author),
+        year: typeof p.year === "number" ? p.year : null,
         thumbnailKey: media, storageKey: media, width: null, height: null };
 
     case "sketch":

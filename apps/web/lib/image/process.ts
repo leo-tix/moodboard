@@ -50,26 +50,48 @@ export async function processImage(inputBuffer: Buffer): Promise<ProcessedImage>
   return { ...processed, sourceFormat: info.format };
 }
 
-// ── Pipeline image statique (inchangé) ────────────────────────────────────────
+/** Pixels bruts issus d'un redressement (lib/capture/geometrie.ts). */
+export interface PixelsBruts {
+  data: Uint8Array | Uint8ClampedArray;
+  width: number;
+  height: number;
+  channels: 3 | 4;
+}
+
+/** Même pipeline que processImage, depuis des pixels déjà décodés : passer par
+ *  un encodage intermédiaire coûterait une seconde pour rien. */
+export async function processPixels(px: PixelsBruts): Promise<ProcessedImage> {
+  const data = Buffer.from(px.data.buffer, px.data.byteOffset, px.data.byteLength);
+  const ouvrir = () => sharp(data, { raw: { width: px.width, height: px.height, channels: px.channels } });
+  return { ...(await encoderStatique(ouvrir, px.width)), sourceFormat: "raw" };
+}
+
+// ── Pipeline image statique ───────────────────────────────────────────────────
 
 async function processStatic(inputBuffer: Buffer): Promise<Omit<ProcessedImage, "sourceFormat">> {
   const meta = await sharp(inputBuffer).metadata();
-  const originalWidth = meta.width ?? MAX_WIDTH;
+  return encoderStatique(() => sharp(inputBuffer), meta.width ?? MAX_WIDTH);
+}
+
+async function encoderStatique(
+  ouvrir: () => sharp.Sharp,
+  originalWidth: number,
+): Promise<Omit<ProcessedImage, "sourceFormat">> {
   const needsResize = originalWidth > MAX_WIDTH;
 
-  const original = await sharp(inputBuffer)
+  const original = await ouvrir()
     .resize(needsResize ? MAX_WIDTH : undefined, undefined, { withoutEnlargement: true })
     .webp({ quality: QUALITY })
     .toBuffer();
 
   const originalMeta = await sharp(original).metadata();
 
-  const thumbnail = await sharp(inputBuffer)
+  const thumbnail = await ouvrir()
     .resize(THUMB_WIDTH, undefined, { withoutEnlargement: true })
     .webp({ quality: 80 })
     .toBuffer();
 
-  const { data: pixelData, info: rawInfo } = await sharp(inputBuffer)
+  const { data: pixelData, info: rawInfo } = await ouvrir()
     .resize(32, 32, { fit: "inside" })
     .ensureAlpha()
     .raw()

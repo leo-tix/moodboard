@@ -3,6 +3,7 @@ import { auth } from "@/auth";
 import { db } from "@/lib/db";
 import { canEditResource } from "@/lib/access/resolve";
 import { z } from "zod";
+import { supprimerOriginaux } from "@/lib/storage/nettoyage";
 import { sanitizeRichText } from "@/lib/security/sanitizeHtml";
 
 interface Params { params: Promise<{ id: string; noteId: string }> }
@@ -16,7 +17,7 @@ export async function PATCH(req: NextRequest, { params }: Params) {
   const body = await req.json().catch(() => ({}));
   // Même assainissement qu'à la création : liste blanche de balises Tiptap.
   const parsed = z
-    .object({ content: z.string().max(20000).transform(sanitizeRichText) })
+    .object({ content: z.string().max(100_000).transform(sanitizeRichText) })
     .safeParse(body);
   if (!parsed.success) {
     return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
@@ -50,5 +51,6 @@ export async function DELETE(_req: NextRequest, { params }: Params) {
   }
 
   await db.visitNote.delete({ where: { id: noteId } });
+  await supprimerOriginaux([noteId]); // photo du texte lu, le cas échéant
   return NextResponse.json({ ok: true });
 }

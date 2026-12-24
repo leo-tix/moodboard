@@ -59,9 +59,8 @@ interface BlockTypeModalProps {
 //  · Carte      — recherche de lieu (Photon) ET tuiles de fond, toutes deux distantes
 //  · Lien/YouTube — métadonnées de l'aperçu récupérées à distance
 //  · Fiche wiki — Wikipédia/Wikidata
-// Les autres se saisissent très bien hors ligne. Le cartel en fait partie :
-// seule sa fonction de SCAN est distante (tesseract.js et ses données de
-// langue sont téléchargés à la volée), pas la saisie manuelle.
+// Les autres marchent entièrement hors ligne — cartel compris, saisie ET scan :
+// la lecture de texte se fait sur l'appareil (lib/capture/ocr.ts).
 export function BlockTypeModal({ onClose, onSelectText, onSelectAudio, onSelectEmbed, onSelectMap, onSelectHighlight, onSelectChecklist, onSelectTimeline, onSelectCartel, onSelectTicket, onSelectPalette, onSelectArtist, onSelectSketch, onSelectSeparator }: BlockTypeModalProps) {
   // Sonde réelle : `navigator.onLine` mentirait sur un wifi captif.
   const joignable = useServerReachable();

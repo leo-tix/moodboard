@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
 import { canEditResource } from "@/lib/access/resolve";
+import { enregistrerDisposition } from "@/lib/visits/placerTuile";
+import { reponseErreur } from "@/lib/visits/reponseErreur";
 import { z } from "zod";
 
 interface Params { params: Promise<{ id: string }> }
@@ -30,9 +32,13 @@ const tileSchema = z.object({
   // la grille entière cessait d'être sauvegardée (audit 2026-12-08).
   label: z.string().transform((s) => s.slice(0, 120)).optional(),
   fitContain: z.boolean().optional(), // image/croquis au ratio d'origine
+  // Instant de la prise (captures). Illisible → ignoré : la version en base est
+  // remise par la fusion, et rejeter ferait échouer TOUTE la sauvegarde.
+  prisLe: z.number().finite().optional().catch(undefined),
 });
 
-// PATCH /api/visits/[id]/layout — remplace intégralement Visit.journalLayout.
+// PATCH /api/visits/[id]/layout — remplace Visit.journalLayout (à ceci près que
+// les captures inconnues du client y sont réinsérées, voir placerTuile.ts).
 // Même pattern que canvasData sur Moodboard : le client renvoie le tableau
 // complet (réordonné et/ou avec un format modifié), une seule écriture.
 // Utilisé pour le drag-reorder, le cycle de redimensionnement, et le retrait
@@ -62,12 +68,13 @@ export async function PATCH(req: NextRequest, { params }: Params) {
 
   if (!(await canEditResource("VISIT", id, session.user.id))) return NextResponse.json({ error: "Introuvable" }, { status: 404 });
 
-  const visit = await db.visit.update({
-    where: { id },
-    data: { journalLayout: layout },
-    select: { journalLayout: true },
-  });
-  return NextResponse.json(visit);
+  // Fusion sous verrou : les captures arrivées depuis que le client a chargé la
+  // page sont conservées. La réponse porte la disposition EFFECTIVE.
+  try {
+    return NextResponse.json({ journalLayout: await enregistrerDisposition(id, layout) });
+  } catch (error) {
+    return reponseErreur(error, "LAYOUT");
+  }
 }
 
 // GET /api/visits/[id]/layout — disposition actuelle.

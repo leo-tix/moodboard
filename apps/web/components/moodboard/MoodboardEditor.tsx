@@ -647,7 +647,7 @@ export function MoodboardEditor({ initialData, commenter }: Props) {
     // ne fait que référencer une image déjà existante de la bibliothèque) —
     // le retirer du canvas ne suffit pas, il faut aussi purger la ligne
     // MoodboardAudio + l'objet R2, sinon orphelin permanent (même filet que
-    // le carnet de visite, voir lib/visits/audioCleanup.ts).
+    // le carnet de visite, voir lib/visits/fichiersVisite.ts).
     const audioIdsToDelete = toDelete
       .map((id) => elementsRef.current.find((e) => e.id === id))
       .filter((el): el is AudioElement => el?.type === "audio")

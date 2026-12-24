@@ -58,7 +58,7 @@ export function CartelScanModal({
   const [displaySize, setDisplaySize] = useState<{ w: number; h: number } | null>(null);
   const dragRef = useRef<Drag>(null);
   const [busy, setBusy] = useState(false);
-  const [pct, setPct] = useState(0);
+  const [erreur, setErreur] = useState<string | null>(null);
   // Fermée par le bouton retour pendant l'OCR : on ignore le résultat qui
   // arriverait après coup (sinon il rouvrirait/remplirait la tuile parente).
   const cancelledRef = useRef(false);
@@ -76,11 +76,11 @@ export function CartelScanModal({
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      if (!busy) cancel();
+      cancel();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [busy, cancel]);
+  }, [cancel]);
 
   useEffect(() => {
     const u = URL.createObjectURL(file);
@@ -175,7 +175,7 @@ export function CartelScanModal({
     const img = imgRef.current;
     if (!img || !box) return;
     setBusy(true);
-    setPct(0);
+    setErreur(null);
     try {
       const sx = box.x * img.naturalWidth, sy = box.y * img.naturalHeight;
       const sw = box.w * img.naturalWidth, sh = box.h * img.naturalHeight;
@@ -189,31 +189,36 @@ export function CartelScanModal({
       if (!ctx) throw new Error("no ctx");
       ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
       const blob: Blob = await new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error("toBlob"))), "image/png"));
-      const { raw, fields } = await runCartelOcr(blob, setPct);
+      const { raw, fields } = await runCartelOcr(blob);
       if (cancelledRef.current) return;
+      // Rien de lisible : on le DIT et on garde photo et cadre, au lieu de
+      // refermer sur des champs restés vides sans explication.
+      if (onResultRaw ? !raw.trim() : !Object.values(fields).some(Boolean)) {
+        setErreur("Rien de lisible dans ce cadre. Resserre-le sur le texte, ou annule pour saisir à la main.");
+        setBusy(false);
+        return;
+      }
       if (onResultRaw) onResultRaw(raw);
       else onResult?.(fields);
     } catch {
-      // OCR indisponible → on renvoie vide, l'utilisateur saisit à la main.
       if (cancelledRef.current) return;
-      if (onResultRaw) onResultRaw("");
-      else onResult?.({});
+      setErreur("La lecture n'a pas pu démarrer sur cet appareil. Réessaie avec du réseau, ou annule pour saisir à la main.");
+      setBusy(false);
     }
-    setBusy(false);
   };
 
   if (typeof document === "undefined") return null;
 
   return createPortal(
-    <div role="dialog" aria-modal="true" aria-label={title} className="fixed inset-0 z-[95] bg-black/90 flex flex-col select-none [-webkit-touch-callout:none]">
+    <div role="dialog" aria-modal="true" aria-label={title} style={{ paddingTop: "env(safe-area-inset-top)" }} className="fixed inset-0 z-[95] bg-[#0a0a0a] flex flex-col select-none [-webkit-touch-callout:none]">
       <div className="flex items-center justify-between px-4 py-3 flex-shrink-0 gap-2">
-        <button onClick={cancel} disabled={busy} className="w-11 h-11 flex items-center justify-center rounded-full bg-white/10 text-white/90 hover:bg-white/20 disabled:opacity-50 transition-colors flex-shrink-0" aria-label="Annuler">
+        <button onClick={cancel} className="w-11 h-11 flex items-center justify-center rounded-full bg-white/10 text-white/90 hover:bg-white/20 disabled:opacity-50 transition-colors flex-shrink-0" aria-label="Annuler">
           <X size={18} strokeWidth={2} />
         </button>
         <p className="text-sm font-medium text-white/90 truncate">{title}</p>
         <button onClick={analyze} disabled={busy || !box} className="flex items-center gap-1.5 px-4 h-11 rounded-full bg-white text-black text-sm font-medium disabled:opacity-40 transition-opacity flex-shrink-0 touch-manipulation">
           {busy ? <Loader2 size={15} className="animate-spin" /> : <ScanText size={15} strokeWidth={2.5} />}
-          {busy ? `Lecture… ${pct}%` : actionLabel}
+          {busy ? "Lecture…" : actionLabel}
         </button>
       </div>
 
@@ -252,7 +257,7 @@ export function CartelScanModal({
               alt="Cartel à recadrer"
               onLoad={() => { initBox(); measureBase(); }}
               draggable={false}
-              className={zoom > 1 ? "block select-none w-full h-full" : "block max-w-full max-h-[72vh] select-none"}
+              className={zoom > 1 ? "block select-none w-full h-full" : "block max-w-[calc(100vw-3.5rem)] max-h-[calc(100dvh-13.5rem)] select-none"}
             />
           )}
           {box && (
@@ -294,6 +299,7 @@ export function CartelScanModal({
         </div>
       </div>
 
+      {erreur && <p role="alert" className="flex-shrink-0 mx-4 mb-3 rounded-xl bg-red-500/15 border border-red-400/40 px-3 py-2.5 text-xs text-red-200 leading-snug">{erreur}</p>}
       <p className="flex-shrink-0 text-center text-[11px] text-white/60 pb-[calc(1rem+env(safe-area-inset-bottom))] px-4">
         {hint}
       </p>

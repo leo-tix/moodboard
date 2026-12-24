@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
 import { requireAdmin } from "@/lib/auth/current";
-import { deleteFromR2 } from "@/lib/storage/r2";
+import { SELECT_FICHIERS, supprimerFichiersImages, supprimerObjets } from "@/lib/storage/nettoyage";
+import { releverFichiersVisites, supprimerFichiersVisites } from "@/lib/visits/fichiersVisite";
 import { updateProfileSchema } from "@/lib/validators/auth";
 import { canAllocateQuota, getStorageQuota } from "@/lib/storage/quota";
 
@@ -94,21 +95,21 @@ export async function DELETE(_req: NextRequest, { params }: Params) {
   // Récupère les clés R2 AVANT la suppression (le cascade DB efface les lignes Image)
   const images = await db.image.findMany({
     where: { inspiration: { userId: id } },
-    select: { storageKey: true, thumbnailKey: true },
+    select: SELECT_FICHIERS,
   });
-  const keys = images.flatMap((img) =>
-    [img.storageKey, img.thumbnailKey].filter(Boolean) as string[]
-  );
-  if (target.image) keys.push(target.image);
+  const visites = await db.visit.findMany({ where: { userId: id }, select: { id: true } });
+  const fichiersVisites = await releverFichiersVisites(visites.map((v) => v.id));
 
   // Supprime le profil — le cascade efface inspirations, images, collections,
   // moodboards, folders, visits, tags, apiTokens (relations onDelete: Cascade).
   await db.user.delete({ where: { id } });
 
   // Nettoyage R2 non-bloquant
-  if (keys.length > 0) {
-    await Promise.allSettled(keys.map((k) => deleteFromR2(k)));
-  }
+  const [nImages, nVisites] = await Promise.all([
+    supprimerFichiersImages(images),
+    supprimerFichiersVisites(fichiersVisites),
+    supprimerObjets([target.image]),
+  ]);
 
-  return NextResponse.json({ success: true, deletedObjects: keys.length });
+  return NextResponse.json({ success: true, deletedObjects: nImages + nVisites + (target.image ? 1 : 0) });
 }

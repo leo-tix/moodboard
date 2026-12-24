@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
-import { deleteFromR2 } from "@/lib/storage/r2";
+import { SELECT_FICHIERS, supprimerFichiersImages } from "@/lib/storage/nettoyage";
 import { updateInspirationSchema } from "@/lib/validators/inspiration";
 
 // GET /api/inspirations/[id]
@@ -118,7 +118,7 @@ export async function DELETE(
   // Fetch image keys before deletion (cascade will wipe them) — scoped au propriétaire
   const inspiration = await db.inspiration.findFirst({
     where: { id, userId: session.user.id },
-    include: { images: { select: { storageKey: true, thumbnailKey: true } } },
+    include: { images: { select: SELECT_FICHIERS } },
   });
 
   if (!inspiration) return NextResponse.json({ error: "Introuvable" }, { status: 404 });
@@ -127,12 +127,7 @@ export async function DELETE(
   await db.inspiration.delete({ where: { id } });
 
   // Delete R2 objects in parallel (non-blocking — don't fail the request if R2 errors)
-  const keysToDelete = inspiration.images.flatMap((img) =>
-    [img.storageKey, img.thumbnailKey].filter(Boolean) as string[]
-  );
-  if (keysToDelete.length > 0) {
-    await Promise.allSettled(keysToDelete.map((key) => deleteFromR2(key)));
-  }
+  await supprimerFichiersImages(inspiration.images);
 
   return NextResponse.json({ success: true });
 }

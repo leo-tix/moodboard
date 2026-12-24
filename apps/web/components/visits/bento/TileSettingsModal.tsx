@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { X, Trash2, Star, Plus, CheckCircle2, Circle, ScanText, ImagePlus, Loader2, Palette, Pencil, Camera } from "lucide-react";
+import { ActionsPhoto } from "@/components/visits/capture/ActionsPhoto";
+import { ocrDisponible } from "@/lib/capture/ocr";
 import { NoteEditor } from "@/components/visits/NoteEditor";
 import { PlaceAutocomplete, type PlaceGeo } from "@/components/visits/PlaceAutocomplete";
 import { FormatPicker } from "@/components/visits/bento/FormatPicker";
@@ -12,7 +14,6 @@ import { isAutoHeight, isFicheContent, isNoteType, isSeparator, type TileWidth }
 import { getThumbnailUrl } from "@/lib/storage/urls";
 import { type CartelFields } from "@/lib/visits/cartelOcr";
 import { CartelScanModal } from "@/components/visits/bento/CartelScanModal";
-import { useServerReachable } from "@/lib/offline/useServerReachable";
 import { PaletteZoneModal } from "@/components/visits/bento/PaletteZoneModal";
 import { useBackToClose } from "@/hooks/useBackToClose";
 import { useKeyboardSafeViewport } from "@/components/visits/useKeyboardSafeViewport";
@@ -39,6 +40,10 @@ export interface TicketFormValues {
 }
 
 interface TileSettingsModalProps {
+  /** Visite EN LIGNE à laquelle appartient la tuile — active « Recadrer »,
+   *  « Lire le texte » et « Remplacer par la photo » (qui passent par le
+   *  serveur). Absent hors ligne. */
+  visitId?: string;
   tile: BentoTile | null;
   isMobile: boolean;
   onClose: () => void;
@@ -69,6 +74,7 @@ interface TileSettingsModalProps {
 // format, les champs propres au type, et la suppression. L'édition du texte se
 // fait ici UNIQUEMENT sur mobile (sur desktop elle est inline dans la tuile).
 export function TileSettingsModal({
+  visitId,
   tile,
   isMobile,
   onClose,
@@ -217,6 +223,10 @@ export function TileSettingsModal({
                 </div>
               )}
 
+              {visitId && (tile.content.type === "image" || tile.content.type === "note") && (
+                <ActionsPhoto key={`photo-${tile.id}`} visitId={visitId} tile={tile} onRemplacee={onClose} />
+              )}
+
               {tile.content.type === "image" && (
                 <ImageForm
                   key={tile.id}
@@ -353,9 +363,7 @@ function ImageForm({ title, author, year, showTitle, fitContain, onSave, onToggl
   const [scanFile, setScanFile] = useState<File | null>(null);
   const galleryRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
-  // Le scan repose sur tesseract.js et ses données de langue, téléchargés à
-  // l'usage : indisponible sans réseau. La saisie manuelle, elle, fonctionne.
-  const scanHorsLigne = useServerReachable() === false;
+  const scanIndisponible = !ocrDisponible();
 
   const onPick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -380,14 +388,14 @@ function ImageForm({ title, author, year, showTitle, fitContain, onSave, onToggl
       {/* Scan d'un cartel pour pré-remplir (même OCR que le module Cartel). */}
       <div>
         <div className="flex items-center gap-1.5">
-          <button type="button" disabled={scanHorsLigne} onClick={() => galleryRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+          <button type="button" disabled={scanIndisponible} onClick={() => galleryRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
             <ImagePlus size={13} strokeWidth={2} /> Galerie
           </button>
-          <button type="button" disabled={scanHorsLigne} onClick={() => cameraRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)] transition-opacity disabled:opacity-40 disabled:cursor-not-allowed">
+          <button type="button" disabled={scanIndisponible} onClick={() => cameraRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)] transition-opacity disabled:opacity-40 disabled:cursor-not-allowed">
             <ScanText size={13} strokeWidth={2} /> Scanner le cartel
           </button>
         </div>
-        <p className="text-[10px] text-[var(--text-tertiary)] mt-1 leading-snug">{scanHorsLigne ? "Scan indisponible hors ligne (la reconnaissance de texte se télécharge à l'usage). La saisie manuelle fonctionne." : "Prends le cartel en photo pour pré-remplir titre / auteur / année."}</p>
+        <p className="text-[10px] text-[var(--text-tertiary)] mt-1 leading-snug">{scanIndisponible ? "Ce navigateur ne sait pas lire le texte d'une photo. La saisie manuelle fonctionne." : "Prends le cartel en photo pour pré-remplir titre / auteur / année, même hors ligne."}</p>
         <input ref={galleryRef} type="file" accept="image/*" onChange={onPick} className="hidden" />
         <input ref={cameraRef} type="file" accept="image/*" capture="environment" onChange={onPick} className="hidden" />
       </div>
@@ -612,9 +620,7 @@ function CartelForm({
     room: content.room ?? "",
     notes: content.notes ?? "",
   });
-  // Le scan repose sur tesseract.js et ses données de langue, téléchargés à
-  // l'usage : indisponible sans réseau. La saisie manuelle, elle, fonctionne.
-  const scanHorsLigne = useServerReachable() === false;
+  const scanIndisponible = !ocrDisponible();
   const [scanFile, setScanFile] = useState<File | null>(null);
   const galleryRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
@@ -650,14 +656,14 @@ function CartelForm({
           recadrage → OCR → pré-remplissage. L'image n'est PAS stockée. */}
       <div>
         <div className="flex items-center gap-1.5">
-          <button type="button" disabled={scanHorsLigne} onClick={() => galleryRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+          <button type="button" disabled={scanIndisponible} onClick={() => galleryRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
             <ImagePlus size={13} strokeWidth={2} /> Galerie
           </button>
-          <button type="button" disabled={scanHorsLigne} onClick={() => cameraRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)] transition-opacity disabled:opacity-40 disabled:cursor-not-allowed">
+          <button type="button" disabled={scanIndisponible} onClick={() => cameraRef.current?.click()} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg bg-[var(--text-primary)] text-[var(--bg-base)] transition-opacity disabled:opacity-40 disabled:cursor-not-allowed">
             <ScanText size={13} strokeWidth={2} /> Scanner un cartel
           </button>
         </div>
-        <p className="text-[10px] text-[var(--text-tertiary)] mt-1 leading-snug">{scanHorsLigne ? "Scan indisponible hors ligne (la reconnaissance de texte se télécharge à l'usage). La saisie manuelle fonctionne." : "Recadre la zone du cartel, l'OCR pré-remplit les champs (image non conservée)."}</p>
+        <p className="text-[10px] text-[var(--text-tertiary)] mt-1 leading-snug">{scanIndisponible ? "Ce navigateur ne sait pas lire le texte d'une photo. La saisie manuelle fonctionne." : "Recadre la zone du cartel, les champs se pré-remplissent, même hors ligne (image non conservée)."}</p>
         <input ref={galleryRef} type="file" accept="image/*" onChange={onPick} className="hidden" />
         <input ref={cameraRef} type="file" accept="image/*" capture="environment" onChange={onPick} className="hidden" />
       </div>

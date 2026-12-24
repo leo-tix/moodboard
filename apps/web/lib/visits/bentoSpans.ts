@@ -56,6 +56,14 @@ export interface JournalTile {
   /** Image / croquis : afficher au ratio d'origine (contain + marge) au lieu
    *  de remplir la tuile (cover). */
   fitContain?: boolean;
+  /** Instant de la PRISE (ms, horloge de l'appareil) pour ce qui vient de la
+   *  capture de visite : c'est lui qui fixe la place d'insertion, pas l'ordre
+   *  d'arrivée au serveur (docs/capture-visite.md § Ordre). */
+  prisLe?: number;
+  /** Texte lu sur un cartel : ce qu'il dit de l'œuvre voisine. Conservé pour
+   *  enrichir une photo qui arriverait APRÈS lui (envois dans le désordre).
+   *  Géré par le serveur, le client n'a pas à le renvoyer. */
+  cartel?: { titre?: string; auteur?: string; annee?: number };
 }
 
 // Types à hauteur automatique (largeur choisie, hauteur mesurée). Leur contenu

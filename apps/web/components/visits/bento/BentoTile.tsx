@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 import { DragHandle } from "@/components/ui/DragHandle";
 import { NoteEditor } from "@/components/visits/NoteEditor";
 import { FormatQuickBar } from "@/components/visits/bento/FormatPicker";
+import { EtatCapture, type AttenteTuile } from "@/components/visits/bento/EtatCapture";
 import { TileContent, type ImageNavItem } from "@/components/visits/bento/TileContent";
 import { isAutoHeight, isFicheContent, isNoteType, isSeparator, spanStyle, tileKey, type TileWidth } from "@/lib/visits/bentoSpans";
 import type { SortableGrid } from "@/hooks/useSortableGrid";
@@ -63,6 +64,8 @@ function useMeasuredRows(enabled: boolean, initialRows: number, onRows?: (n: num
 interface BentoTileProps {
   tile: BentoTileData;
   editable: boolean;
+  /** Capture pas encore arrivée sur le serveur (cf. BentoGrid). */
+  attente?: AttenteTuile;
   sortable?: SortableGrid;
   isDragging?: boolean;
   /** true si son pop-up de réglages est ouvert — surcouche de sélection. */
@@ -108,8 +111,9 @@ const TYPE_LABELS: Partial<Record<BentoTileData["type"], string>> = {
 // TileContent, sauf pour un bloc texte en édition inline (éditeur rendu ici).
 export function BentoTile({
   tile,
-  editable,
-  sortable,
+  editable: carnetEditable,
+  attente,
+  sortable: grille,
   isDragging,
   selected,
   isMobile,
@@ -126,6 +130,11 @@ export function BentoTile({
   onToggleChecklistItem,
   onAutoRows,
 }: BentoTileProps) {
+  // Provisoire : elle n'a pas encore de place dans la disposition enregistrée,
+  // donc ni déplaçable ni réglable. Un texte, lui, se corrige déjà.
+  const fige = !!attente?.figee;
+  const editable = carnetEditable && (!fige || isNoteType(tile.type));
+  const sortable = fige ? undefined : grille;
   const key = tileKey(tile);
   // autoHeight : mesuré (note/checklist/frise + fiche wiki). note : Tiptap inline.
   const fiche = isFicheContent(tile.content);
@@ -181,6 +190,7 @@ export function BentoTile({
       layout={!autoHeight && !editingInline}
       ref={tileRef}
       id={separator ? `sep-${tile.id}` : undefined}
+      data-tuile={key}
       {...sortableProps}
       {...bodyA11y}
       style={separator ? { gridColumn: "1 / -1", gridRow: "span 1" } : spanStyle(tile.w, effectiveH)}
@@ -191,7 +201,7 @@ export function BentoTile({
         // Bloc texte = feuille de carnet : réglures/grain + ombre douce.
         note && "note-paper shadow-[0_6px_22px_-6px_rgba(0,0,0,0.55)]",
         editable && !editingInline && "cursor-grab active:cursor-grabbing",
-        !editable && !separator && "transition-transform duration-300 ease-out hover:-translate-y-0.5 hover:scale-[1.02]",
+        !carnetEditable && !separator && "transition-transform duration-300 ease-out hover:-translate-y-0.5 hover:scale-[1.02]",
         selected && "ring-2 ring-[var(--text-primary)] ring-offset-2 ring-offset-[var(--bg-base)]",
         focusableBody && "outline-none focus-visible:ring-2 focus-visible:ring-[var(--text-primary)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-base)]"
       )}
@@ -216,7 +226,7 @@ export function BentoTile({
               />
             </div>
           ) : (
-            <TileContent tile={tile} editable={editable} onToggleChecklistItem={onToggleChecklistItem} />
+            <TileContent tile={tile} editable={editable} onOpenImage={onOpenImage} onToggleChecklistItem={onToggleChecklistItem} />
           )}
         </div>
       ) : (
@@ -279,6 +289,8 @@ export function BentoTile({
           }}
         />
       )}
+
+      {attente && !isDragging && <EtatCapture attente={attente} />}
 
       {/* Les contrôles restent MONTÉS pendant le drag (simplement rendus
           invisibles) : la poignée était démontée au début d'un drag tactile,

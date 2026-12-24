@@ -9,11 +9,16 @@
 // envoie d'abord les fichiers, puis on écrit en base ; si quoi que ce soit
 // échoue on supprime l'inspiration (cascade sur image/couleurs/tags) et les
 // objets R2 déjà écrits.
+//
+// Utilisé par l'envoi de fichier (/api/upload/image), les imports par lien et
+// partage, et — pour ses briques — la capture de visite (lib/visits/captures.ts).
 
 import { randomUUID } from "crypto";
+import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
-import { uploadToR2, deleteFromR2 } from "@/lib/storage/r2";
-import { extractColors } from "@/lib/image/colors";
+import { uploadToR2 } from "@/lib/storage/r2";
+import { annulerEnvoi, supprimerObjets } from "@/lib/storage/nettoyage";
+import { extractColors, type DominantColor } from "@/lib/image/colors";
 import { processImage, type ProcessedImage } from "@/lib/image/process";
 import { checkImageFormat } from "@/lib/storage/quota";
 import { sniffImageType } from "@/lib/image/remoteImage";
@@ -44,6 +49,63 @@ export async function decodeForImport(buffer: Buffer): Promise<ProcessedImage> {
   return processed;
 }
 
+/** Bloc `images` + `colorPalette` d'une création d'inspiration : UNE seule
+ *  écriture atomique, donc jamais d'inspiration sans son image. */
+export function donneesImage(o: {
+  processed: ProcessedImage;
+  couleurs: DominantColor[];
+  storageKey: string;
+  thumbnailKey: string;
+  originalName: string;
+  exifData?: Prisma.InputJsonValue;
+  /** Octets conservés en plus de l'image et de sa vignette (original). */
+  poidsAnnexe?: number;
+}) {
+  const { processed } = o;
+  return {
+    images: {
+      create: {
+        filename: o.storageKey.split("/").pop()!,
+        originalName: o.originalName,
+        mimeType: processed.mimeType,
+        size: processed.size,
+        thumbnailSize: processed.thumbnail.length + (o.poidsAnnexe ?? 0),
+        width: processed.width,
+        height: processed.height,
+        storageKey: o.storageKey,
+        thumbnailKey: o.thumbnailKey,
+        blurHash: processed.blurHash,
+        isMain: true,
+        isAnimated: processed.isAnimated,
+        exifData: o.exifData,
+      },
+    },
+    colorPalette: { create: lignesCouleurs(o.couleurs) },
+  } satisfies Prisma.InspirationUpdateInput;
+}
+
+export const lignesCouleurs = (couleurs: DominantColor[]) =>
+  couleurs.map((c, i) => ({ hex: c.hex, r: c.r, g: c.g, b: c.b, percentage: c.percentage, order: i }));
+
+/** Envoie image + vignette sous des clés NEUVES (le CDN garde les anciennes en
+ *  cache : on ne réécrit jamais une clé existante). Tout ou rien. */
+export async function envoyerFichiers(processed: ProcessedImage): Promise<{ storageKey: string; thumbnailKey: string }> {
+  const uuid = randomUUID();
+  const cles = { storageKey: `images/${uuid}.webp`, thumbnailKey: `thumbs/${uuid}.webp` };
+  const envois = await Promise.allSettled([
+    uploadToR2(cles.storageKey, processed.original, "image/webp"),
+    uploadToR2(cles.thumbnailKey, processed.thumbnail, "image/webp"),
+  ]);
+  const echec = envois.find((e): e is PromiseRejectedResult => e.status === "rejected");
+  if (echec) {
+    // Envois TERMINÉS avant le ménage : sinon une vignette encore en vol
+    // atterrirait après la suppression et resterait orpheline.
+    await supprimerObjets([cles.storageKey, cles.thumbnailKey]);
+    throw echec.reason;
+  }
+  return cles;
+}
+
 export interface PersistImportInput {
   userId: string;
   processed: ProcessedImage;
@@ -68,16 +130,12 @@ export interface PersistImportResult {
 
 export async function persistImportedImage(input: PersistImportInput): Promise<PersistImportResult> {
   const { userId, processed } = input;
-  const uuid = randomUUID();
-  const storageKey = `images/${uuid}.webp`;
-  const thumbnailKey = `thumbs/${uuid}.webp`;
+  const cles = await envoyerFichiers(processed);
   let inspirationId: string | null = null;
 
   try {
-    await Promise.all([
-      uploadToR2(storageKey, processed.original, "image/webp"),
-      uploadToR2(thumbnailKey, processed.thumbnail, "image/webp"),
-    ]);
+    // Couleurs : purement décoratives — un échec ne doit pas faire perdre l'import.
+    const couleurs = await extractColors(processed.original).catch(() => []);
 
     const inspiration = await db.inspiration.create({
       data: {
@@ -88,56 +146,30 @@ export async function persistImportedImage(input: PersistImportInput): Promise<P
         sourceUrl: input.inspiration.sourceUrl || undefined,
         description: input.inspiration.description || undefined,
         year: input.inspiration.year ?? undefined,
-        status: "PROCESSING",
+        status: input.extra ? "PROCESSING" : "READY",
         mediaType: "IMAGE",
+        ...donneesImage({
+          processed,
+          couleurs,
+          ...cles,
+          originalName: input.originalName || `import-${cles.storageKey.split("/").pop()}`,
+        }),
       },
+      select: { id: true },
     });
     inspirationId = inspiration.id;
 
-    // Couleurs : purement décoratives — un échec ne doit pas faire perdre l'import.
-    const colors = await extractColors(processed.original).catch(() => []);
-
-    await db.image.create({
-      data: {
-        inspirationId,
-        filename: `${uuid}.webp`,
-        originalName: input.originalName || `import-${uuid}.webp`,
-        mimeType: processed.mimeType,
-        size: processed.size,
-        thumbnailSize: processed.thumbnail.length,
-        width: processed.width,
-        height: processed.height,
-        storageKey,
-        thumbnailKey,
-        blurHash: processed.blurHash,
-        isMain: true,
-        isAnimated: processed.isAnimated,
-      },
-    });
-
-    if (colors.length > 0) {
-      await db.inspirationColor.createMany({
-        data: colors.map((c, i) => ({
-          inspirationId: inspirationId!,
-          hex: c.hex, r: c.r, g: c.g, b: c.b,
-          percentage: c.percentage, order: i,
-        })),
-      });
+    if (input.extra) {
+      await input.extra(inspirationId);
+      await db.inspiration.update({ where: { id: inspirationId }, data: { status: "READY" } });
     }
-
-    if (input.extra) await input.extra(inspirationId);
-
-    await db.inspiration.update({ where: { id: inspirationId }, data: { status: "READY" } });
-    return { inspirationId, storageKey, thumbnailKey };
+    return { inspirationId, ...cles };
   } catch (error) {
     // Nettoyage best-effort : on ne masque jamais l'erreur d'origine.
     if (inspirationId) {
       await db.inspiration.delete({ where: { id: inspirationId } }).catch(() => {});
     }
-    await Promise.all([
-      deleteFromR2(storageKey).catch(() => {}),
-      deleteFromR2(thumbnailKey).catch(() => {}),
-    ]);
+    await annulerEnvoi([cles.storageKey, cles.thumbnailKey]);
     throw error;
   }
 }

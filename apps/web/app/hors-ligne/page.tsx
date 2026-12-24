@@ -5,6 +5,11 @@ import { useEffect, useState } from "react";
 import { CloudOff, RefreshCw, Images, Landmark, HardDrive, Plus, ChevronRight, Check, TriangleAlert, Loader2 } from "lucide-react";
 import { useOutbox } from "@/lib/offline/useOutbox";
 import { flushOutbox } from "@/lib/offline/outbox";
+import { listerInstantanes, type Instantane } from "@/lib/offline/instantanes";
+import { ecouter } from "@/lib/offline/signal";
+import { demanderPersistance, useStockage } from "@/lib/offline/stockage";
+import { serverReachable } from "@/lib/offline/useServerReachable";
+import { VisiteHorsLigne } from "@/components/offline/VisiteHorsLigne";
 import { OfflineVisitEditor } from "@/components/offline/OfflineVisitEditor";
 import {
   createLocalVisit,
@@ -13,7 +18,7 @@ import {
   LOCAL_VISITS_EVENT,
   type LocalVisit,
 } from "@/lib/offline/localVisits";
-import { syncAllLocalVisits, syncLocalVisit } from "@/lib/offline/syncVisits";
+import { ensureAutoSyncVisits, syncAllLocalVisits, syncLocalVisit } from "@/lib/offline/syncVisits";
 
 // ── Coquille HORS LIGNE ────────────────────────────────────────────────────
 // Volontairement placée HORS du groupe (app) : le layout de ce groupe appelle
@@ -24,28 +29,19 @@ import { syncAllLocalVisits, syncLocalVisit } from "@/lib/offline/syncVisits";
 //
 // Le service worker la sert en REPLI DE NAVIGATION : toute navigation qui
 // échoue faute de réseau atterrit ici au lieu de la page d'erreur du
-// navigateur. Elle grandira aux phases suivantes pour afficher les visites en
-// cache local et permettre d'en créer une.
+// navigateur. À l'adresse d'une visite (/visites/<id>, ou ?visite=<id>), elle
+// ouvre cette visite depuis la copie de l'appareil.
+
+/** Visite désignée par l'adresse, s'il y en a une. */
+function visiteDemandee(): string | null {
+  const param = new URLSearchParams(window.location.search).get("visite");
+  if (param) return param;
+  const m = window.location.pathname.match(/^\/visites\/([^/]+)/);
+  return m && m[1] !== "carte" ? decodeURIComponent(m[1]) : null;
+}
 
 function formatMo(bytes: number) {
   return `${(bytes / 1048576).toFixed(0)} Mo`;
-}
-
-// Le serveur répond-il VRAIMENT ? `navigator.onLine` ne dit qu'une chose :
-// l'appareil est associé à un réseau. Sur le wifi d'un musée — connecté mais
-// sans accès réel — il vaut `true` alors que rien ne passe. On sonde donc une
-// ressource publique et minuscule, avec un délai court.
-async function serveurJoignable(): Promise<boolean> {
-  if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
-  try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 3000);
-    const res = await fetch(`/manifest.json?ping=${Date.now()}`, { cache: "no-store", signal: ctrl.signal });
-    clearTimeout(t);
-    return res.ok;
-  } catch {
-    return false;
-  }
 }
 
 export default function OfflinePage() {
@@ -55,6 +51,33 @@ export default function OfflinePage() {
   const [online, setOnline] = useState<boolean | null>(null);
   const [visits, setVisits] = useState<LocalVisit[]>([]);
   const [ouverte, setOuverte] = useState<string | null>(null);
+  const [copies, setCopies] = useState<Instantane[]>([]);
+  // `undefined` = adresse pas encore lue : ne pas montrer la liste un instant
+  // avant la visite.
+  const [enLigne, setEnLigne] = useState<string | null | undefined>(undefined);
+  const storage = useStockage();
+
+  useEffect(() => {
+    const lireAdresse = () => setEnLigne(visiteDemandee());
+    lireAdresse();
+    ensureAutoSyncVisits();
+    void demanderPersistance();
+    const relire = () => { listerInstantanes().then(setCopies).catch(() => {}); };
+    relire();
+    const stop = ecouter("instantanes", relire);
+    window.addEventListener("popstate", lireAdresse);
+    return () => { stop(); window.removeEventListener("popstate", lireAdresse); };
+  }, []);
+
+  const ouvrirCopie = (id: string) => {
+    // L'adresse suit : rechargée ou rouverte, l'app revient au même carnet.
+    window.history.pushState(null, "", `/hors-ligne?visite=${encodeURIComponent(id)}`);
+    setEnLigne(id);
+  };
+  const fermerCopie = () => {
+    window.history.pushState(null, "", "/hors-ligne");
+    setEnLigne(null);
+  };
   const [creation, setCreation] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
@@ -100,7 +123,7 @@ export default function OfflinePage() {
     // Garde-fou : si la sonde ne rendait jamais la main, l'écran restait bloqué
     // sur « Vérification du réseau… ». Au-delà du délai, on tranche : hors ligne.
     const secours = setTimeout(() => { if (vivant) setOnline((v) => (v === null ? false : v)); }, 6000);
-    const sonder = () => { serveurJoignable().then((ok) => { if (vivant) { clearTimeout(secours); setOnline(ok); } }); };
+    const sonder = () => { serverReachable().then((ok) => { if (vivant) { clearTimeout(secours); setOnline(ok); } }); };
     sonder();
     // Re-sonde quand l'appareil signale un changement, et régulièrement tant
     // que la page est affichée (une connexion instable revient sans prévenir).
@@ -115,26 +138,14 @@ export default function OfflinePage() {
       window.removeEventListener("offline", sonder);
     };
   }, []);
-  // Stockage local : place occupée et protection contre l'éviction. C'est le
-  // risque n°1 du hors-ligne — une visite entière peut représenter 50 à 100 Mo
-  // de photos en attente (cf. docs/carnet-hors-ligne.md §6).
-  const [storage, setStorage] = useState<{ usage: number; quota: number; persisted: boolean } | null>(null);
-
-  useEffect(() => {
-    (async () => {
-      try {
-        const est = await navigator.storage?.estimate?.();
-        const persisted = (await navigator.storage?.persisted?.()) ?? false;
-        if (est) setStorage({ usage: est.usage ?? 0, quota: est.quota ?? 0, persisted });
-      } catch { /* API absente : on n'affiche simplement rien */ }
-    })();
-  }, []);
-
   const retry = async () => {
     setFlushing(true);
     try { await flushOutbox(); } catch { /* la file gère ses propres erreurs */ }
     setFlushing(false);
   };
+
+  if (enLigne === undefined) return <main className="min-h-screen bg-[var(--bg-base)]" />;
+  if (enLigne) return <VisiteHorsLigne key={enLigne} visitId={enLigne} onBack={fermerCopie} />;
 
   const visiteOuverte = ouverte ? visits.find((v) => v.localId === ouverte) ?? null : null;
 
@@ -277,6 +288,33 @@ export default function OfflinePage() {
           )}
         </div>
 
+        {copies.length > 0 && (
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
+            <span className="block text-sm text-[var(--text-primary)]">Carnets disponibles hors ligne</span>
+            <ul className="space-y-1">
+              {copies.slice(0, 12).map((c) => (
+                <li key={c.visitId}>
+                  <button
+                    onClick={() => ouvrirCopie(c.visitId)}
+                    className="w-full min-h-11 flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-elevated)] transition-colors text-left"
+                  >
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-sm text-[var(--text-primary)] truncate">{c.exhibition || c.place}</span>
+                      <span className="block text-[11px] text-[var(--text-tertiary)]">
+                        {[
+                          c.visitDate && new Date(c.visitDate).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" }),
+                          `${c.tuiles.length} élément${c.tuiles.length > 1 ? "s" : ""}`,
+                        ].filter(Boolean).join(" · ")}
+                      </span>
+                    </span>
+                    <ChevronRight size={14} strokeWidth={2} className="text-[var(--text-tertiary)] shrink-0" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         {/* Stockage local */}
         {storage && (
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-1.5">
@@ -288,8 +326,13 @@ export default function OfflinePage() {
               {formatMo(storage.usage)} utilisés
               {storage.quota > 0 && ` sur ${formatMo(storage.quota)} disponibles`}.
             </p>
+            {storage.presquePlein && (
+              <p role="alert" className="text-xs text-amber-400">
+                Presque plein : libère de l&apos;espace sur l&apos;appareil avant de reprendre des photos. Rien de ce qui attend ne sera effacé.
+              </p>
+            )}
             <p className="text-[11px] text-[var(--text-tertiary)]">
-              {storage.persisted
+              {storage.persistant
                 ? "Stockage protégé : le navigateur ne peut pas l'effacer pour libérer de la place."
                 : "Stockage non protégé — le navigateur pourrait l'effacer sous forte pression disque."}
             </p>

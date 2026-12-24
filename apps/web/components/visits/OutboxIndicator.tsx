@@ -4,13 +4,14 @@ import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { RotateCw, Trash2 } from "lucide-react";
 import { discardOutboxItem, estBloque, retryOutbox } from "@/lib/offline/outbox";
-import { useOutbox } from "@/lib/offline/useOutbox";
+import { useModifs, useOutbox } from "@/lib/offline/useOutbox";
 
-// Pastille d'état de la file hors ligne. Ne s'affiche que s'il y a des
-// captures en attente pour cette visite.
+// Pastille d'état de la file hors ligne. Ne s'affiche que s'il reste quelque
+// chose à envoyer pour cette visite : captures, ou modifications qui tardent.
 // - hors ligne         → "N en attente"
 // - en ligne, refusées → "N en échec" + réessayer ; un tap déplie le motif et
 //                        permet d'ABANDONNER les captures bloquées
+// - session expirée    → « Reconnecte-toi », avec le lien
 // - en ligne, sinon    → "Envoi… (N)"
 //
 // PLACEMENT (audit 2026-12-08) : sur mobile, à DROITE du FAB et à sa hauteur,
@@ -18,18 +19,23 @@ import { useOutbox } from "@/lib/offline/useOutbox";
 // au-dessus du FAB, exactement là où s'ouvre son menu (galerie / micro /
 // appareil photo) : à 375 px, le menu la recouvrait.
 export function OutboxIndicator({ visitId }: { visitId: string }) {
-  const { items, count, online } = useOutbox(visitId);
+  const { items, count: captures, online, sessionExpiree } = useOutbox(visitId);
+  const modifs = useModifs(visitId);
+  // Une modification part en une seconde : n'en parler que si elle tarde.
+  const retenues = modifs.filter((m) => !online || m.lastError);
+  const count = captures + retenues.length;
   const [detail, setDetail] = useState(false);
   const [relance, setRelance] = useState(false);
   const bloques = items.filter(estBloque);
-  const enErreur = items.some((i) => i.lastError);
+  const enErreur = items.some((i) => i.lastError) || retenues.some((m) => m.lastError);
 
   let label: string;
   if (!online) label = `${count} en attente`;
+  else if (sessionExpiree) label = "Reconnecte-toi";
   else if (bloques.length > 0) label = `${bloques.length} en échec`;
   else label = `Envoi… (${count})`;
 
-  const motifs = Array.from(new Set(items.map((i) => i.lastError).filter((m): m is string => !!m)));
+  const motifs = Array.from(new Set([...items, ...retenues].map((i) => i.lastError).filter((m): m is string => !!m)));
 
   const reessayer = async () => {
     setRelance(true);
@@ -62,6 +68,12 @@ export function OutboxIndicator({ visitId }: { visitId: string }) {
               <ul className="space-y-1 text-red-400">
                 {motifs.slice(0, 3).map((m) => <li key={m} className="leading-snug">{m}</li>)}
               </ul>
+              {sessionExpiree && (
+                <p className="leading-snug text-[var(--text-secondary)]">
+                  Tout est gardé sur ce téléphone.{" "}
+                  <a href={`/login?callbackUrl=${encodeURIComponent(`/visites/${visitId}`)}`} className="underline text-[var(--text-primary)]">Se reconnecter</a>
+                </p>
+              )}
               {bloques.length > 0 && (
                 <button
                   type="button"
