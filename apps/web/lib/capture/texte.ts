@@ -7,7 +7,7 @@
 // Règle : rien de lu n'est perdu. Ce qui n'entre pas dans un champ de cartel
 // reste dans le corps du texte ; l'anglais d'un panneau bilingue passe après le
 // français, il n'est pas supprimé.
-import { parseCartel, hasMediumKeyword, isLifeLine, dimRe, type CartelFields } from "@/lib/visits/cartelOcr";
+import { enteteAnglais, parseCartel, hasMediumKeyword, isLifeLine, dimRe, type CartelFields } from "@/lib/visits/cartelOcr";
 import { DOUTE, montrerDoutes } from "./ocrNombres";
 import type { LigneOcr } from "./ocrLignes";
 import type { TexteExtrait } from "./types";
@@ -49,6 +49,7 @@ export function corrigerLecture(lignes: LigneOcr[]): LigneOcr[] {
     .replace(/(?<!\p{L})(\p{Lu}\p{Ll}{2,}?)[éôo]?6ô?(?![\p{L}\p{N}])/gu, "$1ó")
     .replace(/(?<!\p{L})(\p{Lu}\p{Ll}{2,})ô(?!\p{L})/gu, (m, a: string) => (/^all$/i.test(a) ? m : `${a}ó`))
     .replace(/(?<!\p{L})ll(?=\s+\p{Ll})/gu, "Il")
+    .replace(/(?<!\p{L})EN(?=\s+TH(?:E|IS|ESE)(?!\p{L}))/gu, "IN")
     .replace(/(?<![\p{L}\p{N}])([xvi]{1,5})[“”"°*'’e]?(\s+si[èe]cle)/gu, (_, n: string, s: string) => `${n.toUpperCase()}e${s}`)
     .replace(/(?<!\p{L})([bB]r|[gGcC]o|[aA]o|[sS])ü(?=[lrt])/gu, "$1û")
     .replace(/(?<!\p{L})ün(?=e?(?!\p{L}))/gu, "un")
@@ -147,8 +148,14 @@ export function recoller(a: string, b: string): string {
   if (!/^\p{Ll}/u.test(b)) return a + b;
   if (APRES_TRAIT.test(b) && (AVANT_TRAIT.test(a) || /^(?:t-|il|elle|on|ils|elles|je|tu|nous|vous|même)/iu.test(b))) return a + b;
   if (AVANT_TRAIT.test(a) && /^(?:garde|guerre|plan|cents?|siècles?|vingts?|deux|trois|quatre|cinq|six|sept|huit|neuf|arts)/iu.test(b)) return a + b;
+  // « image-making », « text-based » : l'anglais garde le trait d'union.
+  if (/^(?:making|makers?|based|century|scale|sized|like)(?!\p{L})/u.test(b)) return a + b;
   return a.slice(0, -1) + b;
 }
+
+// Une ligne qui s'arrête là n'a pas fini sa phrase, même si la suivante commence
+// par une majuscule (« … Railroad in the » / « US – a secret network »).
+const INACHEVEE = /(?:^|\s)(?:the|a|an|of|in|to|and|by|with|for|from|at|on|le|la|les|des|du|de|et|un|une|en|dans|par|pour|sur|au|aux)$/u;
 
 function segmenter(lignes: LigneOcr[]): Segment[] {
   const out: Segment[] = [];
@@ -190,7 +197,8 @@ function segmenter(lignes: LigneOcr[]): Segment[] {
       const tenait = droite - p.x1 > largeurMot + l.corps * 0.4;
       const coupe = /\p{L}-$/u.test(p.texte);
       // Minuscule après une phrase inachevée : c'est la suite, quelle que soit la place.
-      const continu = coupe || (/^\p{Ll}/u.test(l.texte) && !/[.!?:]$/.test(p.texte)) || (prose && !tenait);
+      const continu = coupe || (/^\p{Ll}/u.test(l.texte) && !/[.!?:]$/.test(p.texte)) || (prose && !tenait)
+        || (l.texte.length > 1 && p.texte.length > 30 && (INACHEVEE.test(p.texte) || (p.texte.length > 60 && p.texte.endsWith(","))));
       if (s && !blanc && !retrait && memeCorps && continu) {
         s.texte = recoller(s.texte, l.texte); s.lignes++;
       } else out.push({ texte: l.texte, corps: l.corps, lignes: 1, saut: blanc || retrait || !memeCorps });
@@ -202,7 +210,7 @@ function segmenter(lignes: LigneOcr[]): Segment[] {
 
 // ── Segments → blocs ────────────────────────────────────────────────────────
 
-interface Bloc { type: "titre" | "p"; lignes: string[]; langue?: "fr" | "en" }
+interface Bloc { type: "titre" | "p"; lignes: string[]; langue?: "fr" | "en"; corps?: number }
 
 const estCapitales = (t: string) => {
   const l = t.match(/\p{L}/gu) ?? [];
@@ -220,7 +228,11 @@ function blocsDe(segs: Segment[], corpsTexte: number): Bloc[] {
     if (titre) {
       // Titre sur plusieurs lignes : même corps, à la suite.
       if (b?.type === "titre" && dernier && Math.abs(dernier.corps - s.corps) < s.corps * 0.3 && b.lignes.length < 3) b.lignes.push(s.texte);
-      else out.push({ type: "titre", lignes: [s.texte] });
+      else {
+        // Numéro de salle ou de section, en petit au-dessus du vrai titre.
+        if (out.length === 1 && b.type === "titre" && b.lignes.length === 1 && s.corps > (b.corps ?? s.corps) * 1.4) b.type = "p";
+        out.push({ type: "titre", lignes: [s.texte], corps: s.corps });
+      }
     } else if (b?.type === "p" && !s.saut && dernier && dernier.lignes === 1 && s.lignes === 1 && dernier.texte.length < 90) {
       b.lignes.push(s.texte); // liste, adresse, légende : retours à la ligne conservés
     } else out.push({ type: "p", lignes: [s.texte] });
@@ -289,7 +301,7 @@ function assembler(parties: string[]): { html: string; tronque: boolean } {
 const PLUSIEURS = /\b(?:de (?:gauche à droite|droite à gauche|haut en bas|bas en haut)|(?:from )?left to right|top to bottom|clockwise|dans le sens des aiguilles)\b/i;
 const ANNEE_FIN = /,\s*(?:vers |v\. |c\. |ca\. |circa )?(?:1[0-9]{3}|20[0-9]{2})(?:\s*[-–—/]\s*\d{2,4})?\.?$/i;
 
-function lireCartel(segs: Segment[]): { champs: CartelFields; html: string[] } | null {
+function lireCartel(segs: Segment[], anglais: CartelFields | null): { champs: CartelFields; html: string[] } | null {
   const total = segs.reduce((t, s) => t + compterMots(s.texte), 0);
   const courtes = segs.filter((s) => s.texte.length <= 110 && s.lignes <= 2);
   const technique = courtes.some((s) => compterMots(s.texte) <= 14 && !/[.!?]$/.test(s.texte) && hasMediumKeyword(s.texte));
@@ -301,10 +313,10 @@ function lireCartel(segs: Segment[]): { champs: CartelFields; html: string[] } |
 
   // Prose à part : ses « toile », « bois », « 1903 » tromperaient l'analyse.
   const entete = segs.filter((s) => courtes.includes(s) && !(s.lignes >= 2 && s.texte.length > 80) && !(/[.!?]$/.test(s.texte) && compterMots(s.texte) > 9));
-  const champs = parseCartel(entete.map((s) => s.texte).join("\n"));
+  const champs = anglais ? { ...anglais } : parseCartel(entete.map((s) => s.texte).join("\n"));
   delete champs.notes;
   const oeuvres = entete.filter((s) => ANNEE_FIN.test(s.texte) && !isLifeLine(s.texte)).length;
-  if (segs.some((s) => PLUSIEURS.test(s.texte)) || oeuvres >= 2) {
+  if (!anglais && (segs.some((s) => PLUSIEURS.test(s.texte)) || oeuvres >= 2)) {
     // Plusieurs œuvres décrites : aucun titre ne vaut pour toutes. On ne garde
     // que l'artiste, et la mise en page d'origine.
     const { artist } = parseCartel(entete.filter((s) => !PLUSIEURS.test(s.texte) && !ANNEE_FIN.test(s.texte)).map((s) => s.texte).join("\n"));
@@ -373,9 +385,14 @@ export function composerTexte(entree: LigneOcr[]): TexteCompose | null {
   const brut = montrerDoutes(lignes.map((l) => l.texte).join("\n"));
   const poids = lignes.map((l) => l.texte.length);
   const confiance = lignes.reduce((t, l, i) => t + l.confiance * poids[i], 0) / poids.reduce((a, b) => a + b, 0) / 100;
-  const segs = segmenter(lignes);
+  // En-tête d'un cartel britannique : ses lignes ne se replient pas comme de la
+  // prose, le recollage confondrait titre, titre traduit et technique.
+  const anglais = lignes.length < 40 ? enteteAnglais(lignes.map((l) => l.texte)) : null;
+  const segs = anglais
+    ? [...anglais.lignes.map((texte, i) => ({ texte, corps: lignes[Math.min(i, anglais.prises - 1)].corps, lignes: 1, saut: true })), ...segmenter(lignes.slice(anglais.prises))]
+    : segmenter(lignes);
 
-  const cartel = lireCartel(segs);
+  const cartel = lireCartel(segs, anglais?.champs ?? null);
   if (cartel) cartel.champs = sansDoutes(cartel.champs, lignes);
   if (cartel?.html.length) {
     return { ...assembler(cartel.html), brut, genre: "cartel", champs: cartel.champs, confiance };

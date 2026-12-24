@@ -26,6 +26,8 @@ const MEDIUM_KEYWORDS = [
   "céramique", "porcelaine", "faïence", "verre", "tapisserie", "estampe",
   "linogravure", "sérigraphie", "collage", "vélin", "marouflé",
   "oil on canvas", "oil on", "acrylic", "engraving", "etching", "print on",
+  "oil paint", "on canvas", "on paper", "on board", "on wood", "on linen", "watercolour", "watercolor",
+  "charcoal", "gelatin silver", "photogravure", "screenprint", "lithograph", "woodcut", "mixed media",
 ];
 
 const NOISE_RES: RegExp[] = [
@@ -33,7 +35,8 @@ const NOISE_RES: RegExp[] = [
   /^collection particuli/i, /^private collection/i, /^coll\.\s/i,
   /^don\b/i, /\bachat\b/i, /\bpurchase\b/i, /^mnbaq/i, /^mus[ée]e\b/i, /^museum\b/i,
   /^\(?\d{3,4}\.\d+\)?$/,          // inventaire (1934.148)
-  /^[A-Z]{1,3}\s?\d{3,}[A-Z]?$/,   // cote type W21839
+  /^[A-Z]{1,3}\s?\d{3,}[A-Z]?(?:[-–]\d+)?$/, // cote type W21839, T13750-8
+  /^(?:presented|purchased|lent|bequeathed|accepted|acquired) (?:by|from|as|with|in|\d)/i,
   /estampe num[ée]rot/i, /numbered/i, /^[ée]dition\b/i,
 ];
 
@@ -118,8 +121,46 @@ function joinWrappedLines(lines: string[]): string {
   return out.join("\n");
 }
 
+const nomEtAnnees = new RegExp(`^(\\p{Lu}[^\\d,;:]{2,45}?)\\s+(?:born\\s+|b\\.\\s*)?${YEAR}(?:\\s*${DASH}\\s*${YEAR})?$`, "u");
+const origines = /^(?:born|lives|works|worked|née?)\b/i;
+const finAnnee = new RegExp(`^(.*\\S)\\s+((?:c\\.\\s*)?${YEAR}(?:\\s*${DASH}\\s*(?:${YEAR}|\\d{1,2}))?)$`);
+
+/**
+ * Convention des musées britanniques, sans ponctuation : « René Magritte
+ * 1898–1967 » / « Born Belgium, … » / « Man with a Newspaper 1928 » / titre
+ * traduit / technique. Rend ces lignes d'en-tête (le titre replié recollé), ou
+ * null. L'année du nom seul (« Peter Doig 1959 ») est une naissance.
+ */
+export function enteteAnglais(lines: string[]): { champs: CartelFields; lignes: string[]; prises: number } | null {
+  const nom = lines[0]?.match(nomEtAnnees);
+  if (!nom || !origines.test(lines[1] ?? "")) return null;
+  // Le lieu de naissance peut se replier ; le titre, lui, finit par son année.
+  let fin = -1;
+  for (let i = 2; i < Math.min(lines.length, 5) && fin < 0; i++) if (finAnnee.test(lines[i])) fin = i;
+  if (fin < 0) return null;
+  const titre = lines.slice(2, fin + 1).join(" "), t = titre.match(finAnnee)!;
+  const champs: CartelFields = { artist: nom[1].trim(), artworkTitle: t[1].replace(/,$/, ""), dateText: t[2] };
+  const lignes = [lines[0], lines[1], titre];
+  let prises = fin + 1;
+  const support = lines.findIndex((l, i) => i > fin && i <= fin + 3 && l.length < 90 && hasMediumKeyword(l) && !/[.!?]$/.test(l));
+  if (support > 0) {
+    champs.medium = lines[support].replace(dimRe, "").replace(/[,;]\s*$/, "").trim();
+    const l = lines.slice(prises, support + 1);
+    lignes.push(...l.map((x) => x.replace(/^l(?=['’]\p{Lu})/u, "L")));
+    prises = support + 1;
+  }
+  return { champs, lignes, prises };
+}
+
 export function parseCartel(raw: string): CartelFields {
   let lines = raw.split("\n").map((l) => l.trim()).filter((l) => l.length > 1);
+  const anglais = enteteAnglais(lines);
+  if (anglais) {
+    const { champs, lignes, prises } = anglais;
+    const dims = lines.find((l) => dimRe.test(l))?.match(dimRe)![0].trim();
+    const notes = [...lignes.slice(3).filter((l) => !champs.medium || !l.startsWith(champs.medium)), ...lines.slice(prises)].filter((l) => !isNoise(l));
+    return { ...champs, ...(dims ? { dimensions: dims } : {}), ...(notes.length ? { notes: joinWrappedLines(notes) } : {}) };
+  }
   lines = dropBilingualDuplicate(lines);
   const fields: CartelFields = {};
   const used = new Set<number>();

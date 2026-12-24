@@ -500,7 +500,7 @@ export function detecterCadrePixels(img: ImageRGBA, opts: OptionsDetection = {})
 
   // L'œuvre remplit déjà la photo : rogner un liseré n'apporterait rien.
   if (best.aire > AIRE_PLEINE) return { cadre: null, confiance: 0 };
-  const cadre = versCadre(bordExterieur(champ, best, H, V), w, h);
+  const cadre = versCadre(rognerOmbre(champ, bordExterieur(champ, best, H, V), best, H, V), w, h);
   if (confiance < (opts.seuil ?? SEUIL_CONFIANCE) || !cadreValide(cadre)) return { cadre: null, confiance };
   return { cadre, confiance };
 }
@@ -592,6 +592,66 @@ function bordExterieur(c: Champs, g: Candidat, H: Droite[], V: Droite[]): Point[
   const coin = (a: Droite, b: Droite): Point => { const x = (b.a + b.b * a.a) / (1 - a.b * b.b); return { x, y: a.a + a.b * x }; };
   const r = [coin(hh, vg), coin(hh, vd), coin(hb, vd), coin(hb, vg)];
   return r.every((p) => p.x > -3 && p.y > -3 && p.x < w + 3 && p.y < h + 3) ? r : q;
+}
+
+/** Écart d'un coin à l'angle droit (cosinus). */
+function biais(q: Point[], i: number): number {
+  const p = q[i], a = q[(i + 1) % 4], b = q[(i + 3) % 4];
+  const ax = a.x - p.x, ay = a.y - p.y, bx = b.x - p.x, by = b.y - p.y;
+  return Math.abs(ax * bx + ay * by) / (Math.hypot(ax, ay) * Math.hypot(bx, by) || 1);
+}
+
+/**
+ * Resserre un côté posé EN BIAIS dans l'ombre portée (ou le halo d'un spot) :
+ * parti du coin de l'œuvre, il finit au bord de l'ombre. Une droite franche,
+ * partant du même coin, passe alors plus près de l'œuvre, et le triangle qui les
+ * sépare est du mur assombri. Une moulure, elle, garde sa largeur d'un bout à
+ * l'autre : on n'y touche pas.
+ */
+function rognerOmbre(c: Champs, q: Point[], g: Candidat, H: Droite[], V: Droite[]): Point[] {
+  const { w, h, rvb } = c, max = 0.09 * Math.sqrt(g.aire * w * h), r = q.map((p) => ({ ...p }));
+  const paires: [number, number, boolean, 1 | -1][] = [[0, 1, false, -1], [1, 2, true, 1], [3, 2, false, 1], [0, 3, true, -1]];
+  paires.forEach(([i1, i2, vert, sens], k) => {
+    const A = r[i1], B = r[i2], u = (p: Point) => (vert ? p.y : p.x), v = (p: Point) => (vert ? p.x : p.y);
+    const u0 = Math.max(0, Math.round(u(A))), u1 = Math.min(vert ? h : w, Math.round(u(B))), lim = vert ? w : h;
+    if (u1 - u0 < 12) return;
+    let mieux: Droite | null = null, appui = 0.8;
+    for (const e of vert ? V : H) {
+      const e0 = sens * (v(A) - e.a - e.b * u(A)), e1 = sens * (v(B) - e.a - e.b * u(B));
+      const petit = Math.min(e0, e1), grand = Math.max(e0, e1);
+      if (petit < -2 || petit > 0.3 * grand || grand < 3 || grand > max) continue;
+      const s = moy(e.appui, u0, u1);
+      if (s < appui) continue;
+      const mur = g.mur[k], clair = (mur[0] + mur[1] + mur[2]) / 3 + 1;
+      let n = 0, ombre = 0;
+      for (let x = u0; x < u1; x++) {
+        const t = (x - u(A)) / (u(B) - u(A)), bord = v(A) + t * (v(B) - v(A)), dedans = e.a + e.b * x, ep = sens * (bord - dedans);
+        if (ep < 3) continue;
+        for (const f of [0.35, 0.65]) {
+          const y = Math.min(lim - 1, Math.max(0, Math.round(dedans + sens * ep * f))), i = (vert ? x * w + y : y * w + x) * 3;
+          const l = (rvb[i] + rvb[i + 1] + rvb[i + 2]) / 3 + 1, k2 = l / clair;
+          const teinte = Math.hypot(rvb[i] / k2 - mur[0], rvb[i + 1] / k2 - mur[1], rvb[i + 2] / k2 - mur[2]) / clair;
+          n++; if (teinte < 0.12 && k2 > 0.35 && k2 < 1.25) ombre++;
+        }
+      }
+      if (n < 6 || ombre / n < 0.85) continue;
+      mieux = e; appui = s;
+    }
+    if (!mieux) return;
+    // Les deux coins glissent sur la nouvelle droite, le long des côtés voisins.
+    const neuf = r.map((p) => ({ ...p }));
+    for (const [i, j] of [[i1, vert ? 1 - i1 : 3 - i1], [i2, vert ? 5 - i2 : 3 - i2]]) {
+      const p = r[i], o = r[j], du = u(o) - u(p), dv = v(o) - v(p);
+      const t = (mieux.a + mieux.b * u(p) - v(p)) / (dv - mieux.b * du);
+      if (Math.abs(t) > 0.2) return;
+      neuf[i] = { x: p.x + t * (o.x - p.x), y: p.y + t * (o.y - p.y) };
+    }
+    // Un vrai redressement rend les coins plus droits ; une marge de papier de la
+    // teinte du mur (photo sous passe-partout) ferait l'inverse.
+    if (biais(neuf, i1) + biais(neuf, i2) > 0.65 * (biais(r, i1) + biais(r, i2))) return;
+    r[i1] = neuf[i1]; r[i2] = neuf[i2];
+  });
+  return r;
 }
 
 const u2 = (a: number, b: number) => Math.max(0, Math.round((a + b) / 2));

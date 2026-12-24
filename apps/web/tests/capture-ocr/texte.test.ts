@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { composerTexte, corrigerLecture, HTML_MAX, lignesDepuisTexte, recoller } from "@/lib/capture/texte";
 import { parseCartel } from "@/lib/visits/cartelOcr";
 import { sanitizeRichText } from "@/lib/security/sanitizeHtml";
+import { montrerDoutes } from "@/lib/capture/ocrNombres";
 
 const composer = (t: string) => composerTexte(lignesDepuisTexte(t))!;
 const FR = `LE TEMPS DES ATELIERS
@@ -85,5 +86,23 @@ describe("parseCartel", () => {
     const f = parseCartel("Masque Punu\nGabon, XIXe siècle\nBois, kaolin, pigments");
     expect(f).toMatchObject({ artworkTitle: "Masque Punu", dateText: "Gabon, XIXe siècle", medium: "Bois, kaolin, pigments" });
     expect(f.artist).toBeUndefined();
+  });
+});
+
+describe("cartels britanniques, sans ponctuation entre nom, titre et année", () => {
+  const cartel = (t: string) => composerTexte(lignesDepuisTexte(t))!;
+  it("reconnaît artiste, titre, date et technique, titre traduit gardé", () => {
+    const r = cartel("Jeanne Martin 1898–1967\nBorn Belgium, worked Belgium, France\nWoman with a Parrot 1928\nl'Oiseau vert\nOil paint on canvas\n\nThis painting shows a quiet room by the sea.\n\nPresented by the Friends 1964\nT00123");
+    expect(r.genre).toBe("cartel");
+    expect(r.champs).toMatchObject({ artist: "Jeanne Martin", artworkTitle: "Woman with a Parrot", dateText: "1928", medium: "Oil paint on canvas" });
+    for (const t of ["Born Belgium", "L'Oiseau vert", "quiet room", "T00123"]) expect(r.html).toContain(t);
+  });
+  it("une seule année après le nom est une naissance ; un titre long se recolle", () => {
+    expect(cartel("Paul Durand 1959\nBorn UK, works Trinidad\nA very long title that goes\non a second line 2008\nOil paint on paper").champs)
+      .toMatchObject({ artist: "Paul Durand", artworkTitle: "A very long title that goes on a second line", dateText: "2008" });
+  });
+  it("garde les décennies et les traits d'union anglais", () => {
+    expect(montrerDoutes("the mid-\u20071920s, in")).toBe("the mid-1920s\u00a0?, in");
+    expect(recoller("the spread of image-", "making technologies")).toBe("the spread of image-making technologies");
   });
 });

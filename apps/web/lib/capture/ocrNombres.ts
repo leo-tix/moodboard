@@ -13,8 +13,8 @@ import type { BlocBrut, Lecteur, MotBrut } from "./ocrLignes";
  * cartel, qui raisonne sur « ,\s*1973$ » ou « (1973 », n'y voit que du feu.
  */
 export const DOUTE = "\u2007";
-/** Ce que lit l'utilisateur : « 1973 ? ». */
-export const montrerDoutes = (s: string) => s.replace(/\u2007(\d{4})/g, "$1\u00a0?").replace(/\u2007/g, "");
+/** Ce que lit l'utilisateur : « 1973 ? », « 1920s ? ». */
+export const montrerDoutes = (s: string) => s.replace(/\u2007(\d{4}s?)/g, "$1\u00a0?").replace(/\u2007/g, "");
 
 const RE_NOMBRE = /(?<!\d)\d{4}(?!\d)/g;
 const aUnNombre = (t: string) => /(?<!\d)\d{4}(?!\d)/.test(t);
@@ -182,12 +182,14 @@ export async function relireNombres(prep: ImagePreparee, blocs: BlocBrut[], lire
     if (zone.x1 - zone.x0 < 12 || zone.y1 - zone.y0 < 8) continue;
     const decoupe = rogner(image, zone);
     const lus = m.text.match(RE_NOMBRE)!;
+    const decennie = /\d{3}0s(?!\p{L})/u.test(m.text);
     const relus: (string[] | null)[] = [];
     const relire = async (variantes: typeof VARIANTES) => {
       for (const v of variantes) {
         const b = await lire(versPgm(etirer(decoupe, v.kx, v.ky, v.flou)), 8) ?? [];
         const t = b.flatMap((x) => x.paragraphs.flatMap((p) => p.lines.flatMap((l) => l.words.map((w) => w.text)))).join(" ");
-        const n = t.match(RE_NOMBRE);
+        // « 1920s » : seul, son « s » est relu comme un chiffre de plus.
+        const n = (decennie ? t.replace(/(\d{3}0)[58S](?!\d)/g, "$1s") : t).match(RE_NOMBRE);
         // Un chiffre de plus ou de moins : relecture ratée, pas un avis contraire.
         relus.push(n && n.length === lus.length ? n : null);
       }
