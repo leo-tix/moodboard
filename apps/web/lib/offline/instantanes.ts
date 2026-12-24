@@ -2,6 +2,7 @@
 // Copie dérivée : la perdre ne perd aucune donnée.
 
 import type { BentoTile } from "@/lib/visits/bentoTypes";
+import { estAMoi, signature } from "./compte";
 import { dansTransaction, STORE_INSTANTANES, toutLire, withStore } from "./db";
 import { signaler } from "./signal";
 
@@ -14,14 +15,15 @@ export interface Instantane {
   auteur: { nom: string | null; image: string | null };
   tuiles: BentoTile[];
   majLe: number;
+  proprietaire?: string;
 }
 
 const GARDES = 60;
 
-export async function ecrireInstantane(i: Omit<Instantane, "majLe">): Promise<void> {
+export async function ecrireInstantane(i: Omit<Instantane, "majLe" | "proprietaire">): Promise<void> {
   await dansTransaction([STORE_INSTANTANES], "readwrite", (tx) => {
     const s = tx.objectStore(STORE_INSTANTANES);
-    s.put({ ...i, majLe: Date.now() } satisfies Instantane);
+    s.put({ ...i, majLe: Date.now(), ...signature() } satisfies Instantane);
     const req = s.getAll();
     req.onsuccess = () => {
       (req.result as Instantane[])
@@ -34,11 +36,12 @@ export async function ecrireInstantane(i: Omit<Instantane, "majLe">): Promise<vo
 }
 
 export async function lireInstantane(visitId: string): Promise<Instantane | null> {
-  return (await withStore<Instantane | undefined>(STORE_INSTANTANES, "readonly", (s) => s.get(visitId))) ?? null;
+  const i = await withStore<Instantane | undefined>(STORE_INSTANTANES, "readonly", (s) => s.get(visitId));
+  return i && estAMoi(i) ? i : null;
 }
 
 export async function listerInstantanes(): Promise<Instantane[]> {
-  return (await toutLire<Instantane>(STORE_INSTANTANES)).sort((a, b) => b.majLe - a.majLe);
+  return (await toutLire<Instantane>(STORE_INSTANTANES)).filter(estAMoi).sort((a, b) => b.majLe - a.majLe);
 }
 
 /** Visite supprimée côté serveur : inutile de la proposer encore. */

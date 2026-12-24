@@ -42,3 +42,9 @@ export function estCadre(v: unknown): v is Cadre {
     !!p && typeof p === "object" &&
     [(p as Point).x, (p as Point).y].every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1));
 }
+
+/** Ce que l'utilisateur change à la décision automatique. */
+export type Correction =
+  | { vers: "texte" }
+  /** `auto` : chercher le cadre ; `null` : photo entière. */
+  | { vers: "oeuvre"; cadre: Cadre | null | "auto" };

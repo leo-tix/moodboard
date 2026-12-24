@@ -19,29 +19,37 @@
 //  · `modifs`      — modifications d'une visite en ligne pas encore confirmées
 //    par le serveur (lib/offline/modifs.ts).
 //
+// Ajoutés en v4 (lib/offline/memos.ts) :
+//  · `enregistrements` — mémos vocaux en cours de dictée ;
+//  · `morceaux`        — leur son, seconde par seconde.
+//
 // Voir docs/carnet-hors-ligne.md §5.
 
 export const DB_NAME = "moodboard-offline";
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 export const STORE_CAPTURES = "captures";
 export const STORE_VISITS = "visits";
 export const STORE_FICHIERS = "fichiers";
 export const STORE_APERCUS = "apercus";
 export const STORE_INSTANTANES = "instantanes";
 export const STORE_MODIFS = "modifs";
+export const STORE_ENREGISTREMENTS = "enregistrements";
+export const STORE_MORCEAUX = "morceaux";
 
-const CLES: Record<string, string> = {
+const CLES: Record<string, string | string[]> = {
   [STORE_CAPTURES]: "id",
   [STORE_VISITS]: "localId",
   [STORE_FICHIERS]: "id",
   [STORE_APERCUS]: "id",
   [STORE_INSTANTANES]: "visitId",
   [STORE_MODIFS]: "cle",
+  [STORE_ENREGISTREMENTS]: "id",
+  [STORE_MORCEAUX]: ["memo", "n"],
 };
 
-export function openDb(): Promise<IDBDatabase> {
+function ouvrir(version?: number): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    const req = indexedDB.open(DB_NAME, version);
     req.onupgradeneeded = () => {
       const db = req.result;
       // Migration additive : on ne touche jamais aux données déjà présentes.
@@ -59,6 +67,38 @@ export function openDb(): Promise<IDBDatabase> {
   });
 }
 
+export async function openDb(): Promise<IDBDatabase> {
+  try {
+    return await ouvrir(DB_VERSION);
+  } catch (err) {
+    // Base créée par une version PLUS RÉCENTE de l'app (retour en arrière d'un
+    // déploiement, onglet resté ouvert) : les magasins ne font que s'ajouter,
+    // les nôtres y sont. L'ouvrir telle quelle vaut mieux que tout perdre de vue.
+    if ((err as { name?: string } | null)?.name === "VersionError") return ouvrir();
+    throw err;
+  }
+}
+
+/** Fin d'une transaction. Safari laisse `tx.error` vide : la vraie cause (« plus
+ *  de place ») n'est alors portée que par la requête en échec. */
+function suivre(tx: IDBTransaction, reussir: () => void, echouer: (e: unknown) => void) {
+  let cause: unknown = null;
+  tx.oncomplete = reussir;
+  tx.onerror = (e) => { cause ??= (e.target as IDBRequest | null)?.error ?? tx.error; };
+  tx.onabort = () => echouer(tx.error ?? cause ?? new DOMException("Écriture refusée par l'appareil", "AbortError"));
+}
+
+/** Un `put` peut lever aussitôt. La transaction, elle, serait quand même validée
+ *  avec ce qui précède : une fiche sans son image. */
+function annulerSiLeve(tx: IDBTransaction, echouer: (e: unknown) => void, run: () => void) {
+  try {
+    run();
+  } catch (err) {
+    echouer(err);
+    try { tx.abort(); } catch { /* déjà close */ }
+  }
+}
+
 /** Exécute une transaction et referme la connexion, succès comme échec. */
 export async function withStore<T>(
   store: string,
@@ -69,12 +109,12 @@ export async function withStore<T>(
   try {
     return await new Promise<T>((resolve, reject) => {
       const tx = db.transaction(store, mode);
-      const req = run(tx.objectStore(store));
       let out: T | undefined;
-      if (req) req.onsuccess = () => { out = req.result as T; };
-      tx.oncomplete = () => resolve(out as T);
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
+      suivre(tx, () => resolve(out as T), reject);
+      annulerSiLeve(tx, reject, () => {
+        const req = run(tx.objectStore(store));
+        if (req) req.onsuccess = () => { out = req.result as T; };
+      });
     });
   } finally {
     db.close();
@@ -100,10 +140,8 @@ export async function dansTransaction<T>(
         ? db.transaction(stores, mode, { durability: "strict" })
         : db.transaction(stores, mode);
       let out: T | undefined;
-      tx.oncomplete = () => resolve(out);
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
-      run(tx, (v) => { out = v; });
+      suivre(tx, () => resolve(out), reject);
+      annulerSiLeve(tx, reject, () => run(tx, (v) => { out = v; }));
     });
   } finally {
     db.close();

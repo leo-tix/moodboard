@@ -1,4 +1,4 @@
-const CACHE = 'mb-v13';
+const CACHE = 'mb-v14';
 // Fichiers de l'OCR embarqué (cf. scripts/copier-ocr.mjs). Version identique à
 // lib/capture/ocr.ts — la construction échoue sinon.
 const OCR_VERSION = '7.0.0-1';
@@ -156,6 +156,13 @@ async function ajouterAuManifeste(c, urls) {
   }));
 }
 
+// Le cache courant d'abord : tant qu'un ancien est gardé en secours (voir
+// purgerAnciens), `caches.match` rendrait SA version, plus vieille.
+async function chercher(request) {
+  const c = await caches.open(CACHE);
+  return (await c.match(request)) || caches.match(request);
+}
+
 async function precache() {
   const c = await caches.open(CACHE);
   try {
@@ -182,7 +189,11 @@ async function precache() {
 
     // Échecs unitaires tolérés : une ressource manquante ne doit pas empêcher
     // l'installation du worker ni annuler la mise en cache des autres.
-    await Promise.allSettled([...urls].map((u) => c.add(u)));
+    const faits = await Promise.allSettled([...urls].map((u) => c.add(u)));
+    // Coquille incomplète (réseau coupé au milieu) alors qu'une ancienne,
+    // entière, est encore là : garder l'ancienne. La nouvelle se complétera au
+    // prochain préchauffage.
+    if (faits.some((f) => f.status === 'rejected') && await caches.match(OFFLINE_URL)) return;
     // Inscrites au manifeste : le taillage ne doit JAMAIS les évincer.
     await ajouterAuManifeste(c, [...urls]);
 
@@ -216,7 +227,7 @@ function planifierTaillage() {
   if (tailleEnAttente) return;
   // Débounce : une rafale de mises en cache (chargement d'une page) ne
   // déclenche qu'un seul passage.
-  tailleEnAttente = setTimeout(() => { tailleEnAttente = null; taillerCache(); }, 10000);
+  tailleEnAttente = setTimeout(() => { tailleEnAttente = null; purgerAnciens().then(taillerCache).catch(() => {}); }, 10000);
 }
 
 async function taillerCache() {
@@ -297,12 +308,20 @@ async function precacheOcr() {
   await Promise.all(noms.filter((n) => n.startsWith('mb-ocr-') && n !== CACHE_OCR).map((n) => caches.delete(n)));
 }
 
+// Un ancien cache n'est jeté que lorsque la nouvelle coquille est là : installée
+// sans réseau, la mise à jour laissait sinon l'app sans rien à montrer hors
+// ligne.
+async function purgerAnciens() {
+  const noms = (await caches.keys()).filter((n) => n !== CACHE && !n.startsWith('mb-ocr-'));
+  if (noms.length === 0 || !(await (await caches.open(CACHE)).match(OFFLINE_URL))) return;
+  await Promise.all(noms.map((n) => caches.delete(n)));
+}
+
 // Purge les anciennes VERSIONS de cache (documents périmés, place occupée pour
 // rien) puis ramène la version courante sous son plafond.
 self.addEventListener('activate', (e) => {
   e.waitUntil(
-    caches.keys()
-      .then((noms) => Promise.all(noms.filter((n) => n !== CACHE && !n.startsWith('mb-ocr-')).map((n) => caches.delete(n))))
+    purgerAnciens()
       .then(() => taillerCache())
       .then(() => clients.claim())
   );
@@ -330,6 +349,7 @@ self.addEventListener('message', (e) => {
       await ajouterAuManifeste(c, urls.map((u) => {
         try { return new URL(u, self.location.origin).pathname; } catch { return u; }
       }));
+      await purgerAnciens();
     },
     ),
   );
@@ -353,13 +373,13 @@ const estVisite = (pathname) => /^\/visites\/(?!carte(?:\/|$))[^/]+\/?$/.test(pa
 
 async function repliNavigation(request, url) {
   if (!estVisite(url.pathname)) {
-    const exact = await caches.match(request);
+    const exact = await chercher(request);
     if (exact) return exact;
   }
-  const shell = await caches.match(OFFLINE_URL);
+  const shell = await chercher(OFFLINE_URL);
   if (shell) return shell;
   // Coquille absente : une page périmée vaut encore mieux que rien.
-  const exact = await caches.match(request);
+  const exact = await chercher(request);
   if (exact) return exact;
   // Dernier filet : jamais la page d'erreur du navigateur.
   return new Response(
@@ -394,7 +414,7 @@ function attendre(e, request) {
 const naviguer = (e, request, url) => attendre(e, request).catch(() => repliNavigation(request, url));
 
 const naviguerRsc = (e, request, url) => attendre(e, request).catch(async () =>
-  (!estVisite(url.pathname) && await caches.match(request)) || Response.error());
+  (!estVisite(url.pathname) && await chercher(request)) || Response.error());
 
 self.addEventListener('fetch', (e) => {
   const { request } = e;
@@ -408,6 +428,10 @@ self.addEventListener('fetch', (e) => {
   }
 
   if (request.method !== 'GET') return;
+
+  // Sonde du réseau (lib/offline/useServerReachable.ts) : chaque adresse est
+  // unique, une copie de chacune remplissait le cache.
+  if (request.cache === 'no-store' || url.searchParams.has('ping')) return;
 
   // Don't cache API routes — always network
   if (url.pathname.startsWith('/api/')) {
@@ -448,6 +472,6 @@ self.addEventListener('fetch', (e) => {
         }
         return res;
       })
-      .catch(() => caches.match(request))
+      .catch(() => chercher(request))
   );
 });

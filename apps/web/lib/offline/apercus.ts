@@ -27,17 +27,17 @@ interface Apercu {
 const COTE_MAX = 720;
 const GARDES = 400;
 
-function dimensions(w: number, h: number) {
-  const k = Math.min(1, COTE_MAX / Math.max(w, h));
+function dimensions(w: number, h: number, cote: number) {
+  const k = Math.min(1, cote / Math.max(w, h));
   return { w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)) };
 }
 
 /** Réduit une image à la taille d'un aperçu. `null` si elle est indéchiffrable
  *  par ce navigateur — la capture, elle, reste entière. */
-export async function reduire(blob: Blob): Promise<Blob | null> {
+export async function reduire(blob: Blob, cote = COTE_MAX, qualite = 0.78): Promise<Blob | null> {
   try {
     const bitmap = await createImageBitmap(blob);
-    const { w, h } = dimensions(bitmap.width, bitmap.height);
+    const { w, h } = dimensions(bitmap.width, bitmap.height, cote);
     const canvas = document.createElement("canvas");
     canvas.width = w;
     canvas.height = h;
@@ -45,7 +45,7 @@ export async function reduire(blob: Blob): Promise<Blob | null> {
     ctx?.drawImage(bitmap, 0, 0, w, h);
     bitmap.close();
     if (!ctx) return null;
-    return await new Promise((ok) => canvas.toBlob(ok, "image/jpeg", 0.78));
+    return await new Promise((ok) => canvas.toBlob(ok, "image/jpeg", qualite));
   } catch {
     return null;
   }

@@ -29,6 +29,7 @@ import { libererCapture } from "@/lib/offline/localVisits";
 import { insererParPrisLe, insererToutes } from "@/lib/offline/ordre";
 import { OUTBOX_SYNCED_EVENT, oublierCapture } from "@/lib/offline/outbox";
 import { ecouter } from "@/lib/offline/signal";
+import { publierCompteImages } from "@/components/visits/compteImages";
 import { useServerReachable } from "@/lib/offline/useServerReachable";
 
 // ── Carnet de visite — grille modulaire façon Bento.me ──────────────────────
@@ -377,8 +378,9 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
 
   useEffect(() => {
     const onRefus = (e: Event) => {
-      const d = (e as CustomEvent<{ visitId: string; cible: string; message: string }>).detail;
+      const d = (e as CustomEvent<{ visitId: string; cible: string; message: string; disparue?: boolean }>).detail;
       if (d?.visitId !== visitId) return;
+      if (d.disparue) { setSaveError("Cet élément a été supprimé depuis un autre appareil : ta modification n'a pas pu être enregistrée."); return; }
       const p = suppressionsRef.current.get(d.cible);
       if (!p) { setSaveError(`Modification refusée par le serveur : ${d.message}`); return; }
       suppressionsRef.current.delete(d.cible);
@@ -393,7 +395,19 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     return () => window.removeEventListener(MODIF_REFUSEE_EVENT, onRefus);
   }, [visitId]);
 
+  // Intertitres vus ou créés ici : absent de cette liste, un intertitre vient
+  // d'un autre appareil et le serveur le garde au lieu de le croire supprimé.
+  const separateursConnusRef = useRef(new Set<string>());
+  useEffect(() => {
+    for (const t of tiles) if (t.type === "separator") separateursConnusRef.current.add(t.id);
+  }, [tiles]);
+  const separateursConnus = (list: BentoTile[]) => {
+    for (const t of list) if (t.type === "separator") separateursConnusRef.current.add(t.id);
+    return [...separateursConnusRef.current].slice(-1000);
+  };
+
   const dispositionDe = (list: BentoTile[]) => ({
+    separateursConnus: separateursConnus(list),
     layout: list.map((t) => ({
       type: t.type, id: t.id, w: t.w, h: t.h,
       ...(t.showTitle ? { showTitle: true } : {}),
@@ -504,6 +518,12 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     }
     return { affichees: insererToutes(tiles, provisoires), enAttente };
   }, [tiles, captures, pendingDeletes, supprimees, hauteurs]);
+  // « Lecture… » exclue : la prise peut devenir un texte.
+  const nbImages = affichees.filter((t) => t.type === "image" && enAttente.get(tileKey(t))?.etat !== "analyse").length;
+  useEffect(() => {
+    publierCompteImages(visitId, nbImages);
+    return () => publierCompteImages(visitId, null);
+  }, [visitId, nbImages]);
   const settingsTile = affichees.find((t) => tileKey(t) === settingsKey) ?? null;
 
   // ── Tuile remplacée côté serveur (recadrage, photo ↔ texte) ──
@@ -569,6 +589,17 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     },
     onDrop: () => persistLayout(tilesRef.current),
   });
+
+  /** Un cran avant ou après, depuis les réglages : une main occupée ne glisse
+   *  pas une tuile, et le clavier non plus. */
+  const deplacer = (tile: BentoTile, sens: -1 | 1) => {
+    const next = [...tilesRef.current];
+    const de = next.findIndex((t) => tileKey(t) === tileKey(tile));
+    const vers = de + sens;
+    if (de === -1 || vers < 0 || vers >= next.length) return;
+    [next[de], next[vers]] = [next[vers], next[de]];
+    commitLayout(next);
+  };
 
   // Création d'un contenu : lève une Error au message LISIBLE en cas d'échec
   // (réseau, refus serveur) — auparavant `if (!res?.ok) return;`, le bouton
@@ -1156,10 +1187,9 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
     <ApercusLocauxProvider value={apercus}>
     <JournalAuthorProvider value={{ name: authorName ?? null, image: authorImage ?? null }}>
       {/* Bandeau d'échec + toasts de suppression annulable. Placés AU-DESSUS
-          du FAB de capture mobile (centré en bas, ~4.5rem + safe-area) qui les
-          masquait, et au-dessus des pop-ups (z) pour rester lisibles quand
+          de la barre de capture, et au-dessus des pop-ups (z) pour rester lisibles quand
           l'échec survient depuis l'une d'elles (audit 2026-12-08). */}
-      <div className="fixed left-1/2 -translate-x-1/2 z-[96] bottom-[calc(8.5rem+env(safe-area-inset-bottom))] md:bottom-6 max-w-[92vw] flex flex-col items-center gap-2 pointer-events-none">
+      <div className="fixed left-1/2 -translate-x-1/2 z-[96] bottom-[calc(8.5rem+env(safe-area-inset-bottom))] md:bottom-[calc(5rem+env(safe-area-inset-bottom))] w-max max-w-[92vw] flex flex-col items-center gap-2 pointer-events-none">
         {/* Bandeau d'échec de sauvegarde — un rejet serveur n'est plus silencieux. */}
         {saveError && (
           <div
@@ -1170,10 +1200,10 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
             <span className="text-xs text-[var(--text-primary)]">{saveError}</span>
             <button
               onClick={() => setSaveError(null)}
-              className="ml-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
+              className="-my-2 -mr-3.5 w-11 h-11 shrink-0 flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
               aria-label="Fermer"
             >
-              <X size={13} strokeWidth={2} />
+              <X size={14} strokeWidth={2} />
             </button>
           </div>
         )}
@@ -1190,7 +1220,7 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
             <button
               type="button"
               onClick={() => undoDelete(p.key)}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 min-h-9 rounded-md text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+              className="flex items-center gap-1.5 px-3 min-h-11 rounded-md text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
             >
               <Undo2 size={13} strokeWidth={2} /> Annuler
             </button>
@@ -1205,13 +1235,22 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
         <button
           type="button"
           onClick={() => { setReadOnly((v) => !v); setSettingsKey(null); setEditingContentKey(null); }}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+          className="flex items-center gap-1.5 px-2.5 min-h-8 pointer-coarse:min-h-11 rounded-lg text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors touch-manipulation"
           title={readOnly ? "Reprendre l'édition du carnet" : "Parcourir le carnet en lecture seule"}
         >
           {readOnly ? <Pencil size={13} strokeWidth={1.9} /> : <BookOpen size={13} strokeWidth={1.9} />}
-          {readOnly ? "Modifier" : "Lecture"}
+          {/* « Lecture » seul se confondait avec la lecture des cartels. */}
+          {readOnly ? "Modifier" : "Mode lecture"}
         </button>
       </div>
+
+      {affichees.length === 0 && (
+        <p className="mb-4 px-6 py-8 text-center text-sm leading-relaxed text-[var(--text-secondary)]">
+          {origine === "inconnue" && horsLigne
+            ? "Ce que tu ajoutes ici rejoindra le carnet au retour du réseau."
+            : "Photographie une œuvre ou un cartel : chaque prise se range ici, dans l'ordre de la visite."}
+        </p>
+      )}
 
       <SectionNav tiles={tiles} />
       <BentoGrid
@@ -1277,6 +1316,8 @@ export function VisitJournal({ visitId, initialTiles, authorName, authorImage, v
 
       <TileSettingsModal
         tile={settingsTile}
+        onDeplacer={settingsKey && !enAttente.has(settingsKey) ? deplacer : undefined}
+        position={settingsKey ? { rang: tiles.findIndex((t) => tileKey(t) === settingsKey), total: tiles.length } : undefined}
         // Recadrer, relire, revenir à la photo : c'est le serveur qui le fait,
         // il lui faut donc avoir reçu la capture.
         visitId={settingsKey && enAttente.has(settingsKey) ? undefined : visitId}

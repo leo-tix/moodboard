@@ -72,7 +72,7 @@ export function HighlightTile({ content, w }: { content: HighlightContent; w: nu
       )}
 
       {!content.title && content.rating === 0 && !content.note && (
-        <p className="text-xs text-[var(--text-tertiary)] italic">Coup de cœur — appuie pour éditer</p>
+        <p className="text-xs text-[var(--text-secondary)] italic">Coup de cœur — appuie pour éditer</p>
       )}
     </div>
   );

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Check } from "lucide-react";
 import { getImageUrl } from "@/lib/storage/urls";
 import { logout } from "@/app/(app)/settings/account/actions";
+import { seDeconnecter } from "@/lib/offline/deconnexion";
 
 interface StorageInfo {
   usedBytes: number;
@@ -416,15 +417,33 @@ export function AccountSettings({
       {/* ── Bas de page : membre depuis + déconnexion ── */}
       <section className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between">
         <p className="text-[11px] text-[var(--text-tertiary)]">Membre depuis le {memberDate}</p>
-        <form action={logout}>
-          <button
-            type="submit"
-            className="text-xs text-[var(--text-secondary)] hover:text-red-400 transition-colors border border-[var(--border-subtle)] hover:border-red-400/40 px-3 py-1.5 rounded-lg"
-          >
-            Se déconnecter
-          </button>
-        </form>
+        <BoutonDeconnexion />
       </section>
+    </div>
+  );
+}
+
+function BoutonDeconnexion() {
+  const [enCours, setEnCours] = useState(false);
+  const [echec, setEchec] = useState(false);
+  const sortir = async () => {
+    setEnCours(true);
+    setEchec(false);
+    try { if (await seDeconnecter(logout)) return; }
+    catch { setEchec(true); }
+    setEnCours(false);
+  };
+  return (
+    <div className="flex items-center gap-3">
+      {echec && <p role="alert" className="text-xs text-red-400">Déconnexion impossible sans réseau. Réessaie.</p>}
+      <button
+        type="button"
+        disabled={enCours}
+        onClick={() => void sortir()}
+        className="text-xs text-[var(--text-secondary)] hover:text-red-400 transition-colors border border-[var(--border-subtle)] hover:border-red-400/40 px-3 py-1.5 rounded-lg disabled:opacity-50"
+      >
+        {enCours ? "Déconnexion…" : "Se déconnecter"}
+      </button>
     </div>
   );
 }

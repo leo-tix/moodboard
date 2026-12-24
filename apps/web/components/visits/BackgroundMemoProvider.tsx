@@ -1,11 +1,13 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { transcribeBlobLocally } from "@/lib/audio/transcribe";
 import { enqueueCapture } from "@/lib/offline/outbox";
 import { delaiEnvoi, fetchAvecDelai, lireReponse } from "@/lib/offline/http";
+import { CibleMemoContext, libererMemo } from "@/lib/offline/memos";
 import { enregistrerModif } from "@/lib/offline/modifs";
 import { idContenuCapture } from "@/lib/capture/types";
+import { signaler } from "@/lib/offline/signal";
 import { serverReachable } from "@/lib/offline/useServerReachable";
 import { notifyVisitTilesDirty } from "@/lib/visits/events";
 
@@ -125,9 +127,13 @@ export function BackgroundMemoProvider({ visitId, children }: { visitId: string;
             fd.append("durationSec", String(durationSec));
             const res = await fetchAvecDelai(`/api/visits/${visitId}/audio`, { method: "POST", body: fd }, delaiEnvoi(blob.size));
             await lireReponse(res, "Envoi du mémo");
+            void libererMemo(blob);
             notifyVisitTilesDirty(visitId);
           } catch {
+            // La copie de dictée, elle, est peut-être complète : elle sera
+            // reproposée (RepriseMemo).
             setError(`Mémo NON enregistré : ${err instanceof Error ? err.message : String(err)}`);
+            signaler("memos");
           }
           return;
         }
@@ -147,5 +153,10 @@ export function BackgroundMemoProvider({ visitId, children }: { visitId: string;
     [visitId, transcrireEtRattacher],
   );
 
-  return <Ctx.Provider value={{ processMemo, activeCount, error, clearError }}>{children}</Ctx.Provider>;
+  const cible = useMemo(() => ({ visitId }), [visitId]);
+  return (
+    <CibleMemoContext.Provider value={cible}>
+      <Ctx.Provider value={{ processMemo, activeCount, error, clearError }}>{children}</Ctx.Provider>
+    </CibleMemoContext.Provider>
+  );
 }

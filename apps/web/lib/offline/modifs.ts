@@ -13,11 +13,13 @@
 import type { BentoTile, JournalTileContent } from "@/lib/visits/bentoTypes";
 import type { JournalTile } from "@/lib/visits/bentoSpans";
 import { tileKey } from "@/lib/visits/bentoSpans";
+import { compteVerifie, estA, estAMoi, signature } from "./compte";
 import { dansTransaction, STORE_CAPTURES, STORE_MODIFS, toutLire, withStore } from "./db";
 import {
-  estRefusDefinitif, estSessionExpiree, fetchAvecDelai, HttpError, lireReponse, OCCUPE, sousVerrou,
+  estQuotaDepasse, estRefusDefinitif, estSessionExpiree, fetchAvecDelai, HttpError, lireReponse, MESSAGE_SESSION, OCCUPE, sousVerrou,
 } from "./http";
 import { insererToutes } from "./ordre";
+import { avecPlace } from "./place";
 import { signaler } from "./signal";
 import { serverReachable } from "./useServerReachable";
 
@@ -36,6 +38,8 @@ export interface Modif {
   /** Capture dont l'envoi doit précéder celui-ci (transcription d'un mémo
    *  encore sur l'appareil). */
   attendre?: string;
+  /** Compte auquel appartient la modification (lib/offline/compte.ts). */
+  proprietaire?: string;
   rev: string;
   majLe: number;
   /** Refus du serveur. */
@@ -54,6 +58,23 @@ export const MODIF_REFUSEE_EVENT = "moodboard-modif-refusee";
 /** Disposition enregistrée : porte celle que le serveur a RETENUE. */
 export const DISPOSITION_ENREGISTREE_EVENT = "moodboard-disposition-enregistree";
 
+/**
+ * Fond une écriture dans celle qui attendait déjà pour la même cible : elles
+ * sont partielles (`{ items }` après `{ title }`), les champs s'ajoutent, le
+ * plus récent gagne. (`undefined` retire un champ : corriger une transcription
+ * annule ses repères par mot, et l'envoyer sans eux les efface aussi en base.)
+ *
+ * Les intertitres connus, eux, se CUMULENT : après un rechargement, le carnet
+ * ne connaît plus celui qu'on avait supprimé sans réseau — l'oublier ici le
+ * ferait revenir. Pure.
+ */
+export function fondreCorps(
+  avant: Record<string, unknown> | undefined, corps: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const connus = [avant?.separateursConnus, corps?.separateursConnus].flatMap((l) => (Array.isArray(l) ? l as string[] : []));
+  return { ...avant, ...corps, ...(connus.length ? { separateursConnus: [...new Set(connus)].slice(-1000) } : {}) };
+}
+
 /** Enregistre sur l'appareil, puis envoie en tâche de fond. Résolue dès que
  *  c'est à l'abri. */
 export async function enregistrerModif(m: NouvelleModif): Promise<void> {
@@ -61,7 +82,7 @@ export async function enregistrerModif(m: NouvelleModif): Promise<void> {
   // elle reste dans la bibliothèque.
   const retrait = m.methode === "DELETE" && m.cible.startsWith("image-");
   const cle = `${m.visitId}|${m.cible}${retrait ? "|retrait" : ""}`;
-  await dansTransaction([STORE_MODIFS], "readwrite", (tx) => {
+  await avecPlace(() => dansTransaction([STORE_MODIFS], "readwrite", (tx) => {
     const s = tx.objectStore(STORE_MODIFS);
     const req = s.get(cle);
     req.onsuccess = () => {
@@ -71,23 +92,20 @@ export async function enregistrerModif(m: NouvelleModif): Promise<void> {
       s.put({
         ...m,
         cle,
-        // Les écritures sont partielles (`{ items }` après `{ title }`) : les
-        // champs s'ajoutent, le plus récent gagne.
-        // (`undefined` retire un champ : corriger une transcription annule ses
-        // repères par mot, et l'envoyer sans eux les efface aussi en base.)
-        corps: m.methode === "PATCH" ? { ...(avant?.corps ?? {}), ...m.corps } : undefined,
+        corps: m.methode === "PATCH" ? fondreCorps(avant?.corps, m.corps) : undefined,
+        ...signature(),
         rev: crypto.randomUUID(),
         majLe: Date.now(),
       } satisfies Modif);
     };
-  });
+  }));
   signaler("modifs");
   void flushModifs();
 }
 
 export async function listerModifs(visitId?: string): Promise<Modif[]> {
   const tout = await toutLire<Modif>(STORE_MODIFS);
-  return tout.filter((m) => !visitId || m.visitId === visitId).sort((a, b) => a.majLe - b.majLe);
+  return tout.filter((m) => estAMoi(m) && (!visitId || m.visitId === visitId)).sort((a, b) => a.majLe - b.majLe);
 }
 
 export async function abandonnerModif(cle: string): Promise<void> {
@@ -97,7 +115,7 @@ export async function abandonnerModif(cle: string): Promise<void> {
 
 /** Change la ligne si elle n'a pas été remplacée depuis (`rev`). */
 async function siInchangee(m: Modif, suite: (x: Modif) => Modif | null): Promise<void> {
-  await dansTransaction([STORE_MODIFS], "readwrite", (tx) => {
+  await avecPlace(() => dansTransaction([STORE_MODIFS], "readwrite", (tx) => {
     const s = tx.objectStore(STORE_MODIFS);
     const req = s.get(m.cle);
     req.onsuccess = () => {
@@ -107,7 +125,8 @@ async function siInchangee(m: Modif, suite: (x: Modif) => Modif | null): Promise
       if (apres) s.put(apres);
       else s.delete(m.cle);
     };
-  });
+    // Compteurs d'essais seulement : appareil plein, on s'en passe.
+  })).catch((err) => { if (!estQuotaDepasse(err)) throw err; });
 }
 
 const attente = (n: number, base: number, max: number) => Math.min(max, base * 2 ** Math.max(0, n - 1));
@@ -139,8 +158,8 @@ export async function flushModifs({ force = false }: { force?: boolean } = {}): 
   }
 }
 
-async function prochaine(vues: Set<string>, force: boolean): Promise<Modif | undefined> {
-  const modifs = await listerModifs();
+async function prochaine(vues: Set<string>, force: boolean, compte: string | null): Promise<Modif | undefined> {
+  const modifs = (await listerModifs()).filter((m) => !compte || estA(m, compte));
   if (modifs.length === 0) return undefined;
   const fiches = modifs.some((m) => m.attendre)
     ? await toutLire<{ id: string; envoyeLe?: number }>(STORE_CAPTURES) : [];
@@ -158,10 +177,14 @@ async function tour(force: boolean): Promise<"fini" | "encore" | "arret"> {
   let envoyees = 0;
   try {
     for (;;) {
-      const m = await prochaine(vues, force);
+      if (!(await prochaine(vues, force, null))) return "fini";
+      const session = await compteVerifie();
+      if (session.etat === "inconnue") return "arret";
+      const m = await prochaine(vues, force, session.etat === "ok" ? session.id : null);
       if (!m) return "fini";
       vues.add(m.rev);
       try {
+        if (session.etat === "aucune") throw new HttpError(MESSAGE_SESSION, 401);
         const reponse = await envoyer(m) as { journalLayout?: unknown } | null;
         await siInchangee(m, () => null);
         if (m.cible === DISPOSITION && Array.isArray(reponse?.journalLayout)
@@ -174,6 +197,13 @@ async function tour(force: boolean): Promise<"fini" | "encore" | "arret"> {
         envoyees++;
       } catch (err) {
         const lastError = err instanceof Error ? err.message.slice(0, 160) : String(err);
+        if (err instanceof HttpError && err.status === 404) {
+          // Supprimé depuis un autre appareil : plus rien à modifier. On le dit
+          // une fois et on n'y revient pas.
+          await siInchangee(m, () => null);
+          window.dispatchEvent(new CustomEvent(MODIF_REFUSEE_EVENT, { detail: { visitId: m.visitId, cible: m.cible, message: lastError, disparue: true } }));
+          continue;
+        }
         if (estRefusDefinitif(err)) {
           await siInchangee(m, (x) => ({
             ...x, lastError, refus: (x.refus ?? 0) + 1,
@@ -214,7 +244,7 @@ export function appliquerModifs(tuiles: readonly BentoTile[], modifs: readonly M
     if (c && "transcript" in c && !c.wordTimings) c = { ...c, wordTimings: null };
     parCle.set(k, c ? { ...t, content: { ...t.content, ...c } as JournalTileContent } : t);
   }
-  const layout = corps.get(DISPOSITION)?.layout as JournalTile[] | undefined;
+  const { layout, separateursConnus } = (corps.get(DISPOSITION) ?? {}) as { layout?: JournalTile[]; separateursConnus?: string[] };
   if (!layout) return [...parCle.values()];
   const rangees = layout.flatMap((l): BentoTile[] => {
     const k = tileKey(l);
@@ -225,6 +255,16 @@ export function appliquerModifs(tuiles: readonly BentoTile[], modifs: readonly M
     // serveur ne le connaît pas.
     return l.type === "separator" ? [{ ...l, content: { type: "separator", id: l.id, label: l.label ?? "" } }] : [];
   });
-  // Arrivées depuis. Un séparateur absent de la disposition a été supprimé.
-  return insererToutes(rangees, [...parCle.values()].filter((t) => t.type !== "separator"));
+  // Arrivées depuis. Un séparateur absent de la disposition a été supprimé —
+  // sauf si elle dit ne pas le connaître : il vient d'un autre appareil.
+  const reste = [...parCle.values()];
+  const tout = insererToutes(rangees, reste.filter((t) => t.type !== "separator"));
+  for (const sep of separateursConnus ? reste : []) {
+    if (sep.type !== "separator" || separateursConnus!.includes(sep.id)) continue;
+    // Devant la tuile qu'il introduisait, comme le fera le serveur.
+    const suivantes = tuiles.slice(tuiles.findIndex((t) => t === sep || tileKey(t) === tileKey(sep)) + 1);
+    const ou = suivantes.map((s) => tout.findIndex((t) => tileKey(t) === tileKey(s))).find((i) => i !== -1);
+    tout.splice(ou ?? tout.length, 0, sep);
+  }
+  return tout;
 }

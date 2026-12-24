@@ -2,7 +2,7 @@
 // les autres. Sans le second volet, deux onglets ouverts sur la même visite
 // divergeaient : une photo prise dans l'un restait invisible dans l'autre.
 
-export type Canal = "file" | "visites" | "modifs" | "apercus" | "instantanes";
+export type Canal = "file" | "visites" | "modifs" | "apercus" | "instantanes" | "memos";
 
 const abonnes = new Map<Canal, Set<() => void>>();
 let radio: BroadcastChannel | null = null;

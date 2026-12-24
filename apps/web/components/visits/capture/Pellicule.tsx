@@ -1,13 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, Clock3, CloudOff, FileText, ImageIcon, Loader2, Mic, RefreshCw, StickyNote, X } from "lucide-react";
+import { AlertTriangle, Check, Clock3, CloudOff, Crop, FileText, ImageIcon, Loader2, Mic, RefreshCw, ScanText, StickyNote, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useBackToClose } from "@/hooks/useBackToClose";
 import { useDialogue } from "./useDialogue";
 import { AudioPlayer } from "@/components/visits/AudioPlayer";
 import type { CaptureVue } from "@/lib/capture/file";
 import type { Cadre } from "@/lib/capture/types";
+import type { Correction } from "./corrections";
 
 // Les dernières captures, sous le viseur : ce que chacune DEVIENT, en vrai.
 // Aucun état n'est inventé ici — il vient de la file (useCapturesVisite), sauf
@@ -25,6 +26,12 @@ export interface ElementPellicule {
   originalUrl: string | null;
   /** Recadrage retenu ; `null` = photo entière ; absent = pas encore analysée. */
   cadre?: Cadre | null;
+  /** Dernier cadre connu : on peut y revenir après « Entière ». */
+  cadreConnu?: Cadre | null;
+  /** Correction demandée d'ici, pas encore appliquée. */
+  correction?: Correction;
+  /** Pourquoi la dernière correction n'a pas été appliquée. */
+  refus?: string;
   vue?: CaptureVue;
 }
 
@@ -36,6 +43,7 @@ export function texteNu(html: string | undefined): string {
 }
 
 export function libelleEtat(e: ElementPellicule, horsLigne: boolean): string {
+  if (e.correction) return e.correction.vers === "texte" ? "Lecture du texte…" : "Correction en cours…";
   switch (e.etat) {
     case "ecriture": return "Enregistrement sur l'appareil…";
     case "echec": return "Pas gardée sur l'appareil";
@@ -54,6 +62,22 @@ export function libelleNature(e: ElementPellicule): string {
   if (n === "texte") return "Texte lu";
   if (n === "oeuvre") return e.cadre ? "Œuvre recadrée" : "Photo entière";
   return "Photo";
+}
+
+/** Vignette au FORMAT de l'image (bornée) : une œuvre recadrée se reconnaît à sa
+ *  silhouette, sans avoir à l'ouvrir. */
+function Vignette({ src, estompee }: { src: string; estompee: boolean }) {
+  const [format, setFormat] = useState(1);
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={src}
+      alt=""
+      onLoad={(e) => { const i = e.currentTarget; if (i.naturalHeight) setFormat(Math.min(1.6, Math.max(0.79, i.naturalWidth / i.naturalHeight))); }}
+      className={cn("h-full max-w-none object-cover", estompee && "opacity-60")}
+      style={{ width: `${3.5 * format}rem` }}
+    />
+  );
 }
 
 function Pastille({ etat, horsLigne }: { etat: EtatVue; horsLigne: boolean }) {
@@ -107,18 +131,20 @@ export function Pellicule({ elements, horsLigne, onOuvrir }: {
                 alerte && "ring-2 ring-red-500",
               )}
             >
-              <span className="relative w-14 h-14 flex-shrink-0 rounded-xl overflow-hidden bg-white/10 flex items-center justify-center text-white/70">
+              <span className="relative min-w-11 h-14 flex-shrink-0 rounded-xl overflow-hidden bg-white/10 flex items-center justify-center text-white/70">
                 {n === "note"
-                  ? <StickyNote size={18} strokeWidth={1.75} />
+                  ? <StickyNote size={18} strokeWidth={1.75} className="mx-[19px]" />
                   : n === "memo"
-                  ? <Mic size={18} strokeWidth={1.75} />
+                  ? <Mic size={18} strokeWidth={1.75} className="mx-[19px]" />
                   : e.vignette
-                    // eslint-disable-next-line @next/next/no-img-element
-                    ? <img src={e.vignette} alt="" className={cn("w-full h-full object-cover", (e.etat === "ecriture" || e.etat === "analyse") && "opacity-60")} />
-                    : <ImageIcon size={18} strokeWidth={1.75} />}
+                    ? <Vignette src={e.vignette} estompee={!!e.correction || e.etat === "ecriture" || e.etat === "analyse"} />
+                    : <ImageIcon size={18} strokeWidth={1.75} className="mx-[19px]" />}
               </span>
+              {n === "oeuvre" && e.cadre && (
+                <span aria-hidden className="absolute top-1 left-1 w-[18px] h-[18px] rounded-full bg-black/70 text-white flex items-center justify-center"><Crop size={10} strokeWidth={2.6} /></span>
+              )}
               {mots && <span className="ml-2.5 text-[11px] leading-[1.25] text-white/90 line-clamp-3 min-w-0">{mots.slice(0, 90)}</span>}
-              <Pastille etat={e.etat} horsLigne={horsLigne} />
+              <Pastille etat={e.correction ? "analyse" : e.etat} horsLigne={horsLigne} />
             </button>
           </li>
         );
@@ -127,29 +153,35 @@ export function Pellicule({ elements, horsLigne, onOuvrir }: {
   );
 }
 
-/** Coup d'œil sur une capture : recadrée / d'origine, texte lu, état. */
-export function CoupDOeil({ element, horsLigne, onClose, onReessayer }: {
+/** Coup d'œil sur une capture : ce qu'elle est devenue, et de quoi le corriger
+ *  sur place — ce qui est affiché est ce qui est (ou sera) dans le carnet. */
+export function CoupDOeil({ element, horsLigne, onClose, onReessayer, onCorriger, onRecadrer }: {
   element: ElementPellicule;
   horsLigne: boolean;
   onClose: () => void;
   /** Écriture ou envoi en échec. */
   onReessayer?: () => void;
+  onCorriger: (c: Correction) => void;
+  /** Ajuster le cadre à la main. */
+  onRecadrer: () => void;
 }) {
   const boiteRef = useRef<HTMLDivElement>(null);
   const fermer = useCallback(() => onClose(), [onClose]);
   useBackToClose(true, fermer);
   useDialogue(boiteRef, { actif: true, onEchap: fermer });
 
-  const { vue, originalUrl, cadre } = element;
+  const { vue, originalUrl, cadre, cadreConnu, correction } = element;
   const nature = vue?.nature;
   const sansImage = nature === "note" || nature === "memo";
   const texte = useMemo(() => texteNu(vue?.texteHtml), [vue?.texteHtml]);
   const recadree = vue?.apercuUrl ?? null;
-  const deuxVersions = !!cadre && !!recadree && !!originalUrl;
-  const [vueOrigine, setVueOrigine] = useState(false);
-  const origine = vueOrigine && deuxVersions;
+  // Le choix se voit tout de suite, avant même d'être appliqué.
+  const entiere = correction?.vers === "oeuvre" && correction.cadre !== "auto" ? !correction.cadre : !cadre;
   // Texte : la photo complète est plus utile qu'une vignette pour vérifier.
-  const image = (origine || nature === "texte" ? originalUrl ?? recadree : recadree ?? originalUrl) ?? element.vignette;
+  const image = (entiere || nature === "texte" ? originalUrl ?? recadree : recadree ?? originalUrl) ?? element.vignette;
+  // Une photo à l'abri : on peut revenir sur ce que l'automatisme en a fait.
+  const corrigible = !sansImage && !!vue && element.etat !== "ecriture" && element.etat !== "echec";
+  const action = "h-11 px-4 rounded-full bg-white/[0.12] text-white text-sm flex items-center gap-2 active:bg-white/25 disabled:opacity-50 transition-colors";
 
   return (
     <div ref={boiteRef} role="dialog" aria-modal="true" aria-label={`${libelleNature(element)}, ${libelleEtat(element, horsLigne)}`} tabIndex={-1} className="absolute inset-0 z-20 bg-[#0a0a0a] outline-none flex flex-col landscape:flex-row"
@@ -158,16 +190,8 @@ export function CoupDOeil({ element, horsLigne, onClose, onReessayer }: {
       {!sansImage && (
         <div className="relative flex-1 min-h-0 min-w-0 flex items-center justify-center p-4">
           {image
-            ? <span className="relative flex max-w-full max-h-full">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={image} alt={origine ? "Photo d'origine" : libelleNature(element)} className="min-w-0 min-h-0 max-w-full max-h-full object-contain" />
-                {origine && cadre && (
-                  <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden className="absolute inset-0 w-full h-full pointer-events-none">
-                    <path d={`M0,0H100V100H0Z M${cadre.map((p) => `${p.x * 100},${p.y * 100}`).join("L")}Z`} fillRule="evenodd" fill="rgba(0,0,0,0.45)" />
-                    <polygon points={cadre.map((p) => `${p.x * 100},${p.y * 100}`).join(" ")} fill="none" stroke="#fff" strokeWidth={2} vectorEffect="non-scaling-stroke" />
-                  </svg>
-                )}
-              </span>
+            // eslint-disable-next-line @next/next/no-img-element
+            ? <img src={image} alt={libelleNature(element)} className={cn("min-w-0 min-h-0 max-w-full max-h-full object-contain transition-opacity", correction && "opacity-60")} />
             : <ImageIcon size={32} className="text-white/40" strokeWidth={1.5} />}
         </div>
       )}
@@ -183,14 +207,31 @@ export function CoupDOeil({ element, horsLigne, onClose, onReessayer }: {
         {nature === "memo" && vue?.sonUrl && (
           <div className="rounded-2xl bg-white/[0.08] px-4 py-3.5"><AudioPlayer src={vue.sonUrl} durationSec={vue.dureeSec ?? null} /></div>
         )}
-        {deuxVersions && (
-          <div role="radiogroup" aria-label="Version affichée" className="flex p-1 rounded-full bg-white/10 self-center flex-shrink-0">
-            {[false, true].map((o) => (
-              <button key={String(o)} type="button" role="radio" aria-checked={vueOrigine === o} onClick={() => setVueOrigine(o)}
-                className={cn("h-10 px-5 rounded-full text-sm transition-colors", vueOrigine === o ? "bg-white text-black font-medium" : "text-white/75")}>
-                {o ? "Origine" : "Recadrée"}
-              </button>
-            ))}
+        {corrigible && (
+          <div className="flex flex-col items-center gap-3 flex-shrink-0">
+            {nature === "oeuvre" && cadreConnu && (
+              <div role="group" aria-label="Cadrage gardé" className="flex p-0.5 rounded-full bg-white/[0.12]">
+                {[false, true].map((e) => (
+                  <button key={String(e)} type="button" aria-pressed={entiere === e} disabled={!!correction}
+                    onClick={() => { if (e !== entiere) onCorriger({ vers: "oeuvre", cadre: e ? null : cadreConnu }); }}
+                    className={cn("h-11 px-5 rounded-full text-sm transition-colors", entiere === e ? "bg-white text-black font-medium" : "text-white/80")}>
+                    {e ? "Entière" : "Recadrée"}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="flex flex-wrap justify-center gap-2">
+              {nature === "oeuvre" && (
+                <button type="button" onClick={onRecadrer} disabled={!!correction} className={action}><Crop size={16} strokeWidth={1.9} /> Ajuster le cadre</button>
+              )}
+              {nature !== "texte" && (
+                <button type="button" onClick={() => onCorriger({ vers: "texte" })} disabled={!!correction} className={action}><ScanText size={16} strokeWidth={1.9} /> C&apos;est un texte</button>
+              )}
+              {nature !== "oeuvre" && (
+                <button type="button" onClick={() => onCorriger({ vers: "oeuvre", cadre: "auto" })} disabled={!!correction} className={action}><ImageIcon size={16} strokeWidth={1.9} /> C&apos;est une œuvre</button>
+              )}
+            </div>
+            {element.refus && <p role="alert" className="text-[13px] leading-snug text-white text-center rounded-xl bg-white/[0.12] px-3.5 py-2.5">{element.refus}</p>}
           </div>
         )}
         <div className="flex items-center gap-3 flex-shrink-0">

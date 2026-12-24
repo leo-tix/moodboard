@@ -1,8 +1,11 @@
 "use client";
 
-import { useState } from "react";
-import { Clock, Download, Loader2, RotateCw, ScanText, Trash2, TriangleAlert, UploadCloud, X } from "lucide-react";
+import { useCallback, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Clock, Download, Loader2, RotateCw, Trash2, TriangleAlert, UploadCloud, X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useBackToClose } from "@/hooks/useBackToClose";
+import { useDialogue } from "@/components/visits/capture/useDialogue";
 import type { CaptureVue } from "@/lib/capture/file";
 
 /** Une capture affichée dans la grille avant d'être arrivée sur le serveur. */
@@ -17,86 +20,113 @@ export interface AttenteTuile {
   onExporter?: () => void;
 }
 
-const ETATS = {
-  analyse: { libelle: "Lecture…", Icone: ScanText },
-  attente: { libelle: "En attente", Icone: Clock },
-  envoi: { libelle: "Envoi…", Icone: UploadCloud },
-  refusee: { libelle: "Refusée", Icone: TriangleAlert },
-} as const;
-
-// Pastille d'état dans le coin de la tuile. Discrète tant que tout va bien : la
-// capture est à l'abri, il n'y a rien à faire. En attente ou refusée, elle se
-// touche : motif, nouvel essai, ou abandon (photo ratée).
-export function EtatCapture({ attente }: { attente: AttenteTuile }) {
+// Marque d'état dans le coin de la tuile. Le bruit suit le besoin : une prise
+// en attente est à l'abri et l'état général est déjà écrit en bas de l'écran,
+// une icône suffit ; seuls la lecture en cours (la tuile va changer) et le refus
+// (il faut agir) s'écrivent. Les annonces aux lecteurs d'écran viennent d'un
+// seul endroit, OutboxIndicator : une par tuile serait un vacarme.
+export function EtatCapture({ attente, surTexte }: { attente: AttenteTuile; surTexte?: boolean }) {
   const [ouvert, setOuvert] = useState(false);
-  const [confirme, setConfirme] = useState(false);
-  if (attente.etat === "envoyee") return null;
-  const { libelle, Icone } = ETATS[attente.etat];
-  const refusee = attente.etat === "refusee";
-  const touchable = refusee || attente.etat === "attente";
-  const fermer = () => { setOuvert(false); setConfirme(false); };
+  const fermer = useCallback(() => setOuvert(false), []);
+  const { etat } = attente;
+  if (etat === "envoyee") return null;
+  const refusee = etat === "refusee";
 
-  if (touchable && ouvert) {
-    return (
-      <div
-        role="group"
-        aria-label={refusee ? "Capture refusée" : "Capture en attente"}
-        onClick={(e) => e.stopPropagation()}
-        className="absolute inset-0 z-30 flex flex-col gap-2 rounded-[20px] bg-[var(--bg-elevated)] p-3 pr-10"
-      >
-        <button type="button" onClick={fermer} aria-label="Fermer" className="absolute top-0 right-0 w-11 h-11 flex items-center justify-center text-[var(--text-tertiary)]">
-          <X size={14} strokeWidth={2} />
-        </button>
-        <p className="min-h-0 flex-1 overflow-y-auto text-[11px] leading-snug text-[var(--text-secondary)]">
-          {confirme
-            ? "Elle sera effacée de ce téléphone et n'arrivera jamais dans le carnet."
-            : attente.erreur ?? (refusee ? "Le serveur n'a pas accepté cette capture." : "Gardée sur ce téléphone. Elle part toute seule dès que le réseau le permet.")}
-        </p>
-        <div className="flex flex-wrap gap-1.5 -mr-7">
-          {confirme ? (
-            <button type="button" onClick={attente.onAbandonner} className="min-h-9 flex items-center gap-1.5 rounded-full bg-red-500/15 px-3 text-[11px] font-medium text-red-400">
-              <Trash2 size={12} strokeWidth={2} /> Effacer
-            </button>
-          ) : (
-            <>
-              <button type="button" onClick={() => { fermer(); attente.onRelancer(); }} className="min-h-9 flex items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-3 text-[11px] font-medium text-[var(--bg-base)]">
-                <RotateCw size={12} strokeWidth={2} /> Réessayer
-              </button>
-              {refusee && attente.onExporter && (
-                <button type="button" onClick={attente.onExporter} aria-label="Enregistrer sur le téléphone" title="Enregistrer sur le téléphone" className="w-9 h-9 flex items-center justify-center rounded-full border border-[var(--border-default)] text-[var(--text-secondary)]">
-                  <Download size={13} strokeWidth={2} />
-                </button>
-              )}
-              <button type="button" onClick={() => setConfirme(true)} className="min-h-9 rounded-full px-2 text-[11px] text-[var(--text-tertiary)]">
-                Abandonner
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-    );
-  }
+  const pastille = cn(
+    "absolute z-20 h-6 flex items-center justify-center gap-1 rounded-full text-[11px] font-medium leading-none text-white",
+    surTexte ? "bottom-1.5 left-1.5 bg-black" : "bottom-2 left-2 bg-black/60",
+  );
 
-  const pastille = "absolute bottom-2 left-2 z-20 flex items-center gap-1 rounded-full bg-black/60 px-2 py-1 text-[10px] font-medium leading-none text-white/90 backdrop-blur-sm";
-  if (touchable) {
+  if (etat === "analyse" || etat === "envoi") {
     return (
-      <button
-        type="button"
-        onClick={(e) => { e.stopPropagation(); setOuvert(true); }}
-        // Zone de touche élargie autour d'une pastille qui reste petite.
-        className={cn(pastille, refusee && "bg-red-600/85 text-white", "after:absolute after:-inset-3 after:content-['']")}
-        aria-label={`${libelle} — détails`}
-      >
-        <Icone size={11} strokeWidth={2.2} aria-hidden /> {libelle}
-      </button>
+      <span className={cn(pastille, "pointer-events-none", etat === "analyse" ? "px-2" : "w-6")}>
+        {etat === "analyse"
+          ? <><Loader2 size={12} strokeWidth={2.2} className="animate-spin" aria-hidden /> Lecture…</>
+          : <><UploadCloud size={13} strokeWidth={2} aria-hidden /><span className="sr-only">Envoi en cours</span></>}
+      </span>
     );
   }
   return (
-    <span role="status" className={cn(pastille, "pointer-events-none")}>
-      {attente.etat === "analyse"
-        ? <Loader2 size={11} strokeWidth={2.2} className="animate-spin" aria-hidden />
-        : <Icone size={11} strokeWidth={2.2} aria-hidden />}
-      {libelle}
-    </span>
+    <>
+      <button
+        type="button"
+        onClick={(e) => { e.stopPropagation(); setOuvert(true); }}
+        aria-haspopup="dialog"
+        // Zone de touche élargie autour d'une pastille qui reste petite.
+        className={cn(pastille, "after:absolute after:-inset-2.5 after:content-['']", refusee ? "px-2 bg-red-700" : "w-6")}
+        aria-label={refusee ? "Refusée : voir pourquoi" : "Gardée sur l'appareil, en attente d'envoi : détails"}
+      >
+        {refusee ? <><TriangleAlert size={12} strokeWidth={2.2} aria-hidden /> Refusée</> : <Clock size={13} strokeWidth={2} aria-hidden />}
+      </button>
+      {ouvert && <Feuille attente={attente} onClose={fermer} />}
+    </>
+  );
+}
+
+// Motif et choix, en bas de l'écran : sous le pouce, et lisibles quelle que
+// soit la taille de la tuile (une photo d'une colonne n'y suffisait pas).
+function Feuille({ attente, onClose }: { attente: AttenteTuile; onClose: () => void }) {
+  const boiteRef = useRef<HTMLDivElement>(null);
+  const [confirme, setConfirme] = useState(false);
+  const refusee = attente.etat === "refusee";
+  useBackToClose(true, onClose);
+  useDialogue(boiteRef, { actif: true, onEchap: onClose });
+  const ligne = "w-full min-h-12 flex items-center gap-3 px-3 rounded-xl text-sm text-left hover:bg-[var(--bg-surface)] active:bg-[var(--bg-surface)] transition-colors";
+
+  return createPortal(
+    // Le portail reste enfant de la tuile pour React : sans cela, toucher la
+    // feuille ouvrirait la photo dessous.
+    <div className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
+      <div className="absolute inset-0 bg-black/60" onClick={onClose} />
+      <div
+        ref={boiteRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="etat-capture-titre"
+        tabIndex={-1}
+        className="relative w-full sm:max-w-sm rounded-t-2xl sm:rounded-2xl border border-[var(--border-default)] bg-[var(--bg-elevated)] shadow-2xl p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] outline-none"
+      >
+        <div className="flex items-center justify-between pl-3">
+          <p id="etat-capture-titre" className="text-sm font-medium text-[var(--text-primary)]">
+            {confirme ? "Effacer cette prise ?" : refusee ? "Prise refusée par le serveur" : "En attente d'envoi"}
+          </p>
+          <button type="button" onClick={onClose} aria-label="Fermer" className="w-11 h-11 flex items-center justify-center text-[var(--text-secondary)]">
+            <X size={16} strokeWidth={2} />
+          </button>
+        </div>
+        <p className="px-3 pb-3 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+          {confirme
+            ? "Elle sera effacée de cet appareil et n'arrivera jamais dans le carnet."
+            : refusee
+              ? <>{attente.erreur ?? "Aucun motif n'a été donné."} Elle reste gardée sur cet appareil.</>
+              : "Elle est gardée sur cet appareil et partira toute seule dès que le réseau le permet. Rien à faire."}
+        </p>
+        {confirme ? (
+          <>
+            <button type="button" onClick={() => { onClose(); attente.onAbandonner(); }} className={cn(ligne, "text-red-400")}>
+              <Trash2 size={16} strokeWidth={1.75} aria-hidden /> Effacer définitivement
+            </button>
+            <button type="button" onClick={() => setConfirme(false)} className={cn(ligne, "text-[var(--text-primary)]")}>
+              <X size={16} strokeWidth={1.75} aria-hidden /> La garder
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" onClick={() => { onClose(); attente.onRelancer(); }} className={cn(ligne, "text-[var(--text-primary)]")}>
+              <RotateCw size={16} strokeWidth={1.75} aria-hidden /> {refusee ? "Réessayer" : "Essayer maintenant"}
+            </button>
+            {attente.onExporter && (
+              <button type="button" onClick={attente.onExporter} className={cn(ligne, "text-[var(--text-primary)]")}>
+                <Download size={16} strokeWidth={1.75} aria-hidden /> Enregistrer une copie sur l&apos;appareil
+              </button>
+            )}
+            <button type="button" onClick={() => setConfirme(true)} className={cn(ligne, "text-red-400")}>
+              <Trash2 size={16} strokeWidth={1.75} aria-hidden /> Effacer cette prise
+            </button>
+          </>
+        )}
+      </div>
+    </div>,
+    document.body,
   );
 }

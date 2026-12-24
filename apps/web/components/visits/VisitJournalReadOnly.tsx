@@ -21,7 +21,7 @@ export function VisitJournalReadOnly({
   authorImage?: string | null;
 }) {
   if (tiles.length === 0) {
-    return <p className="text-sm text-[var(--text-tertiary)] py-8 text-center">Ce carnet est vide.</p>;
+    return <p className="text-sm text-[var(--text-secondary)] py-8 text-center">Ce carnet est vide.</p>;
   }
   return (
     <JournalAuthorProvider value={{ name: authorName ?? null, image: authorImage ?? null }}>

@@ -1,24 +1,28 @@
 "use client";
 
-import { useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
-import { RotateCw, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, CloudOff, Loader2, LogIn, RotateCw, Trash2, TriangleAlert, UploadCloud, X, type LucideIcon } from "lucide-react";
+import { cn } from "@/lib/utils";
+import { bandeDock, TRAME_DOCK } from "@/components/visits/bento/DockCapture";
+import { idContenuCapture } from "@/lib/capture/types";
 import { discardOutboxItem, estBloque, retryOutbox } from "@/lib/offline/outbox";
 import { useModifs, useOutbox } from "@/lib/offline/useOutbox";
 
-// Pastille d'état de la file hors ligne. Ne s'affiche que s'il reste quelque
-// chose à envoyer pour cette visite : captures, ou modifications qui tardent.
-// - hors ligne         → "N en attente"
-// - en ligne, refusées → "N en échec" + réessayer ; un tap déplie le motif et
-//                        permet d'ABANDONNER les captures bloquées
-// - session expirée    → « Reconnecte-toi », avec le lien
-// - en ligne, sinon    → "Envoi… (N)"
-//
-// PLACEMENT (audit 2026-12-08) : sur mobile, à DROITE du FAB et à sa hauteur,
-// largeur bornée à la moitié d'écran moins le demi-FAB. Elle était ancrée
-// au-dessus du FAB, exactement là où s'ouvre son menu (galerie / micro /
-// appareil photo) : à 375 px, le menu la recouvrait.
-export function OutboxIndicator({ visitId }: { visitId: string }) {
+// État de la visite, toujours au même endroit : à droite de la barre de
+// capture. Un seul état à la fois, le plus utile :
+//   session expirée > refus > hors ligne > lecture des photos > envoi > enregistré
+// « Hors ligne » n'est pas une alerte : rien n'est perdu, et c'est écrit. Seuls
+// le refus et la session expirée demandent un geste, eux seuls sont en couleur.
+// Un toucher déplie l'explication et les actions.
+
+type Etat = "session" | "refus" | "hors-ligne" | "lecture" | "envoi" | "enregistre";
+
+const ICONES: Record<Etat, LucideIcon> = {
+  session: LogIn, refus: TriangleAlert, "hors-ligne": CloudOff, lecture: Loader2, envoi: UploadCloud, enregistre: Check,
+};
+const s = (n: number) => (n > 1 ? "s" : "");
+
+export function OutboxIndicator({ visitId, seule }: { visitId: string; /** cf. VisitCaptureFab */ seule?: boolean }) {
   const { items, count: captures, online, sessionExpiree } = useOutbox(visitId);
   const modifs = useModifs(visitId);
   // Une modification part en une seconde : n'en parler que si elle tarde.
@@ -26,16 +30,53 @@ export function OutboxIndicator({ visitId }: { visitId: string }) {
   const count = captures + retenues.length;
   const [detail, setDetail] = useState(false);
   const [relance, setRelance] = useState(false);
+  const boutonRef = useRef<HTMLButtonElement>(null);
   const bloques = items.filter(estBloque);
-  const enErreur = items.some((i) => i.lastError) || retenues.some((m) => m.lastError);
+  const aLire = items.filter((i) => i.kind === "capture" && !i.note && !i.analyse && !estBloque(i)).length;
+  const refus = bloques.length + retenues.filter((m) => m.lastError && online).length;
 
-  let label: string;
-  if (!online) label = `${count} en attente`;
-  else if (sessionExpiree) label = "Reconnecte-toi";
-  else if (bloques.length > 0) label = `${bloques.length} en échec`;
-  else label = `Envoi… (${count})`;
+  const etat: Etat =
+    count > 0 && online && sessionExpiree ? "session"
+    : refus > 0 ? "refus"
+    : !online ? "hors-ligne"
+    : aLire > 0 ? "lecture"
+    : count > 0 ? "envoi"
+    : "enregistre";
 
-  const motifs = Array.from(new Set([...items, ...retenues].map((i) => i.lastError).filter((m): m is string => !!m)));
+  const [titre, suite] = ({
+    session: ["Session expirée", "Se reconnecter"],
+    refus: [`${refus} refusée${s(refus)}`, "Voir pourquoi"],
+    "hors-ligne": ["Hors ligne", captures > 0 ? `${captures} gardée${s(captures)} ici` : count > 0 ? "Tout est gardé ici" : null],
+    lecture: ["Lecture…", `${aLire} photo${s(aLire)}`],
+    envoi: ["Envoi…", `${count} restante${s(count)}`],
+    enregistre: ["Enregistré", null],
+  } satisfies Record<Etat, [string, string | null]>)[etat];
+
+  // Annonce : le changement d'état, jamais le décompte. Lecture et envoi
+  // alternent à chaque photo, une seule phrase pour les deux.
+  const annonce = {
+    session: "Session expirée. Tout est gardé sur l'appareil, reconnecte-toi pour envoyer.",
+    refus: "Le serveur a refusé un élément. Il est gardé sur l'appareil.",
+    "hors-ligne": "Hors ligne. Tout est gardé sur l'appareil et partira tout seul.",
+    lecture: "Traitement des prises en cours.",
+    envoi: "Traitement des prises en cours.",
+    enregistre: "Tout est enregistré.",
+  }[etat];
+
+  const deplie = detail && etat !== "enregistre";
+  const fermer = () => { setDetail(false); boutonRef.current?.focus({ preventScroll: true }); };
+  useEffect(() => {
+    if (!deplie) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
+      setDetail(false);
+      boutonRef.current?.focus({ preventScroll: true });
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [deplie]);
+
+  const motifs = Array.from(new Set([...bloques, ...retenues].map((i) => i.lastError).filter((m): m is string => !!m)));
 
   const reessayer = async () => {
     setRelance(true);
@@ -53,77 +94,96 @@ export function OutboxIndicator({ visitId }: { visitId: string }) {
     setDetail(false);
   };
 
+  const montrer = () => {
+    const tuile = bloques.map((i) => document.querySelector(`[data-tuile$="-${idContenuCapture(i.id)}"]`)).find(Boolean);
+    setDetail(false);
+    tuile?.scrollIntoView({ block: "center", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  };
+
+  const Icone = ICONES[etat];
+  const alerte = etat === "refus" || etat === "session";
+  const contenu = (
+    <>
+      <Icone
+        size={15} strokeWidth={2} aria-hidden
+        className={cn("shrink-0", alerte ? "text-red-400" : "text-[var(--text-secondary)]", etat === "lecture" && "animate-spin")}
+      />
+      <span className="min-w-0 text-left leading-tight">
+        <span className={cn("block truncate text-xs", etat === "enregistre" ? "text-[var(--text-secondary)]" : "font-medium text-[var(--text-primary)]")}>{titre}</span>
+        {suite && <span className="block truncate text-[11px] text-[var(--text-secondary)] tabular-nums">{suite}</span>}
+      </span>
+    </>
+  );
+  const action = "w-full min-h-11 flex items-center gap-2.5 px-2 -mx-2 rounded-lg text-[13px] text-left hover:bg-[var(--bg-surface)] transition-colors disabled:opacity-50";
+
   return (
-    <AnimatePresence>
-      {count > 0 && (
-        <motion.div
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: 8 }}
-          transition={{ type: "tween", duration: 0.18, ease: [0.2, 0, 0, 1] }}
-          className="fixed right-4 md:right-6 z-[64] flex flex-col items-end gap-1.5 bottom-[calc(5.375rem+env(safe-area-inset-bottom))] md:bottom-[calc(1.5rem+env(safe-area-inset-bottom))] max-w-[calc(50vw-3.25rem)] md:max-w-xs"
-        >
-          {detail && motifs.length > 0 && (
-            <div className="w-64 max-w-[calc(100vw-2rem)] rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-default)] shadow-xl p-2.5 space-y-2 text-xs">
-              <ul className="space-y-1 text-red-400">
-                {motifs.slice(0, 3).map((m) => <li key={m} className="leading-snug">{m}</li>)}
-              </ul>
-              {sessionExpiree && (
-                <p className="leading-snug text-[var(--text-secondary)]">
-                  Tout est gardé sur ce téléphone.{" "}
-                  <a href={`/login?callbackUrl=${encodeURIComponent(`/visites/${visitId}`)}`} className="underline text-[var(--text-primary)]">Se reconnecter</a>
-                </p>
-              )}
-              {bloques.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void abandonner()}
-                  className="flex items-center gap-1.5 text-[var(--text-tertiary)] hover:text-red-400"
-                >
-                  <Trash2 size={12} strokeWidth={2} />
-                  Abandonner {bloques.length > 1 ? `les ${bloques.length} captures bloquées` : "la capture bloquée"}
-                </button>
-              )}
-            </div>
+    <div className={cn(bandeDock(seule), "pointer-events-none")}>
+      <span role="status" className="sr-only">{annonce}</span>
+      <div className={cn(TRAME_DOCK, "relative")}>
+        <div className="col-start-3 min-w-0 flex justify-end">
+          {etat === "enregistre" ? (
+            <span className="flex items-center gap-1.5 min-w-0">{contenu}</span>
+          ) : (
+            <button
+              ref={boutonRef}
+              type="button"
+              onClick={() => setDetail((d) => !d)}
+              aria-expanded={deplie}
+              className="pointer-events-auto min-w-0 min-h-11 -mr-2 px-2 flex items-center gap-2 rounded-lg hover:bg-[var(--bg-elevated)] transition-colors touch-manipulation"
+            >
+              {contenu}
+            </button>
           )}
-          <div className="flex items-center gap-2 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-default)] shadow-xl px-3 py-1.5 text-xs text-[var(--text-secondary)] min-w-0 max-w-full">
-            <span
-              className={
-                !online
-                  ? "w-2 h-2 shrink-0 rounded-full bg-[var(--text-tertiary)]"
-                  : bloques.length > 0
-                    ? "w-2 h-2 shrink-0 rounded-full bg-red-400"
-                    : "w-2 h-2 shrink-0 rounded-full bg-amber-400 animate-pulse"
-              }
-            />
-            {motifs.length > 0 ? (
-              <button
-                type="button"
-                onClick={() => setDetail((d) => !d)}
-                aria-expanded={detail}
-                className="truncate hover:text-[var(--text-primary)]"
-                title="Voir le motif"
-              >
-                {label}
+        </div>
+        {/* La colonne du milieu garde la largeur du bouton photo. */}
+        <span className="col-start-2 row-start-1 w-14 [@media(max-height:500px)]:w-12" aria-hidden />
+
+        {deplie && (
+          <div className="pointer-events-auto absolute right-4 md:right-6 bottom-full mb-2 w-72 max-w-[calc(100vw-2rem)] max-h-[60dvh] overflow-y-auto rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-default)] shadow-xl px-3.5 pb-2">
+            <div className="flex items-center justify-between">
+              <p className="text-[13px] font-medium text-[var(--text-primary)]">{titre}</p>
+              <button type="button" onClick={fermer} aria-label="Fermer" className="-mr-3 w-11 h-11 flex items-center justify-center text-[var(--text-secondary)]">
+                <X size={15} strokeWidth={2} />
               </button>
-            ) : (
-              <span className="truncate">{label}</span>
+            </div>
+            <p className="pb-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+              {etat === "hors-ligne" ? "Continue normalement : tout est gardé sur cet appareil et partira tout seul au retour du réseau."
+                : etat === "lecture" ? "Chaque photo est déjà gardée. Elle est recadrée, et son texte lu, avant d'être envoyée."
+                : etat === "envoi" ? "Tout est gardé sur cet appareil jusqu'à l'arrivée dans le carnet en ligne."
+                : etat === "session" ? "Tout est gardé sur cet appareil. L'envoi reprendra une fois reconnecté."
+                : "Refusé par le serveur, toujours gardé sur cet appareil."}
+            </p>
+            {etat === "refus" && motifs.length > 0 && (
+              <ul className="pb-1.5 space-y-1 text-[13px] leading-snug text-red-400">
+                {motifs.slice(0, 3).map((m) => <li key={m}>{m}</li>)}
+              </ul>
             )}
-            {online && enErreur && (
-              <button
-                type="button"
-                onClick={() => void reessayer()}
-                disabled={relance}
-                aria-label="Réessayer l'envoi"
-                title="Réessayer l'envoi"
-                className="ml-0.5 shrink-0 text-[var(--text-primary)] hover:opacity-80 flex items-center disabled:opacity-50"
-              >
-                <RotateCw size={13} strokeWidth={2} className={relance ? "animate-spin" : undefined} />
-              </button>
+            {etat === "session" && (
+              <a href={`/login?callbackUrl=${encodeURIComponent(`/visites/${visitId}`)}`} className={cn(action, "text-[var(--text-primary)]")}>
+                <LogIn size={15} strokeWidth={1.75} aria-hidden /> Se reconnecter
+              </a>
+            )}
+            {etat === "refus" && (
+              <>
+                <button type="button" onClick={() => void reessayer()} disabled={relance || !online} className={cn(action, "text-[var(--text-primary)]")}>
+                  <RotateCw size={15} strokeWidth={1.75} className={relance ? "animate-spin" : undefined} aria-hidden /> Réessayer l&apos;envoi
+                </button>
+                {bloques.length > 0 && (
+                  <>
+                    <button type="button" onClick={montrer} className={cn(action, "text-[var(--text-primary)]")}>
+                      <TriangleAlert size={15} strokeWidth={1.75} aria-hidden /> Voir dans le carnet
+                    </button>
+                    <button type="button" onClick={() => void abandonner()} className={cn(action, "text-red-400")}>
+                      <Trash2 size={15} strokeWidth={1.75} aria-hidden />
+                      Abandonner {bloques.length > 1 ? `les ${bloques.length} captures refusées` : "la capture refusée"}
+                    </button>
+                  </>
+                )}
+              </>
             )}
           </div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+        )}
+      </div>
+    </div>
   );
 }

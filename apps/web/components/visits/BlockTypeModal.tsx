@@ -114,7 +114,7 @@ export function BlockTypeModal({ onClose, onSelectText, onSelectAudio, onSelectE
           <p id="block-type-title" className="text-sm font-medium text-[var(--text-primary)]">{title}</p>
           <button
             onClick={onClose}
-            className="w-7 h-7 flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
+            className="w-7 h-7 flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
             aria-label="Fermer"
           >
             <X size={16} strokeWidth={2} />
@@ -126,7 +126,7 @@ export function BlockTypeModal({ onClose, onSelectText, onSelectAudio, onSelectE
             {/* Sections thématiques : le catalogue s'étoffe (modules « musée »),
                 on regroupe pour garder le choix lisible. */}
             {horsLigne && (
-              <p className="mx-2 mb-2 flex items-start gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--text-tertiary)]">
+              <p className="mx-2 mb-2 flex items-start gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
                 <CloudOff size={13} strokeWidth={2} className="mt-px shrink-0" />
                 <span>
                   Serveur injoignable. Les modules grisés ont besoin d&apos;internet
@@ -211,7 +211,7 @@ function MapForm({
       />
       <InlineError message={error} />
       <div className="flex items-center justify-end gap-2">
-        <button onClick={onCancel} className="px-3 py-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors">
+        <button onClick={onCancel} className="px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors">
           ← Retour
         </button>
         <button
@@ -290,7 +290,7 @@ function WikiSearchForm({ onCancel, onSubmit }: { onCancel: () => void; onSubmit
           placeholder="Rechercher sur Wikipédia (artiste, mouvement, lieu…)"
           className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--text-tertiary)] placeholder:text-[var(--text-tertiary)]"
         />
-        {loading && <Loader2 size={14} className="animate-spin absolute right-3 top-2.5 text-[var(--text-tertiary)]" />}
+        {loading && <Loader2 size={14} className="animate-spin absolute right-3 top-2.5 text-[var(--text-secondary)]" />}
       </div>
 
       {suggestions.length > 0 && (
@@ -304,7 +304,7 @@ function WikiSearchForm({ onCancel, onSubmit }: { onCancel: () => void; onSubmit
                 className="w-full text-left px-3 py-2 hover:bg-[var(--bg-surface)] transition-colors disabled:opacity-50"
               >
                 <p className="text-sm text-[var(--text-primary)] truncate">{s.title}</p>
-                {s.desc && <p className="text-[11px] text-[var(--text-tertiary)] truncate">{s.desc}</p>}
+                {s.desc && <p className="text-[11px] text-[var(--text-secondary)] truncate">{s.desc}</p>}
               </button>
             </li>
           ))}
@@ -312,10 +312,10 @@ function WikiSearchForm({ onCancel, onSubmit }: { onCancel: () => void; onSubmit
       )}
 
       <InlineError message={error} />
-      <p className="text-[10px] text-[var(--text-tertiary)]">Choisis la bonne page — nom, dates, notice et portrait sont repris de Wikipédia.</p>
+      <p className="text-[11px] text-[var(--text-secondary)]">Choisis la bonne page — nom, dates, notice et portrait sont repris de Wikipédia.</p>
       <div className="flex items-center justify-between gap-2">
-        <button onClick={onCancel} className="px-3 py-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors">← Retour</button>
-        {busy && <span className="text-xs text-[var(--text-tertiary)] flex items-center gap-1"><Loader2 size={12} className="animate-spin" /> Envoi…</span>}
+        <button onClick={onCancel} className="px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors">← Retour</button>
+        {busy && <span className="text-xs text-[var(--text-secondary)] flex items-center gap-1"><Loader2 size={12} className="animate-spin" /> Envoi…</span>}
       </div>
     </div>
   );
@@ -324,7 +324,7 @@ function WikiSearchForm({ onCancel, onSubmit }: { onCancel: () => void; onSubmit
 function BlockSection({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="mb-1 last:mb-0">
-      <p className="px-2 pt-2 pb-1 text-[10px] uppercase tracking-widest text-[var(--text-tertiary)]">{label}</p>
+      <p className="px-2 pt-2 pb-1 text-[11px] uppercase tracking-widest text-[var(--text-secondary)]">{label}</p>
       <div className="grid grid-cols-3 gap-1">{children}</div>
     </div>
   );
@@ -343,14 +343,14 @@ function BlockOption({ icon: Icon, label, onClick, offline }: {
       className={cn(
         "relative flex flex-col items-center gap-1.5 py-3 rounded-lg text-[11px] transition-colors",
         offline
-          ? "text-[var(--text-tertiary)] opacity-45 cursor-not-allowed"
+          ? "text-[var(--text-secondary)] opacity-45 cursor-not-allowed"
           : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]",
       )}
     >
       <span className="relative">
         <Icon size={18} strokeWidth={1.75} />
         {offline && (
-          <CloudOff size={11} strokeWidth={2.2} className="absolute -bottom-1 -right-2 text-[var(--text-tertiary)]" />
+          <CloudOff size={11} strokeWidth={2.2} className="absolute -bottom-1 -right-2 text-[var(--text-secondary)]" />
         )}
       </span>
       {label}
@@ -414,7 +414,7 @@ function EmbedUrlForm({
       />
       <InlineError message={error} />
       <div className="flex items-center justify-end gap-2">
-        <button onClick={onCancel} className="px-3 py-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors">
+        <button onClick={onCancel} className="px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors">
           ← Retour
         </button>
         <button

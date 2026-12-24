@@ -10,6 +10,8 @@ import { fetchAvecDelai } from "@/lib/offline/http";
 import { CADRE_PLEIN, cadreValide, redresserPixels } from "@/lib/capture/geometrie";
 import { detecterCadre } from "@/lib/capture/vision";
 import { estCadre, type Cadre, type Point } from "@/lib/capture/types";
+import { CorrectionRefusee, dessiner, enBlob, etatOriginal } from "./corrections";
+import { useOccupe } from "@/lib/offline/occupe";
 import { useDialogue } from "./useDialogue";
 
 // Recadrage A POSTERIORI d'une photo : quatre coins indépendants (la photo est
@@ -21,6 +23,14 @@ export interface ResultatRecadrage {
   thumbnailKey: string;
   width: number;
   height: number;
+}
+
+/** Photo qui n'est pas (seulement) sur le serveur : l'appareil photo de visite
+ *  recadre ainsi une prise encore en file, sans réseau. Doit être stable. */
+export interface SourceRecadrage {
+  charger: () => Promise<{ image: HTMLImageElement; cadre: Cadre | null }>;
+  /** `null` = photo entière. Rejette avec `CorrectionRefusee` pour un motif lisible. */
+  enregistrer: (cadre: Cadre | null) => Promise<void>;
 }
 
 const COINS = ["Coin haut gauche", "Coin haut droit", "Coin bas droit", "Coin bas gauche"] as const;
@@ -53,14 +63,38 @@ function deplacer(depart: Cadre, prise: Prise, dx: number, dy: number): Cadre | 
   return cadreValide(c) ? c : null;
 }
 
-export function RecadrageModal({ inspirationId, titre, onClose, onSaved }: {
-  /** Identifiant de l'image (bibliothèque comme carnet). */
-  inspirationId: string;
-  titre?: string;
-  onClose: () => void;
-  /** Nouvelle image servie — les clés changent, l'appelant remplace les siennes. */
-  onSaved: (r: ResultatRecadrage) => void;
-}) {
+async function chargerDuServeur(inspirationId: string) {
+  const { originalKey, cadre } = await etatOriginal(inspirationId);
+  if (!originalKey) throw new CorrectionRefusee("Cette photo ne peut pas être recadrée.");
+  return { image: await loadImageForCanvas(originalKey), cadre };
+}
+
+async function recadrerSurServeur(inspirationId: string, cadre: Cadre | null): Promise<ResultatRecadrage> {
+  const res = await fetchAvecDelai(`/api/inspirations/${inspirationId}/recadrer`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cadre }),
+  });
+  const d = (await res.json().catch(() => ({}))) as Partial<ResultatRecadrage> & { error?: string };
+  if (!res.ok || !d.storageKey) {
+    throw new CorrectionRefusee(d.error || `Le recadrage n'a pas été enregistré (erreur ${res.status}). Tes réglages sont gardés, réessaie.`);
+  }
+  return d as ResultatRecadrage;
+}
+
+type Proprietes = { titre?: string; onClose: () => void } & (
+  | {
+    /** Identifiant de l'image (bibliothèque comme carnet). */
+    inspirationId: string;
+    source?: undefined;
+    /** Nouvelle image servie — les clés changent, l'appelant remplace les siennes. */
+    onSaved: (r: ResultatRecadrage) => void;
+  }
+  | { source: SourceRecadrage; inspirationId?: undefined; onSaved: () => void }
+);
+
+export function RecadrageModal(props: Proprietes) {
+  const { inspirationId, source, titre, onClose } = props;
   const boiteRef = useRef<HTMLDivElement>(null);
   const [image, setImage] = useState<HTMLImageElement | null>(null);
   const [erreurChargement, setErreurChargement] = useState<string | null>(null);
@@ -80,6 +114,7 @@ export function RecadrageModal({ inspirationId, titre, onClose, onSaved }: {
   useEffect(() => { vivante.current = true; return () => { vivante.current = false; }; }, []);
   const fermer = useCallback(() => { if (!envoi) onClose(); }, [envoi, onClose]);
   useBackToClose(true, fermer);
+  useOccupe("recadrage");
   useDialogue(boiteRef, { actif: true, onEchap: fermer });
 
   // Dernier geste de l'utilisateur : une détection lancée AVANT ne doit pas
@@ -109,32 +144,30 @@ export function RecadrageModal({ inspirationId, titre, onClose, onSaved }: {
 
   useEffect(() => {
     let annule = false;
+    let aLiberer: string | null = null;
+    const liberer = () => { if (aLiberer) URL.revokeObjectURL(aLiberer); aLiberer = null; };
     (async () => {
       setErreurChargement(null);
       try {
-        const res = await fetchAvecDelai(`/api/inspirations/${inspirationId}/recadrer`, {}, 20_000);
-        const d = (await res.json().catch(() => ({}))) as { originalKey?: string; cadre?: unknown; error?: string };
-        // Dans une visite partagée, l'image appartient à qui l'a prise.
-        if (res.status === 403 || res.status === 404) throw new Error("Seule la personne qui a pris cette photo peut la recadrer.");
-        if (!res.ok || !d.originalKey) throw new Error(d.error || "Cette photo ne peut pas être recadrée.");
-        const img = await loadImageForCanvas(d.originalKey);
-        if (annule) return;
-        const depart = estCadre(d.cadre) ? copie(d.cadre) : copie(CADRE_PLEIN);
+        const { image: img, cadre: connu } = source ? await source.charger() : await chargerDuServeur(inspirationId);
+        if (img.src.startsWith("blob:")) aLiberer = img.src;
+        if (annule) { liberer(); return; }
+        const depart = estCadre(connu) ? copie(connu) : copie(CADRE_PLEIN);
         setInitial(depart);
         setCadre(depart);
         setImage(img);
         // Jamais recadrée : on propose d'emblée, l'utilisateur n'a qu'à valider.
-        if (!estCadre(d.cadre)) void detecter(img, false);
+        if (!estCadre(connu)) void detecter(img, false);
       } catch (err) {
         if (annule) return;
-        const reseau = err instanceof TypeError || (err as Error)?.name === "AbortError" || navigator.onLine === false;
-        setErreurChargement(reseau
-          ? "Pas de connexion — la photo d'origine n'a pas pu être chargée."
-          : err instanceof Error && !err.message.startsWith("Failed to load") ? err.message : "La photo d'origine n'a pas pu être chargée.");
+        setErreurChargement(err instanceof CorrectionRefusee ? err.message
+          : navigator.onLine === false || err instanceof TypeError || (err as Error)?.name === "AbortError"
+            ? "Pas de connexion — la photo d'origine n'a pas pu être chargée."
+            : "La photo d'origine n'a pas pu être chargée.");
       }
     })();
-    return () => { annule = true; };
-  }, [inspirationId, essai, detecter]);
+    return () => { annule = true; liberer(); };
+  }, [inspirationId, source, essai, detecter]);
 
   const poser = useCallback((c: Cadre) => { gestes.current++; setMessage(null); setErreur(null); setCadre(c); }, []);
 
@@ -144,24 +177,19 @@ export function RecadrageModal({ inspirationId, titre, onClose, onSaved }: {
     enCours.current = true;
     setEnvoi(true);
     setErreur(null);
+    const voulu = estPlein(cadre) ? null : cadre;
     try {
-      const res = await fetchAvecDelai(`/api/inspirations/${inspirationId}/recadrer`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cadre: estPlein(cadre) ? null : cadre }),
-      });
-      const d = (await res.json().catch(() => ({}))) as Partial<ResultatRecadrage> & { error?: string };
-      if (!vivante.current) return;
-      if (!res.ok || !d.storageKey) {
-        setErreur(d.error || `Le recadrage n'a pas été enregistré (erreur ${res.status}). Tes réglages sont gardés, réessaie.`);
-        enCours.current = false;
-        setEnvoi(false);
-        return;
+      if (props.source) {
+        await props.source.enregistrer(voulu);
+        if (vivante.current) props.onSaved();
+      } else {
+        const r = await recadrerSurServeur(props.inspirationId, voulu);
+        if (vivante.current) props.onSaved(r);
       }
-      onSaved(d as ResultatRecadrage);
-    } catch {
+    } catch (err) {
       if (!vivante.current) return;
-      setErreur("Pas de connexion — rien n'est perdu, tes coins restent en place. Réessaie quand le réseau revient.");
+      setErreur(err instanceof CorrectionRefusee ? err.message
+        : "Pas de connexion — rien n'est perdu, tes coins restent en place. Réessaie quand le réseau revient.");
       enCours.current = false;
       setEnvoi(false);
     }
@@ -178,7 +206,7 @@ export function RecadrageModal({ inspirationId, titre, onClose, onSaved }: {
       aria-modal="true"
       aria-label={titre ? `Recadrer « ${titre} »` : "Recadrer la photo"}
       tabIndex={-1}
-      className="fixed inset-0 z-[95] bg-[#0a0a0a] text-white flex flex-col landscape:flex-row outline-none select-none overscroll-none [-webkit-touch-callout:none]"
+      className="fixed inset-0 z-[95] bg-[#0a0a0a] text-white flex flex-col landscape:flex-row outline-none select-none overscroll-none [-webkit-touch-callout:none] [&_button:focus-visible]:outline-2! [&_button:focus-visible]:outline-[#7db4ff]!"
       style={{ paddingTop: "env(safe-area-inset-top)", paddingLeft: "env(safe-area-inset-left)", paddingRight: "env(safe-area-inset-right)" }}
     >
       <div className="relative flex-1 min-h-0 min-w-0 flex flex-col">
@@ -280,7 +308,7 @@ function Scene({ image, cadre, active, setActive, onChange, bloque }: {
     return () => ro.disconnect();
   }, [image]);
 
-  const saisir = (prise: Prise) => (e: React.PointerEvent) => {
+  const saisir = (prise: Prise, e: React.PointerEvent) => {
     if (bloque || glisse.current || !e.isPrimary) return;
     e.preventDefault();
     e.stopPropagation();
@@ -336,7 +364,7 @@ function Scene({ image, cadre, active, setActive, onChange, bloque }: {
               strokeWidth={1.75}
               vectorEffect="non-scaling-stroke"
               className="cursor-move"
-              onPointerDown={saisir({ type: "tout" })}
+              onPointerDown={(e) => saisir({ type: "tout" }, e)}
               {...evenements}
             />
           </svg>
@@ -352,12 +380,12 @@ function Scene({ image, cadre, active, setActive, onChange, bloque }: {
                 key={nom}
                 type="button"
                 aria-label={`${nom} — flèches pour déplacer`}
-                onPointerDown={saisir({ type: "bord", i })}
+                onPointerDown={(e) => saisir({ type: "bord", i }, e)}
                 onKeyDown={auClavier({ type: "bord", i })}
                 onBlur={() => setActive(null)}
                 {...evenements}
                 className="absolute w-11 h-11 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center touch-none cursor-move outline-none group"
-                style={pct({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 })}
+                style={{ ...pct({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }), outline: "none" }}
               >
                 <span className="block w-7 h-[6px] rounded-full bg-white shadow-[0_0_0_1.5px_rgba(0,0,0,0.45)] group-focus-visible:ring-2 group-focus-visible:ring-[#7db4ff]" style={{ transform: `rotate(${angle}deg)` }} />
               </button>
@@ -369,12 +397,13 @@ function Scene({ image, cadre, active, setActive, onChange, bloque }: {
               key={nom}
               type="button"
               aria-label={`${nom}, ${Math.round(cadre[i].x * 100)} % à droite, ${Math.round(cadre[i].y * 100)} % vers le bas — flèches pour déplacer, Majuscule pour aller plus vite`}
-              onPointerDown={saisir({ type: "coin", i })}
+              onPointerDown={(e) => saisir({ type: "coin", i }, e)}
               onKeyDown={auClavier({ type: "coin", i })}
               onBlur={() => setActive(null)}
               {...evenements}
               className="absolute w-14 h-14 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center touch-none cursor-grab active:cursor-grabbing outline-none group"
-              style={pct(cadre[i])}
+              // L'anneau est sur le rond ; le contour global ferait un carré.
+              style={{ ...pct(cadre[i]), outline: "none" }}
             >
               <span className={cn(
                 "block w-6 h-6 rounded-full border-[2.5px] border-white bg-white/25 shadow-[0_0_0_1.5px_rgba(0,0,0,0.45)] transition-transform group-focus-visible:ring-2 group-focus-visible:ring-[#7db4ff] group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-black",
@@ -466,25 +495,4 @@ function Apercu({ image, cadre }: { image: HTMLImageElement; cadre: Cadre }) {
       <canvas ref={ref} role="img" aria-label="Aperçu du résultat" className="max-w-full max-h-full" />
     </div>
   );
-}
-
-function dessiner(image: HTMLImageElement, max: number): HTMLCanvasElement {
-  const e = Math.min(1, max / Math.max(image.naturalWidth, image.naturalHeight));
-  const c = document.createElement("canvas");
-  c.width = Math.max(1, Math.round(image.naturalWidth * e));
-  c.height = Math.max(1, Math.round(image.naturalHeight * e));
-  const ctx = c.getContext("2d", { willReadFrequently: true });
-  if (!ctx) throw new Error("canvas indisponible");
-  ctx.drawImage(image, 0, 0, c.width, c.height);
-  return c;
-}
-
-/** Copie JPEG d'une image déjà chargée (détection, lecture du texte). */
-export function enBlob(image: HTMLImageElement, max: number): Promise<Blob> {
-  const c = dessiner(image, max);
-  return new Promise((ok, ko) => c.toBlob((b) => {
-    c.width = 0;
-    c.height = 0;
-    if (b) ok(b); else ko(new Error("Image illisible."));
-  }, "image/jpeg", 0.92));
 }

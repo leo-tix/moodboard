@@ -100,7 +100,7 @@ export function VisitCoverEditor({
         title="Modifier la couverture"
         aria-label="Modifier la couverture"
         className={cn(
-          "flex items-center justify-center rounded-full bg-black/50 backdrop-blur-sm text-white/90 hover:bg-black/70 transition-colors",
+          "relative after:absolute after:-inset-1 after:content-[''] flex items-center justify-center rounded-full bg-black/50 backdrop-blur-sm text-white/90 hover:bg-black/70 transition-colors",
           className ?? "w-9 h-9"
         )}
       >

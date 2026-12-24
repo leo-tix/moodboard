@@ -85,6 +85,7 @@ describe("sw.js", () => {
     const s = monter(async (u) => ok(u));
     await s.ouvrir("mb-v1").put("/x", ok("x"));
     await s.ouvrir("mb-ocr-ancien").put("/y", ok("y"));
+    await (await s.evenement("install", {})).fini(); // coquille en place : l'ancien cache peut partir
     await (await s.evenement("activate", {})).fini();
     expect([...s.boites.keys()]).toContain("mb-ocr-ancien"); // la nouvelle n'est pas encore là
     expect([...s.boites.keys()]).not.toContain("mb-v1");

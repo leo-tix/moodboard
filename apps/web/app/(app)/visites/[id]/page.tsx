@@ -131,7 +131,7 @@ export default async function VisiteDetailPage({ params }: Props) {
     <VisitCoverEditor visitId={visit.id} currentCoverKey={visit.coverKey} images={pickerImages} />
   );
   // Le partage (visibilité + membres) reste une prérogative du propriétaire.
-  const shareButton = isOwner ? <ShareButton resource="visits" id={visit.id} allowEditor /> : null;
+  const shareButton = isOwner ? <ShareButton resource="visits" id={visit.id} allowEditor buttonClassName="relative after:absolute after:-inset-x-1 after:-inset-y-2 after:content-['']" /> : null;
   // Lien public actif (non expiré) : le propriétaire peut ouvrir la page
   // /carnet telle qu'un visiteur la verra (audit 2026-12-08 — rien ne
   // permettait de vérifier le rendu public). Calculé au rendu serveur : un lien
@@ -141,7 +141,8 @@ export default async function VisiteDetailPage({ params }: Props) {
       ? `/carnet/${visit.shareToken}`
       : null;
   const pillCls =
-    "flex items-center justify-center gap-1.5 h-8 rounded-full px-2.5 md:px-3 text-xs bg-[var(--bg-elevated)] border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors";
+    // `after` : 44 px de zone de touche autour d'une pastille de 32.
+    "relative after:absolute after:-inset-x-[5px] after:-inset-y-[7px] after:content-[''] flex items-center justify-center gap-1.5 h-8 rounded-full px-2.5 md:px-3 text-xs bg-[var(--bg-elevated)] border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors";
   const topBarActions = (
     <div className="flex items-center gap-2">
       {publicHref && (

@@ -71,23 +71,22 @@ function decrireErreur(err: unknown): ErreurCamera {
   return { type: "indisponible", titre: "Appareil photo indisponible", detail: "Ce navigateur ne permet pas d'ouvrir la caméra dans l'app." };
 }
 
-async function ouvrirFlux(): Promise<MediaStream> {
+async function ouvrirFlux(): Promise<{ flux: MediaStream; bases: MediaTrackConstraints }> {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("getUserMedia absent");
   // Sans takePhoto (iPhone), la photo EST une image du flux : on demande la
   // définition du capteur, sinon un grand panneau serait illisible. Avec
   // takePhoto (Android), un viseur plus léger suffit et chauffe moins.
   const [w, h] = imageCaptureDisponible() ? [1920, 1440] : [4032, 3024];
+  const bases: MediaTrackConstraints = { facingMode: { ideal: "environment" }, width: { ideal: w }, height: { ideal: h } };
   try {
-    return await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { facingMode: { ideal: "environment" }, width: { ideal: w }, height: { ideal: h } },
-    });
+    return { flux: await navigator.mediaDevices.getUserMedia({ audio: false, video: bases }), bases };
   } catch (err) {
     // Contraintes refusées par un pilote capricieux : on redemande sans exiger
     // de définition. Un refus de permission, lui, n'a pas à être rejoué.
     const nom = (err as { name?: string }).name;
     if (nom === "NotAllowedError" || nom === "SecurityError" || nom === "NotFoundError") throw err;
-    return navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: "environment" } } });
+    const moindres: MediaTrackConstraints = { facingMode: { ideal: "environment" } };
+    return { flux: await navigator.mediaDevices.getUserMedia({ audio: false, video: moindres }), bases: moindres };
   }
 }
 
@@ -154,6 +153,7 @@ export function useCamera(actif: boolean, videoRef: React.RefObject<HTMLVideoEle
   const zoomVoulu = useRef(1);
   const relances = useRef(0);
   const geleRef = useRef(gele);
+  const basesRef = useRef<MediaTrackConstraints>({});
 
   const couper = useCallback(() => {
     tourRef.current++;
@@ -166,15 +166,29 @@ export function useCamera(actif: boolean, videoRef: React.RefObject<HTMLVideoEle
     if (videoRef.current) videoRef.current.srcObject = null;
   }, [videoRef]);
 
+  // `applyConstraints` REMPLACE toutes les contraintes : ne passer que le zoom
+  // éteindrait la lampe et laisserait le navigateur revenir à une petite image.
+  // On redonne donc à chaque fois la définition demandée et tous les réglages.
+  const reglages = useRef<Record<string, unknown>>({});
   const reglerPiste = useCallback(async (reglage: Record<string, unknown>) => {
     const piste = fluxRef.current?.getVideoTracks()[0];
     if (!piste) return false;
+    const avant = reglages.current;
+    const tous = { ...avant, ...reglage };
+    reglages.current = tous;
     try {
-      await piste.applyConstraints({ advanced: [reglage] } as unknown as MediaTrackConstraints);
+      await piste.applyConstraints({
+        ...basesRef.current,
+        advanced: Object.entries(tous).filter(([, v]) => v !== undefined).map(([k, v]) => ({ [k]: v })),
+      } as unknown as MediaTrackConstraints);
       return true;
-    } catch { return false; }
+    } catch {
+      if (reglages.current === tous) reglages.current = avant;
+      return false;
+    }
   }, []);
 
+  const ouvrirRef = useRef<() => Promise<void>>(async () => {});
   const ouvrir = useCallback(async () => {
     if (ouvertureRef.current) return;
     couper();
@@ -184,7 +198,10 @@ export function useCamera(actif: boolean, videoRef: React.RefObject<HTMLVideoEle
     setErreur(null);
     let flux: MediaStream;
     try {
-      flux = await ouvrirFlux();
+      const o = await ouvrirFlux();
+      flux = o.flux;
+      basesRef.current = o.bases;
+      reglages.current = {};
     } catch (err) {
       if (tour !== tourRef.current) return;
       ouvertureRef.current = false;
@@ -216,16 +233,25 @@ export function useCamera(actif: boolean, videoRef: React.RefObject<HTMLVideoEle
     try { await video.play(); } catch { /* relancé par onloadeddata / le retour au premier plan */ }
     if (tour !== tourRef.current) return;
 
-    const brutes = (piste.getCapabilities?.() ?? {}) as CapacitesBrutes;
-    const z = brutes.zoom;
-    setCapacites({
-      torche: !!brutes.torch,
-      zoom: z && z.max > z.min ? { min: Math.max(1, z.min), max: Math.min(8, z.max) } : null,
-      miseAuPoint: !!brutes.focusMode?.some((m) => m === "single-shot" || m === "continuous") && "pointsOfInterest" in brutes,
-    });
+    const lireCapacites = () => {
+      const brutes = (piste.getCapabilities?.() ?? {}) as CapacitesBrutes;
+      const z = brutes.zoom;
+      setCapacites({
+        torche: !!brutes.torch,
+        zoom: z && z.max > z.min ? { min: Math.max(1, z.min), max: Math.min(8, z.max) } : null,
+        miseAuPoint: !!brutes.focusMode?.includes("single-shot") && "pointsOfInterest" in brutes,
+      });
+      return brutes;
+    };
+    const brutes = lireCapacites();
+    // Android n'annonce parfois la lampe qu'une fois l'image établie.
+    if (!brutes.torch) window.setTimeout(() => { if (tour === tourRef.current) lireCapacites(); }, 900);
     // Réglages choisis avant une coupure : on les remet, sans rien demander.
-    if (torcheVoulue.current && brutes.torch) void reglerPiste({ torch: true });
-    if (zoomVoulu.current !== 1 && z) void reglerPiste({ zoom: zoomVoulu.current });
+    const anciens = {
+      ...(torcheVoulue.current && brutes.torch ? { torch: true } : {}),
+      ...(zoomVoulu.current !== 1 && brutes.zoom ? { zoom: zoomVoulu.current } : {}),
+    };
+    if (Object.keys(anciens).length > 0) void reglerPiste(anciens);
 
     const Capture = imageCaptureDisponible();
     if (Capture && echecsPhoto.current < 2) {
@@ -242,7 +268,6 @@ export function useCamera(actif: boolean, videoRef: React.RefObject<HTMLVideoEle
     }
     setEtat("prete");
   }, [couper, reglerPiste, videoRef]);
-  const ouvrirRef = useRef(ouvrir);
   useEffect(() => { ouvrirRef.current = ouvrir; }, [ouvrir]);
 
   /** Rouvre la caméra si le système l'a coupée, sinon relance la lecture. */
@@ -302,7 +327,12 @@ export function useCamera(actif: boolean, videoRef: React.RefObject<HTMLVideoEle
    */
   const declencher = useCallback((): Declenchement | null => {
     const video = videoRef.current;
-    const fige = video ? figer(video) : null;
+    // Appel entrant, retour d'arrière-plan : l'image affichée est une ANCIENNE
+    // image. La photographier donnerait en silence une photo d'il y a un moment.
+    const piste = fluxRef.current?.getVideoTracks()[0];
+    if (!video || !piste || piste.readyState !== "live" || piste.muted) return null;
+    if (video.paused) { void video.play().catch(() => {}); return null; }
+    const fige = figer(video);
     if (!fige) return null;
     const vignetteUrl = vignette(fige);
     const capture = captureRef.current;
@@ -345,7 +375,8 @@ export function useCamera(actif: boolean, videoRef: React.RefObject<HTMLVideoEle
   const setTorche = useCallback(async (on: boolean) => {
     torcheVoulue.current = on;
     setTorcheEtat(on);
-    if (!(await reglerPiste({ torch: on }))) { torcheVoulue.current = false; setTorcheEtat(false); }
+    // Refusé : la lampe est restée comme elle était, le bouton doit le dire.
+    if (!(await reglerPiste({ torch: on }))) { torcheVoulue.current = !on; setTorcheEtat(!on); }
   }, [reglerPiste]);
 
   // Pincement : jamais plus d'un réglage en vol, le dernier demandé gagne.
@@ -362,10 +393,12 @@ export function useCamera(actif: boolean, videoRef: React.RefObject<HTMLVideoEle
   }, [reglerPiste]);
 
   /** Mise au point sur un point (fractions de l'image). */
+  const retourContinu = useRef<number | undefined>(undefined);
   const viser = useCallback(async (x: number, y: number) => {
-    await reglerPiste({ pointsOfInterest: [{ x, y }], focusMode: "single-shot" });
+    window.clearTimeout(retourContinu.current);
     // Puis retour au continu, sinon la photo suivante resterait calée là.
-    window.setTimeout(() => { void reglerPiste({ focusMode: "continuous" }); }, 4000);
+    retourContinu.current = window.setTimeout(() => { void reglerPiste({ pointsOfInterest: undefined, focusMode: "continuous" }); }, 4000);
+    await reglerPiste({ pointsOfInterest: [{ x, y }], focusMode: "single-shot" });
   }, [reglerPiste]);
 
   return { etat, erreur, capacites, torche, zoom, dimensions, reouvrir: ouvrir, declencher, setTorche, setZoom, viser };

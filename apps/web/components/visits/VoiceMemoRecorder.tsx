@@ -11,6 +11,8 @@ import {
 } from "@/lib/audio/recorder";
 import { transcribeBlobLocally, type TranscribeProgress } from "@/lib/audio/transcribe";
 import type { WordTiming } from "@/lib/audio/wordTimings";
+import { commencerDictee, libererMemo, useCibleMemo, type Dictee } from "@/lib/offline/memos";
+import { useOccupe } from "@/lib/offline/occupe";
 import { enqueueCapture } from "@/lib/offline/outbox";
 import { VoiceWaveform } from "@/components/visits/VoiceWaveform";
 import { AudioPlayer } from "@/components/visits/AudioPlayer";
@@ -152,6 +154,10 @@ export function VoiceMemoRecorder({ onRecorded, uploadUrl, offlineQueue, open, o
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  // Copie sur l'appareil, au fil de l'enregistrement (lib/offline/memos.ts).
+  const cibleContexte = useCibleMemo();
+  const cible = cibleContexte ?? (offlineQueue ? { visitId: offlineQueue.visitId } : uploadUrl ? { envoi: uploadUrl } : null);
+  const dicteeRef = useRef<Dictee | null>(null);
   const startedAtRef = useRef(0);
 
   useEffect(() => {
@@ -188,6 +194,9 @@ export function VoiceMemoRecorder({ onRecorded, uploadUrl, offlineQueue, open, o
   // Travail non sauvegardé présent (l'aperçu contient un clip pas encore
   // enregistré) — la feuille ne doit pas se fermer par un tap à côté.
   const hasUnsaved = memo.step === "recording" || memo.step === "preview" || memo.step === "saving";
+
+  // La page ne doit pas se recharger d'elle-même sous un mémo.
+  useOccupe("memo", open && (hasUnsaved || memo.step === "onboarding" || transcribing !== null));
 
   // WAKE LOCK — empêche l'écran de s'éteindre pendant tout le pipeline actif
   // (demande 2026-07-19). Un écran qui s'endort couperait l'enregistrement
@@ -243,16 +252,24 @@ export function VoiceMemoRecorder({ onRecorded, uploadUrl, offlineQueue, open, o
     }
     recorderRef.current = recorder;
     chunksRef.current = [];
-    recorder.ondataavailable = (e) => { if (e.data.size > 0) chunksRef.current.push(e.data); };
+    const dictee = cible ? commencerDictee(cible, recorder.mimeType || mimeType || "audio/webm") : null;
+    dicteeRef.current = dictee;
+    recorder.ondataavailable = (e) => {
+      if (e.data.size === 0) return;
+      chunksRef.current.push(e.data);
+      dictee?.ajouter(e.data);
+    };
     recorder.onstop = () => {
       stream.getTracks().forEach((t) => t.stop());
       if (chunksRef.current.length === 0) {
+        dictee?.jeter();
         setMemo({ step: "idle" });
         setError("Aucun son capté — réessaie l'enregistrement.");
         return;
       }
       const blob = new Blob(chunksRef.current, { type: recorder.mimeType || mimeType || "audio/webm" });
       const durationSec = Math.max(1, Math.round((Date.now() - startedAtRef.current) / 1000));
+      dictee?.terminer(blob);
       if (backgroundMode) {
         // Mode fond : on remonte le clip et on ferme aussitôt — transcription,
         // timings et upload sont pris en charge par l'appelant, hors feuille.
@@ -285,6 +302,8 @@ export function VoiceMemoRecorder({ onRecorded, uploadUrl, offlineQueue, open, o
     // en un seul bloc signifiait qu'un onglet tué ou un plantage emportait
     // l'intégralité de l'enregistrement ; là, tout ce qui précède est déjà
     // accumulé dans chunksRef (retour utilisateur 2026-08-05).
+    // Chaque morceau est aussi écrit sur l'appareil : app tuée, il est reproposé
+    // au retour (components/offline/RepriseMemo.tsx).
     recorder.start(1000);
     setMemo({ step: "recording", startedAt: startedAtRef.current });
   };
@@ -338,6 +357,9 @@ export function VoiceMemoRecorder({ onRecorded, uploadUrl, offlineQueue, open, o
       recorderRef.current.onstop = null;
       recorderRef.current.stop();
     }
+    if (memo.step === "preview") void libererMemo(memo.blob);
+    else dicteeRef.current?.jeter();
+    dicteeRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     setMemo({ step: "idle" });
     setTranscript("");
@@ -419,6 +441,7 @@ export function VoiceMemoRecorder({ onRecorded, uploadUrl, offlineQueue, open, o
         setMemo({ step: "preview", blob, durationSec });
         return;
       }
+      void libererMemo(blob);
       setMemo({ step: "idle" });
       setTranscript("");
       setWordTimings(null);

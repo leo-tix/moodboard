@@ -11,6 +11,8 @@ import { demanderPersistance, useStockage } from "@/lib/offline/stockage";
 import { serverReachable } from "@/lib/offline/useServerReachable";
 import { VisiteHorsLigne } from "@/components/offline/VisiteHorsLigne";
 import { OfflineVisitEditor } from "@/components/offline/OfflineVisitEditor";
+import { RepriseMemo } from "@/components/offline/RepriseMemo";
+import { CibleMemoContext } from "@/lib/offline/memos";
 import {
   createLocalVisit,
   listLocalVisits,
@@ -144,27 +146,38 @@ export default function OfflinePage() {
     setFlushing(false);
   };
 
-  if (enLigne === undefined) return <main className="min-h-screen bg-[var(--bg-base)]" />;
-  if (enLigne) return <VisiteHorsLigne key={enLigne} visitId={enLigne} onBack={fermerCopie} />;
+  // C'est aussi le HTML gardé par le service worker : tant que le JavaScript
+  // n'a pas démarré, un écran noir passerait pour une panne.
+  if (enLigne === undefined) {
+    return (
+      <main className="min-h-screen bg-[var(--bg-base)] flex items-center justify-center">
+        <p role="status" className="text-sm text-[var(--text-secondary)]">Ouverture de tes carnets…</p>
+      </main>
+    );
+  }
+  if (enLigne) return <><VisiteHorsLigne key={enLigne} visitId={enLigne} onBack={fermerCopie} /><RepriseMemo /></>;
 
   const visiteOuverte = ouverte ? visits.find((v) => v.localId === ouverte) ?? null : null;
 
   if (visiteOuverte) {
     return (
-      <main className="min-h-screen bg-[var(--bg-base)] px-5 py-8 flex flex-col items-center">
-        <div className="w-full max-w-md">
-          <OfflineVisitEditor
-            visit={visiteOuverte}
-            onBack={() => setOuverte(null)}
-            onChange={(v) => setVisits((prev) => prev.map((x) => (x.localId === v.localId ? v : x)))}
-          />
+      <main className="min-h-screen bg-[var(--bg-base)] px-4 md:px-6 pt-[calc(1rem+env(safe-area-inset-top))] pb-[calc(7rem+env(safe-area-inset-bottom))]">
+        <div className="w-full max-w-4xl mx-auto">
+          <CibleMemoContext.Provider value={{ localVisitId: visiteOuverte.localId }}>
+            <OfflineVisitEditor
+              visit={visiteOuverte}
+              onBack={() => setOuverte(null)}
+              onChange={(v) => setVisits((prev) => prev.map((x) => (x.localId === v.localId ? v : x)))}
+            />
+          </CibleMemoContext.Provider>
+          <RepriseMemo />
         </div>
       </main>
     );
   }
 
   return (
-    <main className="min-h-screen bg-[var(--bg-base)] px-5 py-10 flex flex-col items-center">
+    <main className="min-h-screen bg-[var(--bg-base)] px-5 pt-[calc(2.5rem+env(safe-area-inset-top))] pb-[calc(2.5rem+env(safe-area-inset-bottom))] flex flex-col items-center">
       <div className="w-full max-w-md space-y-6">
         <div className="flex flex-col items-center text-center gap-3">
           <span className="w-12 h-12 rounded-full bg-[var(--bg-elevated)] flex items-center justify-center">
@@ -194,7 +207,7 @@ export default function OfflinePage() {
               <button
                 onClick={retry}
                 disabled={flushing}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors disabled:opacity-50"
+                className="flex items-center gap-1.5 px-3 min-h-11 rounded-lg text-xs border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors disabled:opacity-50"
               >
                 <RefreshCw size={13} strokeWidth={2} className={flushing ? "animate-spin" : undefined} />
                 Envoyer
@@ -202,7 +215,7 @@ export default function OfflinePage() {
             )}
           </div>
           {count > 0 && (
-            <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
+            <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
               Rien n&apos;est perdu : photos et mémos vocaux sont stockés sur l&apos;appareil
               jusqu&apos;à confirmation du serveur.
             </p>
@@ -215,14 +228,14 @@ export default function OfflinePage() {
             <span className="text-sm text-[var(--text-primary)]">Visites sur l&apos;appareil</span>
             <button
               onClick={() => setCreation(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
+              className="flex items-center gap-1.5 px-3 min-h-11 rounded-lg text-xs border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
             >
               <Plus size={13} strokeWidth={2} /> Nouvelle
             </button>
           </div>
 
           {visits.length === 0 ? (
-            <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
+            <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
               Tu peux créer une visite ici même sans réseau, et la remplir au fil de
               la journée. Elle partira toute seule au retour de la connexion.
             </p>
@@ -232,13 +245,13 @@ export default function OfflinePage() {
                 <li key={v.localId}>
                   <button
                     onClick={() => setOuverte(v.localId)}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[var(--bg-elevated)] transition-colors text-left"
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 min-h-11 rounded-lg hover:bg-[var(--bg-elevated)] transition-colors text-left"
                   >
                     <span className="flex-1 min-w-0">
                       <span className="block text-sm text-[var(--text-primary)] truncate">
                         {v.exhibition || v.place}
                       </span>
-                      <span className="block text-[10px] text-[var(--text-tertiary)]">
+                      <span className="block text-[11px] text-[var(--text-secondary)]">
                         {v.blocks.length} élément{v.blocks.length > 1 ? "s" : ""}
                         {v.syncState === "synced" && " · synchronisée"}
                         {v.syncState === "error" && " · échec d'envoi"}
@@ -250,9 +263,9 @@ export default function OfflinePage() {
                     ) : v.syncState === "error" ? (
                       <TriangleAlert size={14} strokeWidth={2} className="text-red-400 shrink-0" />
                     ) : v.syncState === "syncing" || syncing ? (
-                      <Loader2 size={14} className="animate-spin text-[var(--text-tertiary)] shrink-0" />
+                      <Loader2 size={14} className="animate-spin text-[var(--text-secondary)] shrink-0" />
                     ) : (
-                      <ChevronRight size={14} strokeWidth={2} className="text-[var(--text-tertiary)] shrink-0" />
+                      <ChevronRight size={14} strokeWidth={2} className="text-[var(--text-secondary)] shrink-0" />
                     )}
                   </button>
                   {/* Motif d'échec + reprise manuelle. Il était stocké mais
@@ -263,19 +276,19 @@ export default function OfflinePage() {
                       pas un échec, donc pas de rouge ni de bouton de reprise,
                       mais le taire reviendrait à cacher une perte. */}
                   {v.syncState === "synced" && v.lastError && (
-                    <p className="mt-1 ml-2.5 mb-1.5 text-[10px] text-amber-400/90 leading-snug">
+                    <p className="mt-1 ml-2.5 mb-1.5 text-[11px] text-amber-400/90 leading-snug">
                       {v.lastError}
                     </p>
                   )}
                   {v.syncState === "error" && (
                     <div className="mt-1 ml-2.5 mb-1.5 space-y-1">
                       {v.lastError && (
-                        <p className="text-[10px] text-red-400 leading-snug">{v.lastError}</p>
+                        <p className="text-[11px] text-red-400 leading-snug">{v.lastError}</p>
                       )}
                       <button
                         onClick={() => { setSyncing(true); syncLocalVisit(v.localId).finally(() => setSyncing(false)); }}
                         disabled={syncing || online !== true}
-                        className="flex items-center gap-1.5 px-2 py-1 rounded-md text-[10px] border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors disabled:opacity-40"
+                        className="flex items-center gap-1.5 px-3 min-h-11 rounded-md text-[11px] border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors disabled:opacity-40"
                       >
                         <RefreshCw size={11} strokeWidth={2} className={syncing ? "animate-spin" : undefined} />
                         Réessayer
@@ -300,14 +313,14 @@ export default function OfflinePage() {
                   >
                     <span className="flex-1 min-w-0">
                       <span className="block text-sm text-[var(--text-primary)] truncate">{c.exhibition || c.place}</span>
-                      <span className="block text-[11px] text-[var(--text-tertiary)]">
+                      <span className="block text-[11px] text-[var(--text-secondary)]">
                         {[
                           c.visitDate && new Date(c.visitDate).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" }),
                           `${c.tuiles.length} élément${c.tuiles.length > 1 ? "s" : ""}`,
                         ].filter(Boolean).join(" · ")}
                       </span>
                     </span>
-                    <ChevronRight size={14} strokeWidth={2} className="text-[var(--text-tertiary)] shrink-0" />
+                    <ChevronRight size={14} strokeWidth={2} className="text-[var(--text-secondary)] shrink-0" />
                   </button>
                 </li>
               ))}
@@ -322,7 +335,7 @@ export default function OfflinePage() {
               <HardDrive size={14} strokeWidth={1.75} className="text-[var(--text-secondary)]" />
               Stockage sur l&apos;appareil
             </span>
-            <p className="text-[11px] text-[var(--text-tertiary)]">
+            <p className="text-[11px] text-[var(--text-secondary)]">
               {formatMo(storage.usage)} utilisés
               {storage.quota > 0 && ` sur ${formatMo(storage.quota)} disponibles`}.
             </p>
@@ -331,7 +344,7 @@ export default function OfflinePage() {
                 Presque plein : libère de l&apos;espace sur l&apos;appareil avant de reprendre des photos. Rien de ce qui attend ne sera effacé.
               </p>
             )}
-            <p className="text-[11px] text-[var(--text-tertiary)]">
+            <p className="text-[11px] text-[var(--text-secondary)]">
               {storage.persistant
                 ? "Stockage protégé : le navigateur ne peut pas l'effacer pour libérer de la place."
                 : "Stockage non protégé — le navigateur pourrait l'effacer sous forte pression disque."}
@@ -343,13 +356,13 @@ export default function OfflinePage() {
         <div className="grid grid-cols-2 gap-2">
           <Link
             href="/visites"
-            className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg text-sm border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
+            className="flex items-center justify-center gap-2 px-3 min-h-11 rounded-lg text-sm border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
           >
             <Landmark size={15} strokeWidth={1.75} /> Visites
           </Link>
           <Link
             href="/library"
-            className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg text-sm border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
+            className="flex items-center justify-center gap-2 px-3 min-h-11 rounded-lg text-sm border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
           >
             <Images size={15} strokeWidth={1.75} /> Bibliothèque
           </Link>
@@ -357,6 +370,7 @@ export default function OfflinePage() {
         {/* Création d'une visite — hors ligne, aucune requête serveur : la visite
             naît sur l'appareil avec un identifiant local et sera créée côté
             serveur au moment de la synchro (cf. docs/carnet-hors-ligne.md §4). */}
+        <RepriseMemo />
         {creation && (
           <div className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm p-4"
             onClick={() => setCreation(false)}>
@@ -378,22 +392,22 @@ export default function OfflinePage() {
               className="w-full max-w-md rounded-2xl border border-[var(--border-default)] bg-[var(--bg-elevated)] p-4 space-y-3"
             >
               <p className="text-sm text-[var(--text-primary)]">Nouvelle visite</p>
-              <input name="place" autoFocus required placeholder="Lieu (musée, galerie…)"
-                className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--text-tertiary)]" />
-              <input name="exhibition" placeholder="Exposition (facultatif)"
-                className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--text-tertiary)]" />
-              <input name="visitDate" type="date" defaultValue={new Date().toISOString().slice(0, 10)}
-                className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--text-tertiary)]" />
-              <p className="text-[10px] text-[var(--text-tertiary)]">
+              <input name="place" autoFocus required aria-label="Lieu" placeholder="Lieu (musée, galerie…)"
+                className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--text-primary)]" />
+              <input name="exhibition" aria-label="Exposition (facultatif)" placeholder="Exposition (facultatif)"
+                className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--text-primary)]" />
+              <input name="visitDate" type="date" aria-label="Date de la visite" defaultValue={new Date().toISOString().slice(0, 10)}
+                className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--text-primary)]" />
+              <p className="text-[11px] text-[var(--text-secondary)]">
                 Le lieu exact sur la carte pourra être précisé une fois en ligne.
               </p>
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setCreation(false)}
-                  className="px-3 py-1.5 rounded-lg text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)]">
+                  className="px-4 min-h-11 rounded-lg text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
                   Annuler
                 </button>
                 <button type="submit"
-                  className="px-3 py-1.5 rounded-lg text-xs bg-[var(--text-primary)] text-[var(--bg-base)]">
+                  className="px-4 min-h-11 rounded-lg text-xs bg-[var(--text-primary)] text-[var(--bg-base)]">
                   Créer
                 </button>
               </div>
@@ -402,7 +416,7 @@ export default function OfflinePage() {
         )}
 
         {online === false && (
-          <p className="text-[11px] text-[var(--text-tertiary)] text-center">
+          <p className="text-[11px] text-[var(--text-secondary)] text-center">
             Ces pages ne s&apos;afficheront qu&apos;une fois la connexion revenue.
           </p>
         )}

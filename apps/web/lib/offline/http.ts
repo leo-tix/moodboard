@@ -13,20 +13,92 @@
 
 export const DELAI_REQUETE_MS = 45_000;
 
-/** `fetch` borné dans le temps : au-delà de `ms`, la requête est annulée et
- *  lève une erreur réseau (traitée comme une coupure, donc rejouable). */
+const delaiDepasse = () => new DOMException("Délai dépassé", "TimeoutError");
+const SANS_CORPS = new Set([101, 204, 205, 304]);
+
+/** Réponse entièrement lue, qui garde l'adresse finale (`lireReponse` s'en sert
+ *  pour reconnaître un renvoi vers la page de connexion). */
+function reponseLue(corps: BodyInit | null, init: ResponseInit, url: string, redirected: boolean): Response {
+  const r = new Response(SANS_CORPS.has(init.status ?? 200) ? null : corps, init);
+  Object.defineProperties(r, { url: { value: url }, redirected: { value: redirected } });
+  return r;
+}
+
+/**
+ * `fetch` borné dans le temps, CORPS COMPRIS : au-delà de `ms` sans que rien
+ * n'arrive, la requête est annulée et lève une erreur réseau (traitée comme une
+ * coupure, donc rejouable). Un délai levé dès les en-têtes laissait une réponse
+ * figée à mi-course bloquer toute la file jusqu'au rechargement.
+ *
+ * L'envoi d'un fichier, lui, n'est coupé que s'il n'AVANCE plus : une grosse
+ * photo sur un réseau lent a tout son temps.
+ */
 export async function fetchAvecDelai(
   url: string,
   init: RequestInit = {},
   ms = DELAI_REQUETE_MS,
 ): Promise<Response> {
+  if (init.body instanceof FormData && typeof XMLHttpRequest !== "undefined") return envoyerFormulaire(url, init, ms);
   const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), ms);
+  init.signal?.addEventListener("abort", () => ctrl.abort(init.signal?.reason), { once: true });
+  if (init.signal?.aborted) ctrl.abort(init.signal.reason);
+  let t: ReturnType<typeof setTimeout> | undefined;
+  const armer = () => { clearTimeout(t); t = setTimeout(() => ctrl.abort(delaiDepasse()), ms); };
+  armer();
   try {
-    return await fetch(url, { ...init, signal: ctrl.signal });
+    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    const morceaux: Uint8Array<ArrayBuffer>[] = [];
+    const lecteur = res.body?.getReader();
+    while (lecteur) {
+      armer();
+      const { done, value } = await lecteur.read();
+      if (done) break;
+      morceaux.push(value as Uint8Array<ArrayBuffer>);
+    }
+    return reponseLue(
+      new Blob(morceaux), { status: res.status, statusText: res.statusText, headers: res.headers }, res.url, res.redirected,
+    );
   } finally {
     clearTimeout(t);
   }
+}
+
+/** Seul XMLHttpRequest dit où en est un ENVOI. */
+function envoyerFormulaire(url: string, init: RequestInit, ms: number): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(init.method ?? "POST", url);
+    xhr.responseType = "blob";
+    new Headers(init.headers).forEach((v, k) => xhr.setRequestHeader(k, v));
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const abandonner = (raison: unknown) => { reject(raison); xhr.abort(); };
+    const armer = (delai: number) => { clearTimeout(t); t = setTimeout(() => abandonner(delaiDepasse()), delai); };
+    xhr.upload.onprogress = () => armer(DELAI_REQUETE_MS);
+    // Tout est remis au système, mais pas forcément au réseau : le délai fixé
+    // d'après le poids court à partir d'ici, traitement du serveur compris.
+    xhr.upload.onload = () => armer(ms);
+    xhr.onprogress = () => armer(DELAI_REQUETE_MS);
+    xhr.onreadystatechange = () => { if (xhr.readyState === XMLHttpRequest.HEADERS_RECEIVED) armer(DELAI_REQUETE_MS); };
+    xhr.onloadend = () => clearTimeout(t);
+    xhr.onerror = () => reject(new TypeError("Réseau interrompu"));
+    xhr.onabort = () => reject(new DOMException("Envoi annulé", "AbortError"));
+    xhr.onload = () => {
+      const headers = new Headers();
+      for (const l of xhr.getAllResponseHeaders().trim().split(/[\r\n]+/)) {
+        const i = l.indexOf(":");
+        if (i > 0) headers.append(l.slice(0, i), l.slice(i + 1).trim());
+      }
+      const arrivee = xhr.responseURL || new URL(url, location.href).href;
+      resolve(reponseLue(
+        xhr.response as Blob | null, { status: xhr.status, statusText: xhr.statusText, headers },
+        arrivee, arrivee.split("#")[0] !== new URL(url, location.href).href.split("#")[0],
+      ));
+    };
+    init.signal?.addEventListener("abort", () => abandonner(init.signal?.reason), { once: true });
+    if (init.signal?.aborted) return abandonner(init.signal.reason);
+    armer(ms);
+    xhr.send(init.body as FormData);
+  });
 }
 
 /** Réponse HTTP d'échec, avec son code — pour décider s'il faut rejouer. */
@@ -50,6 +122,17 @@ export function estRefusDefinitif(err: unknown): boolean {
     err.status >= 400 && err.status < 500 &&
     err.status !== 401 && err.status !== 408 && err.status !== 429
   );
+}
+
+/** Au-delà, l'hébergeur refuse l'envoi (4,5 Mo, enveloppe comprise). */
+export const POIDS_PHOTO_MAX = 4_200_000;
+/** Au-delà, le corps arrive TRONQUÉ et le serveur répond 408 à chaque essai. */
+export const POIDS_MAX = 9_500_000;
+
+/** Refus local, définitif : inutile d'user le réseau pour s'entendre dire non. */
+export function verifierPoids(blob: Blob, max: number): void {
+  if (blob.size <= max) return;
+  throw new HttpError(`Fichier trop lourd pour être envoyé (${(blob.size / 1e6).toFixed(1).replace(".", ",")} Mo). Enregistre-le sur le téléphone pour le garder.`, 413);
 }
 
 export const MESSAGE_SESSION =
@@ -109,8 +192,10 @@ export const delaiEnvoi = (octets: number): number =>
 /** Stockage de l'appareil plein (IndexedDB a refusé l'écriture). */
 export function estQuotaDepasse(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
-  const nom = (err as { name?: string }).name;
-  return nom === "QuotaExceededError" || nom === "NS_ERROR_DOM_QUOTA_REACHED";
+  const { name: nom, message } = err as { name?: string; message?: string };
+  return nom === "QuotaExceededError" || nom === "NS_ERROR_DOM_QUOTA_REACHED"
+    // Safari, disque vraiment plein.
+    || (nom === "UnknownError" && /quota|disk|space/i.test(message ?? ""));
 }
 
 export const MESSAGE_STOCKAGE_PLEIN =

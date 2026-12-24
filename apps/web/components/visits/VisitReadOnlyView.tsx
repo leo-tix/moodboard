@@ -57,7 +57,7 @@ export function VisitReadOnlyView({ visit, showAuthor = true }: { visit: VisitDa
         <header className="mb-5 mt-4">
           <h1 className="font-serif text-2xl md:text-3xl font-semibold text-[var(--text-primary)] leading-tight">{coverTitle}</h1>
           {visit.exhibition && <p className="text-sm text-[var(--text-secondary)] mt-1">{visit.place}</p>}
-          <p className="text-xs text-[var(--text-tertiary)] mt-1">{date}</p>
+          <p className="text-xs text-[var(--text-secondary)] mt-1">{date}</p>
         </header>
       )}
 
@@ -73,12 +73,12 @@ export function VisitReadOnlyView({ visit, showAuthor = true }: { visit: VisitDa
           </div>
           <div className="min-w-0">
             <p className="text-[13px] font-medium text-[var(--text-primary)] leading-tight truncate">{author.name}</p>
-            <p className="text-[11px] text-[var(--text-tertiary)]">Carnet de visite partagé</p>
+            <p className="text-[11px] text-[var(--text-secondary)]">Carnet de visite partagé</p>
           </div>
         </div>
       )}
 
-      {visit.notes && <p className="text-xs text-[var(--text-tertiary)] mb-5 max-w-xl whitespace-pre-wrap">{visit.notes}</p>}
+      {visit.notes && <p className="text-xs text-[var(--text-secondary)] mb-5 max-w-xl whitespace-pre-wrap">{visit.notes}</p>}
 
       {hasMap && (
         <div className="mb-6 rounded-xl overflow-hidden border border-[var(--border-subtle)]">

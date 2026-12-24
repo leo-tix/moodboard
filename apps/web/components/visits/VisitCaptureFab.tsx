@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Images, Mic, Camera, X, Loader2 } from "lucide-react";
+import { Images, Mic, X, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { enqueueCapture, OUTBOX_SYNCED_EVENT } from "@/lib/offline/outbox";
 import { ajouterCapture } from "@/lib/capture/file";
@@ -12,10 +12,23 @@ import { VideoTrimModal } from "@/components/upload/VideoTrimModal";
 import { notifyVisitTilesDirty } from "@/lib/visits/events";
 import { VoiceMemoRecorder } from "@/components/visits/VoiceMemoRecorder";
 import { useBackgroundMemo } from "@/components/visits/BackgroundMemoProvider";
+import { BOUTON_DOCK, DockCapture } from "@/components/visits/bento/DockCapture";
 import { AppareilVisite } from "@/components/visits/capture/AppareilVisite";
 import { estAnimee, instantsDePrise } from "@/components/visits/capture/galerie";
 
 const LONG_PRESS_MS = 450;
+
+const clesTuiles = () => Array.from(document.querySelectorAll<HTMLElement>("[data-tuile]"));
+
+/** Amène à l'écran la dernière tuile apparue depuis `avant` : après une prise,
+ *  on voit où elle s'est rangée sans la chercher. */
+function montrerNouvelle(avant: ReadonlySet<string>) {
+  window.setTimeout(() => {
+    const neuve = clesTuiles().filter((t) => !avant.has(t.dataset.tuile!)).pop();
+    const calme = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    neuve?.scrollIntoView({ block: "center", behavior: calme ? "auto" : "smooth" });
+  }, 250);
+}
 
 // Capture depuis le carnet, avec le moins de gestes possible :
 // - **Tap** → l'appareil photo de visite, DIRECTEMENT. C'est le geste de très
@@ -27,11 +40,13 @@ const LONG_PRESS_MS = 450;
 //
 // Aucun envoi ici : tout est d'abord écrit sur l'appareil (lib/capture/file.ts),
 // en ligne comme hors ligne, puis part tout seul.
-export function VisitCaptureFab({ visitId, visitTitle, visitDate }: {
+export function VisitCaptureFab({ visitId, visitTitle, visitDate, seule }: {
   visitId: string;
   visitTitle?: string;
   /** Jour de la visite (ISO) : range à leur heure les photos de la galerie. */
   visitDate?: string;
+  /** Coquille hors ligne : pas de barre d'onglets sous la nôtre. */
+  seule?: boolean;
 }) {
   const router = useRouter();
   // Pipeline de fond des mémos (transcription + envoi) : on continue de
@@ -96,6 +111,10 @@ export function VisitCaptureFab({ visitId, visitTitle, visitDate }: {
     return () => window.clearTimeout(t);
   }, [info]);
 
+  /** Tuiles présentes avant la prise en cours. */
+  const avantRef = useRef<ReadonlySet<string>>(new Set());
+  const retenirTuiles = () => { avantRef.current = new Set(clesTuiles().map((t) => t.dataset.tuile!)); };
+
   // ── Galerie ──
   const onGalerie = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const liste = Array.from(e.target.files ?? []);
@@ -115,6 +134,7 @@ export function VisitCaptureFab({ visitId, visitTitle, visitDate }: {
     const photos = liste.filter((f) => !f.type.startsWith("video/"));
     if (photos.length === 0) return;
 
+    retenirTuiles();
     const instants = await instantsDePrise(photos, visitDate);
     const titre = visitTitle?.trim() || undefined;
     let gardees = 0;
@@ -131,11 +151,13 @@ export function VisitCaptureFab({ visitId, visitTitle, visitDate }: {
     }
     const perdues = photos.length - gardees;
     if (perdues > 0) setError(`${perdues} photo${perdues > 1 ? "s" : ""} pas ajoutée${perdues > 1 ? "s" : ""} au carnet (toujours dans ta galerie). ${[...motifs].join(" ")}`);
-    else setInfo(gardees > 1 ? `${gardees} photos ajoutées — recadrage et lecture en cours.` : "Photo ajoutée — recadrage et lecture en cours.");
+    // Pas de message de succès : la photo est à l'écran et l'état est écrit
+    // dans la barre.
+    if (gardees > 0) montrerNouvelle(avantRef.current);
   };
 
   const ouvrirMemo = () => setMemoOpen(true);
-  const ouvrirAppareil = () => { setInfo(null); setAppareilOuvert(true); };
+  const ouvrirAppareil = () => { setInfo(null); retenirTuiles(); setAppareilOuvert(true); };
 
   // ── Tap vs appui long ──
   const onFabPointerDown = (e: React.PointerEvent) => {
@@ -157,8 +179,6 @@ export function VisitCaptureFab({ visitId, visitTitle, visitDate }: {
     if (!memoOpen) ouvrirAppareil();
   };
 
-  const satellite =
-    "w-11 h-11 rounded-full flex items-center justify-center bg-[var(--bg-elevated)] border border-[var(--border-default)] shadow-xl shadow-black/40 text-[var(--text-primary)] active:scale-95 transition-transform touch-manipulation";
   const message = error ?? bg?.error ?? null;
 
   return (
@@ -174,37 +194,32 @@ export function VisitCaptureFab({ visitId, visitTitle, visitDate }: {
         onChange={onGalerie}
       />
 
-      {/* Au-dessus de la BottomNav mobile (h-14) + safe area ; bas-centre sur
-          grand écran (la barre d'accueil d'un iPad passe sous un `bottom-6` nu). */}
-      <div className="fixed left-1/2 z-[65] w-15 h-15 -translate-x-1/2 bottom-[calc(4.375rem+env(safe-area-inset-bottom))] md:bottom-[calc(1.375rem+env(safe-area-inset-bottom))]">
-        <div className="absolute right-full top-1/2 -translate-y-1/2 mr-2.5 flex items-center gap-2">
-          <button type="button" onClick={() => galleryInputRef.current?.click()} aria-label="Ajouter depuis la galerie" title="Galerie" className={satellite}>
-            <Images size={18} strokeWidth={1.75} />
-          </button>
-          <button type="button" onClick={ouvrirMemo} aria-label={memoProcessing ? "Mémo vocal (un mémo est en cours de transcription)" : "Mémo vocal"} title="Mémo vocal" className={cn(satellite, "relative")}>
-            <Mic size={18} strokeWidth={1.75} />
-            {memoProcessing && <Loader2 size={42} strokeWidth={1} className="absolute inset-0 m-auto animate-spin text-[var(--text-secondary)]" aria-hidden />}
-          </button>
-        </div>
-        <button
-          type="button"
-          onPointerDown={onFabPointerDown}
-          onPointerUp={desarmer}
-          onPointerLeave={desarmer}
-          onPointerCancel={desarmer}
-          onClick={onFabClick}
-          onContextMenu={(e) => e.preventDefault()}
-          aria-label="Ouvrir l'appareil photo de la visite (appui long : mémo vocal)"
-          title="Photographier (appui long : mémo vocal)"
-          className="relative w-full h-full rounded-full flex items-center justify-center bg-[var(--text-primary)] text-[var(--bg-base)] shadow-2xl shadow-black/50 active:scale-95 transition-transform select-none touch-none"
-          style={{ WebkitTouchCallout: "none" }}
-        >
-          <Camera size={25} strokeWidth={1.9} />
-        </button>
-      </div>
+      <DockCapture
+        seule={seule}
+        gauche={
+          <>
+            <button type="button" onClick={() => galleryInputRef.current?.click()} aria-label="Ajouter depuis la galerie" title="Galerie" className={BOUTON_DOCK}>
+              <Images size={18} strokeWidth={1.75} aria-hidden />
+            </button>
+            <button type="button" onClick={ouvrirMemo} aria-label={memoProcessing ? "Mémo vocal (un mémo est en cours de transcription)" : "Mémo vocal"} title="Mémo vocal" className={BOUTON_DOCK}>
+              <Mic size={18} strokeWidth={1.75} aria-hidden />
+              {memoProcessing && <Loader2 size={42} strokeWidth={1} className="absolute inset-0 m-auto animate-spin text-[var(--text-secondary)]" aria-hidden />}
+            </button>
+          </>
+        }
+        photo={{
+          onPointerDown: onFabPointerDown,
+          onPointerUp: desarmer,
+          onPointerLeave: desarmer,
+          onPointerCancel: desarmer,
+          onClick: onFabClick,
+          "aria-label": "Ouvrir l'appareil photo de la visite (appui long : mémo vocal)",
+          title: "Photographier (appui long : mémo vocal)",
+        }}
+      />
 
       {(message || info) && !memoOpen && !appareilOuvert && (
-        <div className="fixed inset-x-4 z-[65] md:left-auto md:right-6 md:w-80 bottom-[calc(9rem+env(safe-area-inset-bottom))] md:bottom-[calc(6.5rem+env(safe-area-inset-bottom))]">
+        <div className="fixed inset-x-4 z-[65] md:left-auto md:right-6 md:w-80 bottom-[calc(8.5rem+env(safe-area-inset-bottom))] md:bottom-[calc(5rem+env(safe-area-inset-bottom))]">
           <div
             role={message ? "alert" : "status"}
             className={cn(
@@ -220,7 +235,7 @@ export function VisitCaptureFab({ visitId, visitTitle, visitDate }: {
 
       {/* Toujours monté : une photo refusée par le stockage du téléphone doit
           rester signalée même appareil refermé. */}
-      <AppareilVisite open={appareilOuvert} onClose={() => setAppareilOuvert(false)} cible={{ visitId }} titre={visitTitle} />
+      <AppareilVisite open={appareilOuvert} onClose={() => { setAppareilOuvert(false); montrerNouvelle(avantRef.current); }} cible={{ visitId }} titre={visitTitle} />
 
       <VoiceMemoRecorder
         // Traitement de fond : la feuille se ferme dès « Terminer », le mémo

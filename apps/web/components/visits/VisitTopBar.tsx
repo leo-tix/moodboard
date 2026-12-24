@@ -87,7 +87,7 @@ export function VisitTopBar({ backHref, children }: { backHref: string; children
         <div className="max-w-4xl mx-auto h-full px-4 md:px-6 flex items-center justify-between gap-3">
           <Link
             href={backHref}
-            className="flex items-center gap-1 h-8 rounded-full pl-2 pr-3 text-xs bg-[var(--bg-elevated)] border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+            className="relative after:absolute after:-inset-x-2 after:-inset-y-[7px] after:content-[''] flex items-center gap-1 h-8 rounded-full pl-2 pr-3 text-xs bg-[var(--bg-elevated)] border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
             title="Retour au carnet de visite"
           >
             <ChevronLeft size={14} strokeWidth={2} aria-hidden /> Retour

@@ -1,14 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import Link from "next/link";
 import { CloudOff, TriangleAlert, X } from "lucide-react";
 import { ensureAnalyses } from "@/lib/offline/analyses";
 import { purgerApercus } from "@/lib/offline/apercus";
+import { annoncerCompte } from "@/lib/offline/compte";
 import { countPending, ensureAutoFlush, subscribeOutbox } from "@/lib/offline/outbox";
 import { demanderPersistance, useStockage } from "@/lib/offline/stockage";
 import { ensureAutoSyncVisits, VISITS_SYNCED_EVENT } from "@/lib/offline/syncVisits";
+import { RepriseMemo } from "@/components/offline/RepriseMemo";
 import { listLocalVisits, LOCAL_VISITS_EVENT } from "@/lib/offline/localVisits";
 
 /**
@@ -26,7 +28,10 @@ import { listLocalVisits, LOCAL_VISITS_EVENT } from "@/lib/offline/localVisits";
  * ce composant arme les deux quelle que soit la page ouverte. Il prévient aussi
  * quand le téléphone n'a bientôt plus de place.
  */
-export function OfflineSyncBoot() {
+export function OfflineSyncBoot({ compte, rendu }: {
+  /** Compte connecté, et heure du serveur au moment du rendu. */
+  compte: string; rendu: number;
+}) {
   const router = useRouter();
   const [enAttente, setEnAttente] = useState(0);
   const [enEchec, setEnEchec] = useState(0);
@@ -36,12 +41,37 @@ export function OfflineSyncBoot() {
   // Sur une visite, la grille et sa pastille disent déjà tout.
   const surVisite = /^\/visites\/[^/]+/.test(usePathname() ?? "");
 
+  // Avant tous les autres effets de la page : ce qu'ils lisent est filtré par
+  // compte (lib/offline/compte.ts).
+  useLayoutEffect(() => { void annoncerCompte(compte, rendu); }, [compte, rendu]);
+
   useEffect(() => {
     ensureAutoFlush();
     ensureAutoSyncVisits();
     ensureAnalyses();
     void demanderPersistance();
     void purgerApercus().catch(() => {});
+  }, []);
+
+  // Prépare la lecture des cartels et le recadrage sur téléphone et tablette dès
+  // qu'on ouvre l'app avec du réseau, sur n'importe quelle page : entrer au
+  // musée sans avoir rouvert une visite en ligne laissait sinon les cartels non
+  // lus. Même clé que VisitCaptureFab, donc une seule fois par session ; pas en
+  // économie de données (6,7 Mo la première fois), l'ouverture d'une visite s'en
+  // chargera.
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      const reseau = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+      if (navigator.onLine === false || reseau?.saveData || !window.matchMedia("(pointer: coarse)").matches) return;
+      try {
+        if (sessionStorage.getItem("mb-capture-prete")) return;
+        sessionStorage.setItem("mb-capture-prete", "1");
+      } catch { return; }
+      void Promise.all([import("@/lib/capture/vision"), import("@/lib/capture/ocr")])
+        .then(([vision, ocr]) => { vision.preparerVision(); return ocr.preparerOcr(); })
+        .catch(() => {});
+    }, 8000);
+    return () => window.clearTimeout(t);
   }, []);
 
   // Compte ce qui n'est pas encore parti, pour ne plus laisser l'utilisateur
@@ -85,13 +115,13 @@ export function OfflineSyncBoot() {
     <div role="alert" className="fixed inset-x-4 z-[66] top-[calc(4rem+env(safe-area-inset-top))] md:left-auto md:right-6 md:w-96 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-[var(--bg-elevated)] pl-3.5 pr-1 py-2 text-[13px] leading-snug text-[var(--text-primary)] shadow-xl">
       <TriangleAlert size={15} strokeWidth={2} className="mt-1.5 shrink-0 text-amber-400" aria-hidden />
       <span className="flex-1 py-1">
-        Il ne reste presque plus de place pour de nouvelles photos. Libère de l&apos;espace sur l&apos;appareil
+        {stockage?.plein ? "Stockage plein : une nouvelle photo pourrait ne pas être gardée." : "Il ne reste presque plus de place pour de nouvelles photos."} Libère de l&apos;espace sur l&apos;appareil
         {captures + enAttente > 0 ? ", ou retrouve du réseau pour envoyer ce qui attend" : ""}. Rien de ce qui attend ne sera effacé.
       </span>
       <button type="button" onClick={() => setAlerteVue(true)} aria-label="Fermer" className="w-11 h-9 shrink-0 flex items-center justify-center text-[var(--text-secondary)]"><X size={15} strokeWidth={2} /></button>
     </div>
   );
-  if (enAttente + enEchec + enRoute === 0) return alerte || null;
+  if (enAttente + enEchec + enRoute === 0) return <>{alerte}<RepriseMemo /></>;
   const libelle = enEchec > 0
     ? `${enEchec} visite${pluriel(enEchec)} en échec d'envoi`
     : [
@@ -102,6 +132,7 @@ export function OfflineSyncBoot() {
   return (
     <>
     {alerte}
+    <RepriseMemo />
     {/* MOBILE : pastille réduite à son icône. En toutes lettres elle s'étendait
         jusque sous le FAB de capture d'une visite (centré, même hauteur) à
         375 px ; le libellé reste lisible par les lecteurs d'écran et en

@@ -16,17 +16,32 @@ describe("pompe d'analyse", () => {
   it("montre toute la rafale avant d'analyser", () => {
     expect(suite([fiche("a", { apercuPret: true }), fiche("b")])).toBe("b:apercu");
   });
-  it("réduit puis analyse, dans l'ordre", () => {
-    expect(suite([fiche("a", { apercuPret: true }), fiche("b", { apercuPret: true })])).toBe("a:reduction");
-    expect(suite([fiche("a", { apercuPret: true, prete: true })])).toBe("a:analyse");
+  const analyse = { nature: "oeuvre" as const, cadre: null, confianceCadre: 0 };
+  it("analyse l'original puis réduit, une capture jusqu'au bout avant la suivante", () => {
+    expect(suite([fiche("a", { apercuPret: true }), fiche("b", { apercuPret: true })])).toBe("a:analyse");
+    expect(suite([fiche("a", { apercuPret: true, analyse }), fiche("b", { apercuPret: true })])).toBe("a:reduction");
+    expect(suite([fiche("a", { apercuPret: true, analyse, prete: true }), fiche("b", { apercuPret: true })])).toBe("b:analyse");
+  });
+  it("app tuée deux fois par l'analyse : réduit, puis réessaie", () => {
+    expect(suite([fiche("a", { apercuPret: true, essais: { analyse: 1 } })])).toBe("a:analyse");
+    expect(suite([fiche("a", { apercuPret: true, essais: { analyse: 2 } })])).toBe("a:reduction");
+    expect(suite([fiche("a", { apercuPret: true, essais: { analyse: 2 }, prete: true })])).toBe("a:analyse");
+  });
+  it("une correction passe devant, et n'est pas perdue sur une capture déjà prête", () => {
+    const correction = { vers: "texte" as const, id: "c" };
+    expect(suite([fiche("a", { apercuPret: true }), fiche("b", { apercuPret: true, correction })])).toBe("b:correction");
+    expect(suite([fiche("a", { apercuPret: true, analyse, prete: true, correction })])).toBe("a:correction");
+  });
+  it("traite les fiches déjà réduites de l'ancienne version", () => {
+    expect(suite([fiche("a", { apercuPret: true, prete: true, essais: { reduction: 1 } })])).toBe("a:analyse");
   });
   it("renonce à un aperçu qui fait mourir l'application, sans bloquer la suite", () => {
-    expect(suite([fiche("a", { essais: { apercu: 2 } })])).toBe("a:reduction");
+    expect(suite([fiche("a", { essais: { apercu: 2 } })])).toBe("a:analyse");
   });
   it("ignore notes, mémos, captures analysées ou envoyées", () => {
     expect(suite([
       fiche("a", { note: true }), fiche("b", { kind: "memo" }),
-      fiche("c", { analyse: { nature: "oeuvre", cadre: null, confianceCadre: 0 } }), fiche("d", { envoyeLe: 1 }),
+      fiche("c", { analyse, prete: true }), fiche("d", { envoyeLe: 1 }),
     ])).toBeNull();
   });
 });

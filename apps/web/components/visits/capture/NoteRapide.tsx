@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { useBackToClose } from "@/hooks/useBackToClose";
 import { useKeyboardSafeViewport } from "@/components/visits/useKeyboardSafeViewport";
+import { useOccupe } from "@/lib/offline/occupe";
 import { useDialogue } from "./useDialogue";
 
 const echapper = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -27,6 +28,7 @@ export function NoteRapide({ cleBrouillon, onClose, onEnregistrer }: {
   const vp = useKeyboardSafeViewport();
   const fermer = useCallback(() => onClose(), [onClose]);
   useBackToClose(true, fermer);
+  useOccupe("note");
   useDialogue(boiteRef, { actif: true, onEchap: fermer });
 
   useEffect(() => {

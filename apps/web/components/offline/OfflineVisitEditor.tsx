@@ -1,8 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Camera, Mic, Type, Image as ImageIcon, Check, Loader2, TriangleAlert, X } from "lucide-react";
-import { useBackToClose } from "@/hooks/useBackToClose";
+import { ArrowLeft, Mic, Type, Image as ImageIcon, Check, Loader2, TriangleAlert, X } from "lucide-react";
 import { VoiceMemoRecorder } from "@/components/visits/VoiceMemoRecorder";
 import { SketchPad } from "@/components/visits/bento/SketchPad";
 import { compressImageForUpload } from "@/lib/image/clientResize";
@@ -10,9 +9,11 @@ import { BlockTypeModal } from "@/components/visits/BlockTypeModal";
 import { TileSettingsModal, type CartelFormValues, type TicketFormValues } from "@/components/visits/bento/TileSettingsModal";
 import { BentoGrid } from "@/components/visits/bento/BentoGrid";
 import type { AttenteTuile } from "@/components/visits/bento/EtatCapture";
+import { BOUTON_DOCK, DockCapture } from "@/components/visits/bento/DockCapture";
+import { NoteRapide } from "@/components/visits/capture/NoteRapide";
 import { AppareilVisite } from "@/components/visits/capture/AppareilVisite";
 import { estAnimee, instantsDePrise } from "@/components/visits/capture/galerie";
-import { ajouterCapture, useCapturesVisite } from "@/lib/capture/file";
+import { ajouterCapture, ajouterNoteRapide, useCapturesVisite } from "@/lib/capture/file";
 import { useApercus } from "@/lib/offline/apercus";
 import { syncLocalVisit } from "@/lib/offline/syncVisits";
 import { useSortableGrid } from "@/hooks/useSortableGrid";
@@ -58,7 +59,6 @@ export function OfflineVisitEditor({
   const [sketchOpen, setSketchOpen] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [noteOpen, setNoteOpen] = useState(false);
-  const [note, setNote] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   // Échec d'une écriture locale (stockage plein surtout) : AFFICHÉ. Avant,
   // une photo refusée par IndexedDB disparaissait sans un mot — l'utilisateur
@@ -69,11 +69,6 @@ export function OfflineVisitEditor({
   const captures = useCapturesVisite({ localVisitId: visit.localId });
 
   const synced = visit.syncState === "synced";
-
-  // Bouton retour du téléphone : ferme la saisie de note au lieu de quitter
-  // la page (et de perdre le texte tapé). Le sélecteur de modules, les
-  // réglages de tuile et le croquis gèrent leur propre retour.
-  useBackToClose(noteOpen, () => setNoteOpen(false));
 
   /** Exécute une écriture locale ; en cas d'échec, affiche le motif. */
   const tenter = async (fn: () => Promise<void>) => {
@@ -128,20 +123,6 @@ export function OfflineVisitEditor({
       });
       if (maj) onChange(maj);
     });
-  };
-
-  const addNote = async () => {
-    const v = note.trim();
-    if (!v) { setNoteOpen(false); return; }
-    try {
-      const maj = await appendLocalBlock(visit.localId, { type: "note", content: v });
-      if (maj) onChange(maj);
-      setNote("");
-      setNoteOpen(false);
-    } catch (err) {
-      // La saisie reste ouverte, texte intact : rien n'est perdu.
-      setErreur(err instanceof Error ? err.message : "Note non enregistrée sur l'appareil.");
-    }
   };
 
   // ── Modules ──────────────────────────────────────────────────────────────
@@ -254,6 +235,17 @@ export function OfflineVisitEditor({
     onDrop: () => {},
   });
 
+  /** Un cran avant ou après, depuis les réglages. */
+  const deplacer = (tile: BentoTile, sens: -1 | 1) => {
+    const copie = [...tuilesRef.current];
+    const de = copie.findIndex((t) => tileKey(t) === tileKey(tile));
+    const vers = de + sens;
+    if (de < 0 || vers < 0 || vers >= copie.length) return;
+    [copie[de], copie[vers]] = [copie[vers], copie[de]];
+    tuilesRef.current = copie;
+    void enregistrerDisposition(copie);
+  };
+
   const definirFormat = (tile: BentoTile, w: TileWidth, h: 1 | 2) => {
     void enregistrerDisposition(
       tuilesRef.current.map((t) =>
@@ -298,7 +290,7 @@ export function OfflineVisitEditor({
     <div className="space-y-5">
       <button
         onClick={onBack}
-        className="flex items-center gap-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
+        className="-ml-2 px-2 min-h-11 flex items-center gap-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
       >
         <ArrowLeft size={14} strokeWidth={2} /> Toutes les visites
       </button>
@@ -308,64 +300,55 @@ export function OfflineVisitEditor({
           {visit.exhibition || visit.place}
         </h2>
         {visit.exhibition && <p className="text-sm text-[var(--text-secondary)]">{visit.place}</p>}
-        <p className="text-[11px] text-[var(--text-tertiary)] mt-0.5">
+        <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
           {new Date(visit.visitDate).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" })}
           {" · "}
           {visit.blocks.length} élément{visit.blocks.length > 1 ? "s" : ""}
         </p>
+        {!synced && (
+          <p role="status" className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+            {visit.syncState === "syncing" ? "Envoi en cours…" : "Gardée sur cet appareil. Elle partira toute seule au retour du réseau."}
+          </p>
+        )}
       </div>
 
       {synced && (
         <p className="flex items-start gap-2 text-xs text-emerald-400 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2">
           <Check size={13} strokeWidth={2} className="mt-px shrink-0" />
-          <span>
-            Déjà synchronisée. Tu peux continuer à capturer : les nouveaux
-            éléments s&apos;ajouteront au carnet existant, sans toucher à sa mise en page.
-          </span>
+          <span>Enregistrée en ligne. Ce que tu ajoutes ici rejoindra le même carnet, sans toucher à sa mise en page.</span>
         </p>
       )}
-      {/* Capture — disponible aussi sur une visite déjà synchronisée */}
-      <>
-          {/* Capture */}
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              onClick={() => setAppareilOuvert(true)}
-              className="flex flex-col items-center gap-1.5 py-4 rounded-xl border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
-            >
-              <Camera size={20} strokeWidth={1.6} />
-              <span className="text-xs">Photo</span>
+      <input ref={galerieRef} type="file" accept="image/*" multiple hidden
+        onChange={(e) => addPhotos(e.target.files)} />
+
+      {/* La même barre de capture qu'en ligne — disponible aussi sur une visite
+          déjà synchronisée. Les gros boutons en tête de page obligeaient à
+          remonter tout le carnet entre deux salles. */}
+      <DockCapture
+        seule
+        gauche={
+          <>
+            <button type="button" onClick={() => galerieRef.current?.click()} aria-label="Ajouter depuis la galerie" title="Galerie" className={BOUTON_DOCK}>
+              <ImageIcon size={18} strokeWidth={1.75} aria-hidden />
             </button>
-            <button
-              onClick={() => setRecorderOpen(true)}
-              className="flex flex-col items-center gap-1.5 py-4 rounded-xl border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
-            >
-              <Mic size={20} strokeWidth={1.6} />
-              <span className="text-xs">Mémo vocal</span>
+            <button type="button" onClick={() => setRecorderOpen(true)} aria-label="Mémo vocal" title="Mémo vocal" className={BOUTON_DOCK}>
+              <Mic size={18} strokeWidth={1.75} aria-hidden />
             </button>
-            <button
-              onClick={() => setNoteOpen(true)}
-              className="flex flex-col items-center gap-1.5 py-4 rounded-xl border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
-            >
-              <Type size={20} strokeWidth={1.6} />
-              <span className="text-xs">Note</span>
-            </button>
-            <button
-              onClick={() => galerieRef.current?.click()}
-              className="flex flex-col items-center gap-1.5 py-4 rounded-xl border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors"
-            >
-              <ImageIcon size={20} strokeWidth={1.6} />
-              <span className="text-xs">Galerie</span>
-            </button>
-          </div>
-          <input ref={galerieRef} type="file" accept="image/*" multiple hidden
-            onChange={(e) => addPhotos(e.target.files)} />
-      </>
+          </>
+        }
+        photo={{ onClick: () => setAppareilOuvert(true), "aria-label": "Ouvrir l'appareil photo de la visite", title: "Photographier" }}
+        droite={
+          <button type="button" onClick={() => setNoteOpen(true)} aria-label="Écrire une note" title="Note" className={BOUTON_DOCK}>
+            <Type size={18} strokeWidth={1.75} aria-hidden />
+          </button>
+        }
+      />
 
       {erreur && (
         <div role="alert" className="flex items-start gap-2 text-xs text-red-400 rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2">
           <TriangleAlert size={13} strokeWidth={2} className="mt-px shrink-0" />
           <span className="flex-1">{erreur}</span>
-          <button onClick={() => setErreur(null)} aria-label="Fermer le message" className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)]">
+          <button onClick={() => setErreur(null)} aria-label="Fermer le message" className="-my-2 -mr-3 w-11 h-11 shrink-0 flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
             <X size={13} strokeWidth={2} />
           </button>
         </div>
@@ -397,6 +380,11 @@ export function OfflineVisitEditor({
           là où le rendu attend une clé R2. Il n'y a donc AUCUNE interface
           parallèle à maintenir, et rien à réapprendre en passant hors ligne
           (demande utilisateur 2026-08-06). */}
+      {tuiles.length === 0 && (
+        <p className="px-6 py-8 text-center text-sm leading-relaxed text-[var(--text-secondary)]">
+          Photographie une œuvre ou un cartel : chaque prise se range ici, dans l&apos;ordre de la visite.
+        </p>
+      )}
       <BentoGrid
         tiles={tuiles}
         enAttente={enAttente}
@@ -440,6 +428,8 @@ export function OfflineVisitEditor({
         tile={tuileEnEdition}
         isMobile
         onClose={() => setEditing(null)}
+        onDeplacer={deplacer}
+        position={tuileEnEdition ? { rang: tuiles.indexOf(tuileEnEdition), total: tuiles.length } : undefined}
         onDelete={(t) => supprimerModule(t.id)}
         onSaveHighlight={(id, title, rating, note) => majModule(id, { title, rating, note: note.trim() || null })}
         onSaveChecklist={(id, title, items) => majModule(id, { title: title.trim() || null, items })}
@@ -455,8 +445,7 @@ export function OfflineVisitEditor({
         })}
         onSavePalette={(id, title, colors) => majModule(id, { title: title.trim() || null, colors })}
         onSaveSeparator={(id, label) => majModule(id, { label })}
-        // Sans objet hors ligne : formats et médias se règlent une fois en ligne.
-        onSetFormat={() => {}}
+        onSetFormat={definirFormat}
         onSaveText={(t, v) => void majNote(String(t.id), v)}
         onPersistText={async (t, v) => { await majNote(String(t.id), v); }}
         onSaveImage={(id, title, author, year) => majModule(id, {
@@ -473,32 +462,14 @@ export function OfflineVisitEditor({
         onRedrawSketch={() => {}}
       />
 
-      {/* Saisie d'une note */}
+      {/* Saisie d'une note — brouillon gardé à chaque frappe. */}
       {noteOpen && (
-        <div className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm p-4"
-          onClick={() => setNoteOpen(false)}>
-          <div className="w-full max-w-md rounded-2xl border border-[var(--border-default)] bg-[var(--bg-elevated)] p-4 space-y-3"
-            onClick={(e) => e.stopPropagation()}>
-            <p className="text-sm text-[var(--text-primary)]">Note</p>
-            <textarea
-              autoFocus
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              rows={6}
-              placeholder="Ce que tu veux retenir…"
-              className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--text-tertiary)] resize-y"
-            />
-            <div className="flex justify-end gap-2">
-              <button onClick={() => setNoteOpen(false)}
-                className="px-3 py-1.5 rounded-lg text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)]">
-                Annuler
-              </button>
-              <button onClick={addNote}
-                className="px-3 py-1.5 rounded-lg text-xs bg-[var(--text-primary)] text-[var(--bg-base)]">
-                Ajouter
-              </button>
-            </div>
-          </div>
+        <div className="fixed inset-0 z-[90]">
+          <NoteRapide
+            cleBrouillon={visit.localId}
+            onClose={() => setNoteOpen(false)}
+            onEnregistrer={(html, prisLe) => ajouterNoteRapide({ cible: { localVisitId: visit.localId }, html, prisLe })}
+          />
         </div>
       )}
 

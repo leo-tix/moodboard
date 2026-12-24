@@ -3,7 +3,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { idContenuCapture, type ModeCapture, type NatureCapture } from "@/lib/capture/types";
 import { ensureAnalyses, pomperAnalyses } from "@/lib/offline/analyses";
-import { purgerApercus, useApercus } from "@/lib/offline/apercus";
+import { useApercus } from "@/lib/offline/apercus";
+import { estAMoi, signature } from "@/lib/offline/compte";
 import { dansTransaction, STORE_CAPTURES, STORE_FICHIERS, STORE_VISITS } from "@/lib/offline/db";
 import { lireFichier } from "@/lib/offline/fichiers";
 import { estQuotaDepasse, MESSAGE_STOCKAGE_PLEIN } from "@/lib/offline/http";
@@ -12,6 +13,7 @@ import {
   discardOutboxItem, ensureAutoFlush, envoiEnCours, estBloque, flushOutbox, instantUnique,
   lireFiche, listerFiches, majFiche, notifierFile, relancerFiche, subscribeOutbox, type OutboxItem,
 } from "@/lib/offline/outbox";
+import { avecPlace } from "@/lib/offline/place";
 import { signaler } from "@/lib/offline/signal";
 import { DEFAULT_SPAN } from "@/lib/visits/bentoSpans";
 import type { BentoTile } from "@/lib/visits/bentoTypes";
@@ -76,19 +78,9 @@ async function deposer(cible: Cible, fiche: OutboxItem, blob?: Blob): Promise<vo
     },
     { strict: true },
   );
-  let ok: boolean | undefined;
-  try {
-    ok = await ecrire();
-  } catch (err) {
-    if (!estQuotaDepasse(err)) throw err;
-    // Plein : sacrifier les vignettes (dérivées) et réessayer une fois.
-    try {
-      await purgerApercus(0);
-      ok = await ecrire();
-    } catch {
-      throw new Error(MESSAGE_STOCKAGE_PLEIN);
-    }
-  }
+  const ok = await avecPlace(ecrire).catch((err) => {
+    throw estQuotaDepasse(err) ? new Error(MESSAGE_STOCKAGE_PLEIN) : err;
+  });
   if (!ok) throw new Error("Visite introuvable sur l'appareil.");
   notifierFile();
   if (local) signaler("visites");
@@ -102,6 +94,7 @@ const nouvelleFiche = (cible: Cible, prisLe: number): OutboxItem => ({
   prisLe,
   createdAt: instantUnique(),
   attempts: 0,
+  ...signature(),
 });
 
 /** Résolue dès que la photo est à l'abri sur l'appareil. */
@@ -135,7 +128,7 @@ export async function modifierTexteCapture(id: string, html: string): Promise<bo
     if (i.envoyeLe) return;
     i.html = html;
     fait = true;
-  });
+  }, { durable: true });
   if (fait) notifierFile();
   return fait;
 }
@@ -208,7 +201,7 @@ export function useCapturesVisite(cible: Cible): CaptureVue[] {
           // Une lecture lancée plus tôt peut finir après : ne pas reculer.
           if (!vivant || v !== version) return;
           setVues(fiches
-            .filter((i) => (i.kind === "capture" || (i.kind === "memo" && !!i.captureId))
+            .filter((i) => estAMoi(i) && (i.kind === "capture" || (i.kind === "memo" && !!i.captureId))
               && (localVisitId ? i.localVisitId === localVisitId : !i.localVisitId && i.visitId === visitId))
             .map((i) => ({
               id: i.id,

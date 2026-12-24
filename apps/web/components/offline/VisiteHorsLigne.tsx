@@ -90,14 +90,14 @@ export function VisiteHorsLigne({ visitId, onBack }: { visitId: string; onBack: 
         <button
           type="button"
           onClick={onBack}
-          className="-ml-2 px-2 min-h-11 flex items-center gap-1.5 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
+          className="-ml-2 px-2 min-h-11 flex items-center gap-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
         >
           <ArrowLeft size={14} strokeWidth={2} /> Visites sur l&apos;appareil
         </button>
         <header className="mb-4">
           <h1 className="font-serif text-2xl text-[var(--text-primary)]">{titre}</h1>
           {copie && (
-            <p className="mt-0.5 text-xs text-[var(--text-tertiary)]">
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
               {[
                 copie.exhibition ? copie.place : null,
                 copie.visitDate && new Date(copie.visitDate).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" }),
@@ -115,22 +115,26 @@ export function VisiteHorsLigne({ visitId, onBack }: { visitId: string; onBack: 
               : "Sans réseau. Continue normalement : tout est gardé ici et partira tout seul."}
           </span>
           {retour === "pret" && (
-            <button type="button" onClick={() => void revenir()} disabled={depart} className="shrink-0 min-h-9 px-3 rounded-full bg-[var(--text-primary)] text-[var(--bg-base)] font-medium flex items-center gap-1.5 disabled:opacity-60">
+            <button type="button" onClick={() => void revenir()} disabled={depart} className="shrink-0 min-h-11 px-3.5 rounded-full bg-[var(--text-primary)] text-[var(--bg-base)] font-medium flex items-center gap-1.5 disabled:opacity-60">
               {depart && <Loader2 size={12} strokeWidth={2} className="animate-spin" />} Page en ligne
             </button>
           )}
           {retour === "session" && (
-            <a href={`/login?callbackUrl=${encodeURIComponent(`/visites/${visitId}`)}`} className="shrink-0 min-h-9 px-3 rounded-full bg-[var(--text-primary)] text-[var(--bg-base)] font-medium flex items-center">
+            <a href={`/login?callbackUrl=${encodeURIComponent(`/visites/${visitId}`)}`} className="shrink-0 min-h-11 px-3.5 rounded-full bg-[var(--text-primary)] text-[var(--bg-base)] font-medium flex items-center">
               Se reconnecter
             </a>
           )}
         </div>
 
         {copie === null && (
-          <p className="mb-4 text-xs leading-relaxed text-[var(--text-tertiary)]">
+          <p className="mb-4 text-xs leading-relaxed text-[var(--text-secondary)]">
             Ce carnet n&apos;a pas encore été ouvert sur cet appareil : son contenu apparaîtra au retour du réseau.
             Tu peux déjà y ajouter photos, mémos et notes.
           </p>
+        )}
+
+        {copie === undefined && (
+          <p role="status" className="py-8 text-center text-xs text-[var(--text-secondary)]">Ouverture du carnet…</p>
         )}
 
         {copie !== undefined && (
@@ -145,8 +149,8 @@ export function VisiteHorsLigne({ visitId, onBack }: { visitId: string; onBack: 
               visitExhibition={copie?.exhibition}
               visitDate={copie?.visitDate ?? undefined}
             />
-            <VisitCaptureFab visitId={visitId} visitTitle={copie ? titre : undefined} visitDate={copie?.visitDate ?? undefined} />
-            <OutboxIndicator visitId={visitId} />
+            <VisitCaptureFab seule visitId={visitId} visitTitle={copie ? titre : undefined} visitDate={copie?.visitDate ?? undefined} />
+            <OutboxIndicator seule visitId={visitId} />
           </BackgroundMemoProvider>
         )}
       </main>

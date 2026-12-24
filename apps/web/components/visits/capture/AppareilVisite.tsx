@@ -15,9 +15,13 @@ import { ajouterCapture, ajouterNoteRapide, relancerCapture, useCapturesVisite, 
 import { preparerOcr } from "@/lib/capture/ocr";
 import { detecterCadreVideo, preparerVision, StabilisateurCadre } from "@/lib/capture/vision";
 import { idContenuCapture, type Cadre, type ModeCapture } from "@/lib/capture/types";
+import { getImageUrl } from "@/lib/storage/urls";
+import { corriger, messageDe, photoComplete, type Correction, type Corrigee } from "./corrections";
+import { RecadrageModal, type SourceRecadrage } from "./RecadrageModal";
 import { CoupDOeil, Pellicule, type ElementPellicule } from "./Pellicule";
 import { NoteRapide } from "./NoteRapide";
 import { useCamera } from "./useCamera";
+import { useOccupe } from "@/lib/offline/occupe";
 import { useDialogue } from "./useDialogue";
 
 // Appareil photo du carnet de visite (docs/capture-visite.md).
@@ -113,6 +117,16 @@ export function AppareilVisite({ open, onClose, cible, titre }: {
     })();
   }, [garder, maj]);
 
+  /** Refermé : les originaux à l'abri n'ont plus à occuper la mémoire. */
+  const fermer = useCallback(() => {
+    setPrises((l) => l.map((p) => {
+      if (p.etat !== "gardee" || !p.originalUrl) return p;
+      URL.revokeObjectURL(p.originalUrl);
+      return { ...p, blob: null, originalUrl: null };
+    }));
+    onClose();
+  }, [onClose]);
+
   const reessayer = useCallback((liste: Prise[]) => {
     for (const p of liste) {
       if (p.blob) void garder(p.cle, p.blob, p.mode, p.prisLe);
@@ -137,6 +151,8 @@ export function AppareilVisite({ open, onClose, cible, titre }: {
   // Une capture envoyée quitte la file dès que sa tuile est dans le carnet ;
   // ici, elle reste visible : on vient de la prendre, on veut la revoir.
   const [memoire, setMemoire] = useState<Map<string, { vue: CaptureVue; cadre?: Cadre | null }>>(() => new Map());
+  const memoireRef = useRef(memoire);
+  useEffect(() => { memoireRef.current = memoire; }, [memoire]);
   const apercus = useApercus();
   useEffect(() => {
     if (vues.length === 0) return;
@@ -153,13 +169,34 @@ export function AppareilVisite({ open, onClose, cible, titre }: {
     return () => { vivant = false; };
   }, [vues]);
 
+  // ── Corrections demandées depuis une vignette ──
+  // Elles se terminent même si l'on referme tout : on reprend des photos sans
+  // attendre la lecture d'un texte.
+  const [corrections, setCorrections] = useState<Map<string, { enCours?: Correction; faite?: Corrigee; cadreConnu?: Cadre | null; refus?: string }>>(() => new Map());
+  const blobDe = useCallback((id: string) => prisesRef.current.find((p) => p.id === id)?.blob ?? null, []);
+  const corrigerPrise = useCallback(async (id: string, c: Correction) => {
+    const noter = (f: (avant: { faite?: Corrigee; cadreConnu?: Cadre | null }) => { enCours?: Correction; faite?: Corrigee; cadreConnu?: Cadre | null; refus?: string }) =>
+      setCorrections((m) => new Map(m).set(id, f(m.get(id) ?? {})));
+    noter(({ faite, cadreConnu }) => ({ faite, enCours: c, cadreConnu: cadreConnu ?? memoireRef.current.get(id)?.cadre }));
+    try {
+      const faite = await corriger(cible, id, c, blobDe(id));
+      noter(({ cadreConnu }) => ({ faite, cadreConnu: faite.cadre ?? cadreConnu }));
+    } catch (err) {
+      noter(({ faite, cadreConnu }) => ({ faite, cadreConnu, refus: messageDe(err) }));
+      throw err;
+    }
+  }, [cible, blobDe]);
+  const photoDe = useCallback((id: string) => photoComplete(id, blobDe(id)), [blobDe]);
+
   const elements = useMemo<ElementPellicule[]>(() => {
     const presentes = new Map(vues.map((v) => [v.id, v]));
     const deSession = new Set(prises.map((p) => p.id).filter(Boolean));
-    const liste: ElementPellicule[] = prises.map((p) => {
+    const liste: ElementPellicule[] = prises.flatMap((p) => {
       const souvenir = p.id ? memoire.get(p.id) : undefined;
       // Sortie de la file = arrivée dans le carnet.
       const vive = p.id ? presentes.get(p.id) : undefined;
+      // … sauf une capture refusée, qui n'en sort que si on l'a abandonnée.
+      if (!vive && souvenir?.vue.etat === "refusee") return [];
       const vue = vive ?? (souvenir ? { ...souvenir.vue, etat: "envoyee" as const } : undefined);
       const apercuUrl = p.id ? apercus.url(idContenuCapture(p.id)) : null;
       return {
@@ -178,8 +215,21 @@ export function AppareilVisite({ open, onClose, cible, titre }: {
       if (deSession.has(v.id)) continue;
       liste.push({ cle: v.id, prisLe: v.prisLe, etat: v.etat, vignette: v.apercuUrl, originalUrl: null, cadre: memoire.get(v.id)?.cadre, vue: v });
     }
-    return liste.sort((a, b) => a.prisLe - b.prisLe).slice(-40);
-  }, [prises, vues, memoire, apercus]);
+    // Notes et mémos arrivés dans le carnet : ils ne s'évanouissent pas non plus.
+    for (const [id, { vue }] of memoire) {
+      if (deSession.has(id) || presentes.has(id) || vue.etat !== "envoyee") continue;
+      liste.push({ cle: id, prisLe: vue.prisLe, etat: "envoyee", vignette: apercus.url(idContenuCapture(id)) ?? vue.apercuUrl, originalUrl: null, cadre: memoire.get(id)?.cadre, vue });
+    }
+    return liste.sort((a, b) => a.prisLe - b.prisLe).slice(-40).map((e) => {
+      const c = e.vue && corrections.get(e.vue.id);
+      const f = c?.faite;
+      if (!c) return { ...e, cadreConnu: e.cadre };
+      const base = { ...e, cadreConnu: c.cadreConnu ?? e.cadre, correction: c.enCours, refus: c.refus };
+      if (!f) return base;
+      const apercuUrl = f.thumbnailKey ? getImageUrl(f.thumbnailKey) : e.vue!.apercuUrl;
+      return { ...base, cadre: f.cadre, vignette: apercuUrl ?? e.vignette, vue: { ...e.vue!, nature: f.nature, texteHtml: f.html, apercuUrl } };
+    });
+  }, [prises, vues, memoire, apercus, corrections]);
 
   if (typeof document === "undefined") return null;
 
@@ -187,7 +237,11 @@ export function AppareilVisite({ open, onClose, cible, titre }: {
     <AlerteEchec
       echecs={echecs}
       onReessayer={() => reessayer(echecs)}
-      onRetirer={() => setPrises((l) => l.filter((p) => p.etat !== "echec"))}
+      onRetirer={(cles) => setPrises((l) => l.filter((p) => {
+        if (!cles.includes(p.cle) || p.etat !== "echec") return true;
+        if (p.originalUrl) URL.revokeObjectURL(p.originalUrl);
+        return false;
+      }))}
     />
   );
 
@@ -195,12 +249,14 @@ export function AppareilVisite({ open, onClose, cible, titre }: {
     <>
       {open && (
         <Ecran
-          onClose={onClose}
+          onClose={fermer}
           cible={cible}
           titre={titre}
           elements={elements}
           alerte={alerte}
           onPhoto={ajouter}
+          onCorriger={corrigerPrise}
+          photoDe={photoDe}
           onReessayer={(e) => {
             if (e.etat === "refusee" && e.vue) void relancerCapture(e.vue.id);
             else reessayer(prises.filter((p) => p.cle === e.cle));
@@ -217,15 +273,22 @@ export function AppareilVisite({ open, onClose, cible, titre }: {
 }
 
 /** Une photo qui n'est NULLE PART : la seule situation où l'on crie. */
-function AlerteEchec({ echecs, onReessayer, onRetirer }: { echecs: Prise[]; onReessayer: () => void; onRetirer: () => void }) {
+function AlerteEchec({ echecs, onReessayer, onRetirer }: { echecs: Prise[]; onReessayer: () => void; onRetirer: (cles: string[]) => void }) {
   const n = echecs.length;
   const fichiers = echecs.flatMap((p, i) => (p.blob ? [new File([p.blob], `visite-${p.prisLe}-${i}.jpg`, { type: p.blob.type || "image/jpeg" })] : []));
   const motifs = Array.from(new Set(echecs.map((p) => p.motif).filter(Boolean))).join(" ");
 
+  // Copies déposées dans les téléchargements : rien ne dit qu'elles y sont
+  // arrivées, c'est à l'utilisateur de le constater avant de retirer.
+  const [exportees, setExportees] = useState<string[]>([]);
+  const aVerifier = echecs.length > 0 && echecs.every((p) => exportees.includes(p.cle));
+
   const exporter = async () => {
+    // Une autre photo peut échouer pendant le partage : on ne retire que celles-ci.
+    const cles = echecs.filter((p) => p.blob).map((p) => p.cle);
     const nav = navigator as Navigator & { canShare?: (d: ShareData) => boolean };
     if (nav.canShare?.({ files: fichiers })) {
-      try { await nav.share({ files: fichiers }); onRetirer(); } catch { /* annulé : l'alerte reste */ }
+      try { await nav.share({ files: fichiers }); onRetirer(cles); } catch { /* annulé : l'alerte reste */ }
       return;
     }
     for (const f of fichiers) {
@@ -235,6 +298,7 @@ function AlerteEchec({ echecs, onReessayer, onRetirer }: { echecs: Prise[]; onRe
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
     }
+    setExportees(cles);
   };
 
   return (
@@ -243,12 +307,14 @@ function AlerteEchec({ echecs, onReessayer, onRetirer }: { echecs: Prise[]; onRe
         <AlertTriangle size={22} strokeWidth={2.2} className="flex-shrink-0 mt-0.5" />
         <div className="min-w-0">
           <p className="text-base font-semibold leading-snug">{n > 1 ? `${n} photos ne sont PAS enregistrées` : "Cette photo n'est PAS enregistrée"}</p>
-          <p className="text-sm leading-snug mt-1 text-white/95">{motifs} {fichiers.length > 0 && "Garde l'app ouverte tant que ce n'est pas réglé."}</p>
+          <p className="text-sm leading-snug mt-1 text-white/95">{aVerifier ? "Vérifie qu'elles sont bien dans tes téléchargements avant de les retirer d'ici." : <>{motifs} {fichiers.length > 0 && "Garde l'app ouverte tant que ce n'est pas réglé."}</>}</p>
         </div>
       </div>
       <div className="flex gap-2 mt-3">
         <button type="button" onClick={onReessayer} className="flex-1 h-12 rounded-full bg-white text-[#b42318] text-sm font-semibold">{fichiers.length > 0 ? "Réessayer" : "Compris"}</button>
-        {fichiers.length > 0 && (
+        {aVerifier ? (
+          <button type="button" onClick={() => onRetirer(exportees)} className="flex-1 h-12 rounded-full bg-black/25 text-white text-sm font-medium">C&apos;est exporté</button>
+        ) : fichiers.length > 0 && (
           <button type="button" onClick={exporter} className="flex-1 h-12 rounded-full bg-black/25 text-white text-sm font-medium flex items-center justify-center gap-2"><Share size={16} strokeWidth={2} /> Exporter</button>
         )}
       </div>
@@ -256,7 +322,7 @@ function AlerteEchec({ echecs, onReessayer, onRetirer }: { echecs: Prise[]; onRe
   );
 }
 
-function Ecran({ onClose, cible, titre, elements, alerte, onPhoto, onReessayer }: {
+function Ecran({ onClose, cible, titre, elements, alerte, onPhoto, onReessayer, onCorriger, photoDe }: {
   onClose: () => void;
   cible: Cible;
   titre?: string;
@@ -264,6 +330,8 @@ function Ecran({ onClose, cible, titre, elements, alerte, onPhoto, onReessayer }
   alerte: React.ReactNode;
   onPhoto: (photo: Blob | Promise<Blob>, mode: ModeCapture, prisLe: number, vignette: string | null) => void;
   onReessayer: (e: ElementPellicule) => void;
+  onCorriger: (id: string, c: Correction) => Promise<void>;
+  photoDe: (id: string) => Promise<Blob>;
 }) {
   const boiteRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -280,6 +348,7 @@ function Ecran({ onClose, cible, titre, elements, alerte, onPhoto, onReessayer }
   const { etat } = camera;
 
   useBackToClose(true, onClose);
+  useOccupe("appareil-photo");
   useDialogue(boiteRef, { actif: true, suspendu: memoOuvert, onEchap: onClose });
   useEcranAllume();
   useEffect(() => { preparerVision(); void Promise.resolve(preparerOcr()).catch(() => {}); }, []);
@@ -301,7 +370,12 @@ function Ecran({ onClose, cible, titre, elements, alerte, onPhoto, onReessayer }
   }, []);
   useEffect(() => () => window.clearTimeout(avisTimer.current), []);
   const messageMemo = bg?.error ?? null;
-  useEffect(() => { if (messageMemo) dire(messageMemo, 6000); }, [messageMemo, dire]);
+  const [memoLu, setMemoLu] = useState<string | null>(null);
+  useEffect(() => {
+    if (!messageMemo) return;
+    const t = window.setTimeout(() => setMemoLu(messageMemo), 6000);
+    return () => window.clearTimeout(t);
+  }, [messageMemo]);
 
   // La caméra tarde (iOS au retour d'arrière-plan) : on propose une issue au
   // lieu de laisser un écran noir muet.
@@ -371,6 +445,28 @@ function Ecran({ onClose, cible, titre, elements, alerte, onPhoto, onReessayer }
   };
 
   const element = regardee ? elements.find((e) => e.cle === regardee) ?? null : null;
+
+  // ── Corriger depuis la vignette ──
+  const demander = (e: ElementPellicule, c: Correction) => {
+    if (!e.vue) return;
+    // Coup d'œil refermé entre-temps : le viseur dit que rien n'a changé.
+    onCorriger(e.vue.id, c).catch((err) => { navigator.vibrate?.([60, 60, 60]); dire(messageDe(err), 5000); });
+  };
+  const [aRecadrer, setARecadrer] = useState<SourceRecadrage | null>(null);
+  const recadrer = (e: ElementPellicule) => {
+    const id = e.vue?.id;
+    if (!id) return;
+    const cadre = e.cadre ?? null;
+    setARecadrer({
+      charger: async () => {
+        const image = new Image();
+        image.src = URL.createObjectURL(await photoDe(id));
+        await image.decode();
+        return { image, cadre };
+      },
+      enregistrer: (c) => onCorriger(id, { vers: "oeuvre", cadre: c }),
+    });
+  };
   const couvert = !!element || noteOuverte || memoOuvert;
   const nonGardees = elements.filter((e) => e.etat === "echec").length;
   const enAttente = elements.filter((e) => e.etat !== "envoyee" && e.etat !== "echec" && e.etat !== "refusee").length;
@@ -387,7 +483,7 @@ function Ecran({ onClose, cible, titre, elements, alerte, onPhoto, onReessayer }
       tabIndex={-1}
       onKeyDown={(e) => { if (e.key === " " && e.target === boiteRef.current) { e.preventDefault(); if (!e.repeat) declencher(); } }}
       onContextMenu={(e) => e.preventDefault()}
-      className="fixed inset-0 z-[68] bg-black text-white outline-none select-none overflow-hidden overscroll-none touch-manipulation [-webkit-touch-callout:none] [-webkit-tap-highlight-color:transparent]"
+      className="fixed inset-0 z-[68] bg-black text-white outline-none select-none overflow-hidden overscroll-none touch-manipulation [-webkit-touch-callout:none] [-webkit-tap-highlight-color:transparent] [&_button:focus-visible]:outline-2! [&_button:focus-visible]:outline-[#7db4ff]!"
     >
       <div
         className="absolute inset-0 flex flex-col landscape:flex-row"
@@ -406,7 +502,8 @@ function Ecran({ onClose, cible, titre, elements, alerte, onPhoto, onReessayer }
             eclairRef={eclairRef}
             camera={camera}
             enPause={couvert || prisesEnCours > 0}
-            avis={avis}
+            avis={avis ?? (messageMemo !== memoLu ? messageMemo : null)}
+            contour={mode !== "texte"}
             traine={traine}
             onRepli={() => inputRef.current?.click()}
           />
@@ -444,6 +541,10 @@ function Ecran({ onClose, cible, titre, elements, alerte, onPhoto, onReessayer }
         </div>
       </div>
 
+      {/* Annonces : les états qui durent, pas le décompte de chaque photo. */}
+      <p role="status" className="sr-only">
+        {nonGardees > 0 ? "" : horsLigne ? "Hors ligne, tout est gardé sur l'appareil" : refusees > 0 ? "Des photos sont à revoir" : elements.length > 0 && enAttente === 0 ? "Tout est dans le carnet" : ""}
+      </p>
       <input ref={inputRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={onFichiers} />
 
       {element && (
@@ -452,9 +553,12 @@ function Ecran({ onClose, cible, titre, elements, alerte, onPhoto, onReessayer }
           element={element}
           horsLigne={horsLigne}
           onClose={() => setRegardee(null)}
+          onCorriger={(c) => demander(element, c)}
+          onRecadrer={() => recadrer(element)}
           onReessayer={element.etat === "echec" || element.etat === "refusee" ? () => { onReessayer(element); setRegardee(null); } : undefined}
         />
       )}
+      {aRecadrer && <RecadrageModal source={aRecadrer} onClose={() => setARecadrer(null)} onSaved={() => setARecadrer(null)} />}
       {noteOuverte && (
         <NoteRapide
           cleBrouillon={"visitId" in cible ? cible.visitId : cible.localVisitId}
@@ -479,7 +583,7 @@ function Entete({ titre, horsLigne, enAttente, nonGardees, refusees, total, clas
   return (
     <div className={cn("flex-shrink-0 min-h-12 landscape:min-h-14 px-4 py-1.5 flex flex-col items-center justify-center text-center", className)}>
       {titre && <p className="text-[13px] font-medium text-white/90 truncate max-w-full">{titre}</p>}
-      <p role="status" className="text-xs text-white/65 flex items-center gap-1.5 min-h-4">{etat}</p>
+      <p className="text-xs text-white/65 flex items-center gap-1.5 min-h-4">{etat}</p>
     </div>
   );
 }
@@ -514,11 +618,13 @@ function SelecteurMode({ mode, onChange }: { mode: ModeCapture; onChange: (m: Mo
   );
 }
 
-function Viseur({ videoRef, eclairRef, camera, enPause, avis, traine, onRepli }: {
+function Viseur({ videoRef, eclairRef, camera, enPause, contour, avis, traine, onRepli }: {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   eclairRef: React.RefObject<HTMLDivElement | null>;
   camera: ReturnType<typeof useCamera>;
   enPause: boolean;
+  /** En mode Texte la photo reste entière : montrer un cadre serait mentir. */
+  contour: boolean;
   avis: string | null;
   traine: boolean;
   onRepli: () => void;
@@ -543,7 +649,7 @@ function Viseur({ videoRef, eclairRef, camera, enPause, avis, traine, onRepli }:
   }, [zone, dimensions]);
 
   const polyRef = useRef<SVGGElement>(null);
-  const trouve = useContour(videoRef, polyRef, etat === "prete" && !enPause);
+  const trouve = useContour(videoRef, polyRef, etat === "prete" && !enPause && contour);
 
   // ── Gestes : pincer = zoom, toucher = mise au point ──
   const doigts = useRef(new Map<number, { x: number; y: number }>());
@@ -594,7 +700,7 @@ function Viseur({ videoRef, eclairRef, camera, enPause, avis, traine, onRepli }:
         onPointerLeave={surLache}
       >
         <video ref={videoRef} playsInline muted autoPlay disablePictureInPicture aria-hidden className={cn("absolute inset-0 w-full h-full object-contain transition-opacity duration-200", etat === "prete" ? "opacity-100" : "opacity-0")} />
-        <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden className={cn("absolute inset-0 w-full h-full pointer-events-none transition-opacity duration-200", trouve && etat === "prete" ? "opacity-100" : "opacity-0")}>
+        <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden className={cn("absolute inset-0 w-full h-full pointer-events-none transition-opacity duration-150", trouve && etat === "prete" ? "opacity-100" : "opacity-0")}>
           <g ref={polyRef} fill="none" strokeLinejoin="round">
             <polygon stroke="rgba(0,0,0,0.6)" strokeWidth={6} vectorEffect="non-scaling-stroke" />
             {/* Jaune : ni le blanc des murs, ni la plupart des toiles. */}
@@ -608,6 +714,7 @@ function Viseur({ videoRef, eclairRef, camera, enPause, avis, traine, onRepli }:
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 px-8 text-center">
             <Loader2 size={24} className="animate-spin text-white/60" />
             <p role="status" className="text-sm text-white/70">{traine ? "L'appareil photo tarde à répondre." : "Ouverture de l'appareil photo…"}</p>
+            {!traine && <p className="text-xs text-white/65 leading-relaxed max-w-[17rem]">Si le téléphone demande l&apos;accès à l&apos;appareil photo, autorise-le.</p>}
             {traine && (
               <div className="flex flex-wrap justify-center gap-2">
                 <button type="button" onClick={() => { void camera.reouvrir(); }} className="h-11 px-5 rounded-full bg-white text-black text-sm font-medium">Relancer</button>
@@ -631,7 +738,7 @@ function Viseur({ videoRef, eclairRef, camera, enPause, avis, traine, onRepli }:
         {etat === "prete" && (
           <div className="absolute inset-x-0 bottom-0 p-2.5 flex items-end justify-center pointer-events-none">
             {x2 && (
-              <div role="group" aria-label="Zoom" className="pointer-events-auto flex rounded-full bg-black/55 backdrop-blur-sm" onPointerDown={(e) => e.stopPropagation()}>
+              <div role="group" aria-label="Zoom" className="pointer-events-auto flex rounded-full bg-black/65 backdrop-blur-sm" onPointerDown={(e) => e.stopPropagation()}>
                 {[1, 2].map((z) => {
                   const actif = z === 2 ? zoom >= 1.5 : zoom < 1.5;
                   return (
@@ -652,7 +759,7 @@ function Viseur({ videoRef, eclairRef, camera, enPause, avis, traine, onRepli }:
                 title={camera.torche ? "Éteindre la lampe" : "Allumer la lampe"}
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={() => { void camera.setTorche(!camera.torche); }}
-                className={cn("pointer-events-auto absolute right-2.5 bottom-2.5 w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-sm", camera.torche ? "bg-white text-black" : "bg-black/55 text-white")}
+                className={cn("pointer-events-auto absolute right-2.5 bottom-2.5 w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-sm", camera.torche ? "bg-white text-black" : "bg-black/65 text-white")}
               >
                 {camera.torche ? <Flashlight size={18} strokeWidth={2} /> : <FlashlightOff size={18} strokeWidth={2} />}
               </button>
@@ -667,11 +774,19 @@ function Viseur({ videoRef, eclairRef, camera, enPause, avis, traine, onRepli }:
   );
 }
 
+/** Au-delà (fraction de l'image), ce n'est plus le même cadre qui bouge. */
+const SAUT = 0.04;
+const FONDU_MS = 150;
+
 /**
  * Contour de l'œuvre en direct. La cadence s'adapte : ~4 images/s, moins si
  * l'appareil peine (jamais plus d'un tiers du temps en calcul), rien pendant
- * une prise ou quand l'app est cachée. Le tracé glisse vers sa cible hors de
- * React — aucun rendu à chaque image.
+ * une prise ou quand l'app est cachée. Hors de React — aucun rendu par image.
+ *
+ * Il ne montre que des cadres réellement DÉTECTÉS : un petit écart se rattrape
+ * en glissant, mais un saut fait s'effacer le contour puis réapparaître au bon
+ * endroit — jamais de cadre intermédiaire, qui n'existe pas. Et dès que la
+ * détection se perd, il s'efface plutôt que de rester sur du vide.
  */
 function useContour(videoRef: React.RefObject<HTMLVideoElement | null>, groupe: React.RefObject<SVGGElement | null>, actif: boolean): boolean {
   const [trouve, setTrouve] = useState(false);
@@ -682,6 +797,13 @@ function useContour(videoRef: React.RefObject<HTMLVideoElement | null>, groupe: 
     let minuteur = 0, raf = 0;
     let affiche: number[] | null = null;
     let cible: number[] | null = null;
+    let visible = false;
+    let cacheLe = -Infinity;
+    const montrer = (v: boolean) => {
+      if (visible && !v) cacheLe = performance.now();
+      visible = v;
+      setTrouve(v);
+    };
     const stabilisateur = new StabilisateurCadre();
     const canvas = document.createElement("canvas");
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -709,12 +831,15 @@ function useContour(videoRef: React.RefObject<HTMLVideoElement | null>, groupe: 
           const r = await detecterCadreVideo(ctx.getImageData(0, 0, w, h));
           if (!vivant) return;
           const c: Cadre | null = stabilisateur.ajouter(r.cadre);
-          if (c) {
-            if (!cible) affiche = null;
-            cible = c.flatMap((p) => [p.x, p.y]);
+          const vu = c && stabilisateur.stabilite >= 0.55 ? c.flatMap((p) => [p.x, p.y]) : null;
+          if (!vu) montrer(false);
+          else if (visible && cible && vu.some((n, i) => Math.abs(n - cible![i]) > SAUT)) montrer(false);
+          else if (visible || performance.now() - cacheLe > FONDU_MS) {
+            if (!visible) affiche = null; // réapparaît en place, sans glisser
+            cible = vu;
             if (!raf) raf = requestAnimationFrame(tracer);
-          } else cible = null;
-          setTrouve(!!c);
+            montrer(true);
+          }
         } catch { /* une image manquée n'a pas d'importance */ }
       }
       if (!vivant) return;

@@ -11,6 +11,16 @@ export interface EtatStockage {
   persistant: boolean;
   /** Bientôt plus de place pour de nouvelles photos. */
   presquePlein: boolean;
+  /** Une écriture vient d'être refusée faute de place. */
+  plein?: boolean;
+}
+
+let plein = false;
+const abonnesPlein = new Set<() => void>();
+export function signalerPlein(v: boolean): void {
+  if (v === plein) return;
+  plein = v;
+  abonnesPlein.forEach((f) => f());
 }
 
 const RESERVE = 150 * 1048576; // ~100 photos
@@ -29,16 +39,17 @@ export async function demanderPersistance(): Promise<void> {
 export async function etatStockage(): Promise<EtatStockage | null> {
   try {
     const e = await navigator.storage?.estimate?.();
-    if (!e) return null;
+    if (!e) return plein ? { usage: 0, quota: 0, persistant: false, presquePlein: true, plein } : null;
     const usage = e.usage ?? 0;
     const quota = e.quota ?? 0;
     return {
       usage, quota,
       persistant: (await navigator.storage.persisted?.()) ?? false,
-      presquePlein: estPresquePlein(usage, quota),
+      presquePlein: plein || estPresquePlein(usage, quota),
+      plein,
     };
   } catch {
-    return null;
+    return plein ? { usage: 0, quota: 0, persistant: false, presquePlein: true, plein } : null;
   }
 }
 
@@ -49,7 +60,8 @@ export function useStockage(): EtatStockage | null {
     const lire = () => { void etatStockage().then((e) => { if (vivant) setEtat(e); }); };
     lire();
     const iv = setInterval(lire, 60_000);
-    return () => { vivant = false; clearInterval(iv); };
+    abonnesPlein.add(lire);
+    return () => { vivant = false; clearInterval(iv); abonnesPlein.delete(lire); };
   }, []);
   return etat;
 }

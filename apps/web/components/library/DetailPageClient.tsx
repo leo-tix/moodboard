@@ -432,7 +432,7 @@ export function DetailPageClient({ data, onClose, isModal }: Props) {
             onClick={() => setRecadrage(true)}
             title="Recadrer l'image (r)"
             aria-label="Recadrer l'image"
-            className="flex items-center gap-1 h-9 px-2 sm:h-6 sm:px-1.5 rounded transition-colors flex-shrink-0 text-xs sm:text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
+            className="flex items-center justify-center gap-1 h-9 px-2 pointer-coarse:h-11 pointer-coarse:min-w-11 pointer-coarse:-my-1 sm:h-6 sm:px-1.5 rounded transition-colors flex-shrink-0 text-xs sm:text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
           >
             <span className="sm:hidden flex"><Crop size={14} strokeWidth={1.75} /></span>
             <span className="hidden sm:inline-flex items-center gap-1"><Crop size={12} strokeWidth={1.75} /> Recadrer</span>

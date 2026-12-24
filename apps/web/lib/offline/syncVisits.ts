@@ -36,10 +36,12 @@ import {
 } from "./localVisits";
 import { serverReachable } from "./useServerReachable";
 import {
-  chacunSonTour, delaiEnvoi, estRefusDefinitif, estSessionExpiree, fetchAvecDelai, HttpError, lireReponse as jsonOrThrow, OCCUPE, sousVerrou,
+  chacunSonTour, delaiEnvoi, estRefusDefinitif, estSessionExpiree, fetchAvecDelai, HttpError, lireReponse as jsonOrThrow, MESSAGE_SESSION, OCCUPE,
+  POIDS_MAX, POIDS_PHOTO_MAX, sousVerrou, verifierPoids,
 } from "./http";
 import { ANALYSE_LOCALE_EVENT } from "./analyses";
 import { dater } from "./apercus";
+import { compteVerifie, estA } from "./compte";
 import { envoyerCapture } from "./envoiCapture";
 import { lireFichier } from "./fichiers";
 import { fondreDisposition, insererParPrisLe } from "./ordre";
@@ -59,6 +61,20 @@ export interface SyncResult {
  *  autres. */
 class BlocIrrecuperable extends Error {}
 
+/** La session est-elle bien celle du propriétaire ? Redemandé au serveur. */
+async function aMoiEncore(proprietaire?: string): Promise<boolean> {
+  const s = await compteVerifie({ frais: true });
+  return s.etat === "ok" && estA({ proprietaire }, s.id);
+}
+
+/** Lève tant que la session n'est pas celle du propriétaire. */
+async function exigerCompte(proprietaire?: string): Promise<void> {
+  const s = await compteVerifie();
+  if (s.etat === "aucune") throw new HttpError(MESSAGE_SESSION, 401);
+  if (s.etat === "inconnue") throw new Error("Connexion interrompue — l'envoi reprendra tout seul.");
+  if (!estA({ proprietaire }, s.id)) throw new HttpError("Cette visite appartient à un autre compte. Elle partira quand il se reconnectera.", 401);
+}
+
 /** Écriture de la synchro : ciblée, sans toucher à la révision utilisateur. */
 const ecrire = (localId: string, mutate: (v: LocalVisit) => void | boolean) =>
   updateLocalVisit(localId, mutate, { parUtilisateur: false });
@@ -76,10 +92,12 @@ const trouver = (v: LocalVisit, blockId: string) => v.blocks.find((b) => b.local
  *
  * `null` = on ne sait pas (réseau) : dans le doute on ne touche à rien.
  */
-async function visiteEncoreLa(serverId: string): Promise<boolean | null> {
+async function visiteEncoreLa(serverId: string, proprietaire?: string): Promise<boolean | null> {
   try {
     const res = await fetchAvecDelai(`/api/visits/${serverId}/layout`, {}, 15_000);
-    if (res.status === 404) return false;
+    // Connecté avec un AUTRE compte, la visite est tout aussi introuvable : la
+    // croire supprimée la recréerait chez lui.
+    if (res.status === 404) return (await aMoiEncore(proprietaire)) ? false : null;
     if (res.ok) return true;
     return null;                       // 401, 500… : indécidable
   } catch {
@@ -158,7 +176,8 @@ const SOUS_ROUTE: Partial<Record<string, string>> = {
 };
 
 function fichierOuErreur(block: LocalBlock): Blob {
-  if (!block.blob) throw new BlocIrrecuperable("Fichier introuvable sur l'appareil — impossible de l'envoyer.");
+  if (!block.blob?.size) throw new BlocIrrecuperable("Fichier introuvable sur l'appareil — impossible de l'envoyer.");
+  verifierPoids(block.blob, block.type === "photo" ? POIDS_PHOTO_MAX : POIDS_MAX);
   return block.blob;
 }
 
@@ -239,9 +258,10 @@ async function envoyerBlocCapture(visitServerId: string, block: LocalBlock, titr
     if (block.type !== "note") throw new BlocIrrecuperable("Fichier introuvable sur l'appareil — impossible de l'envoyer.");
     return (await envoyerCapture(visitServerId, { captureId, prisLe, nature: "note", html: block.content ?? "" }, { placer: false })).id;
   }
-  if (!fiche.analyse) throw new PasEncore();
+  if (!fiche.analyse || !fiche.prete || fiche.correction) throw new PasEncore();
   const fichier = await lireFichier(captureId);
   if (!fichier) throw new BlocIrrecuperable("Fichier introuvable sur l'appareil — impossible de l'envoyer.");
+  verifierPoids(fichier, POIDS_PHOTO_MAX);
   const texte = block.type === "note" ? fiche.analyse.texte : undefined;
   const legende = typeof block.payload?.title === "string" ? block.payload.title.trim() : "";
   const r = await envoyerCapture(visitServerId, {
@@ -402,6 +422,11 @@ async function traiterBloc(localId: string, visitServerId: string, blockId: stri
 
   if (!b.serverId) {
     let serverId: string;
+    if (parCapture(b)) {
+      // Avant de noter un envoi : tant que rien n'est parti, la photo se corrige.
+      const f = await lireFiche(b.captureId!);
+      if (f && (!f.analyse || !f.prete || f.correction)) throw new PasEncore();
+    }
     if (b.captureId && b.revTentee === undefined) {
       await ecrire(localId, (x) => {
         const blk = trouver(x, blockId);
@@ -595,7 +620,11 @@ async function fondreEtEnvoyer(visitServerId: string, visit: LocalVisit): Promis
   const res = await fetchAvecDelai(`/api/visits/${visitServerId}/layout`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ layout: finale }),
+    body: JSON.stringify({
+      layout: finale,
+      // Un intertitre ajouté ailleurs entre notre lecture et cet envoi reste.
+      separateursConnus: [...existante, ...finale].filter((t) => t.type === "separator").map((t) => t.id),
+    }),
   });
   await jsonOrThrow(res, "Mise en page du carnet");
 }
@@ -625,14 +654,18 @@ async function syncSousVerrou(localId: string, relancerRefus: boolean): Promise<
   const revDepart = depart.rev ?? 0;
   const titre = depart.exhibition?.trim() || depart.place;
 
+  // Réseau tombé entre-temps : rien n'est tenté, ce n'est pas un échec.
+  if ((await compteVerifie()).etat === "inconnue") return { ok: false, occupe: true, error: "Pas de connexion." };
+
   await ecrire(localId, (v) => { v.syncState = "syncing"; v.lastError = undefined; });
 
   try {
+    await exigerCompte(depart.proprietaire);
     // Visite déjà synchronisée : vérifier qu'elle EXISTE toujours avant de lui
     // envoyer quoi que ce soit. Sinon on retape indéfiniment sur un identifiant
     // mort et rien ne repart jamais.
     let perdus = 0;
-    if (depart.serverId && (await visiteEncoreLa(depart.serverId)) === false) {
+    if (depart.serverId && (await visiteEncoreLa(depart.serverId, depart.proprietaire)) === false) {
       await ecrire(localId, (v) => { perdus = oublierLeServeur(v); });
     }
 
@@ -657,6 +690,7 @@ async function syncSousVerrou(localId: string, relancerRefus: boolean): Promise<
       if (aTraiter.length === 0) break;
       for (const b of aTraiter) {
         try {
+          await exigerCompte(depart.proprietaire);
           await traiterBloc(localId, serverId, b.localId, titre);
         } catch (err) {
           if (err instanceof PasEncore) { refusesIci.add(b.localId); continue; }
@@ -673,7 +707,7 @@ async function syncSousVerrou(localId: string, relancerRefus: boolean): Promise<
           // 404 : soit le bloc, soit la VISITE a disparu. Dans le second cas
           // tous les blocs seraient marqués refusés à tort — on arrête, la
           // prochaine synchro recréera la visite (cf. `visiteEncoreLa`).
-          if (err instanceof HttpError && err.status === 404 && (await visiteEncoreLa(serverId)) !== true) {
+          if (err instanceof HttpError && err.status === 404 && (await visiteEncoreLa(serverId, depart.proprietaire)) !== true) {
             throw err;
           }
           refusesIci.add(b.localId);

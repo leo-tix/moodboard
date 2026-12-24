@@ -14,9 +14,13 @@
 // et l'image vivent dans la file de captures (`captureId`), qui l'analyse. Le
 // bloc n'en porte que la place et, si c'était un texte, le texte lu.
 
-import { dansTransaction, openDb, STORE_CAPTURES, STORE_FICHIERS, STORE_VISITS } from "./db";
+import { estAMoi, signature } from "./compte";
+import { dansTransaction, openDb, STORE_CAPTURES, STORE_FICHIERS, STORE_VISITS, withStore } from "./db";
+import { oublierFichier } from "./fichiers";
 import { estQuotaDepasse, MESSAGE_STOCKAGE_PLEIN } from "./http";
+import { idMemo, libererMemo } from "./memos";
 import { notifierFile } from "./outbox";
+import { avecPlace, Report } from "./place";
 import { ecouter, signaler } from "./signal";
 import type { JournalTileType } from "@/lib/visits/bentoSpans";
 
@@ -132,6 +136,8 @@ export interface LocalVisit {
    *  savoir si l'utilisateur a modifié quelque chose pendant qu'elle tournait,
    *  auquel cas la visite ne doit PAS être déclarée « synchronisée ». */
   rev?: number;
+  /** Compte auquel appartient la visite (lib/offline/compte.ts). */
+  proprietaire?: string;
 }
 
 export const LOCAL_VISITS_EVENT = "moodboard-local-visits";
@@ -149,6 +155,7 @@ export function newLocalId(prefix = "loc"): string {
   return `${prefix}_${crypto.randomUUID()}`;
 }
 
+/** Visites du compte courant. */
 export async function listLocalVisits(): Promise<LocalVisit[]> {
   const db = await openDb();
   try {
@@ -158,39 +165,22 @@ export async function listLocalVisits(): Promise<LocalVisit[]> {
       req.onsuccess = () => resolve((req.result as LocalVisit[]) ?? []);
       req.onerror = () => reject(req.error);
     });
-    return rows.sort((a, b) => b.createdAt - a.createdAt);
+    return rows
+      .map((v) => reports.appliquer(v.localId, v))
+      .filter(estAMoi)
+      .sort((a, b) => b.createdAt - a.createdAt);
   } finally {
     db.close();
   }
 }
 
 export async function getLocalVisit(localId: string): Promise<LocalVisit | null> {
-  const db = await openDb();
-  try {
-    return await new Promise<LocalVisit | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_VISITS, "readonly");
-      const req = tx.objectStore(STORE_VISITS).get(localId);
-      req.onsuccess = () => resolve((req.result as LocalVisit) ?? null);
-      req.onerror = () => reject(req.error);
-    });
-  } finally {
-    db.close();
-  }
+  const v = await withStore<LocalVisit | undefined>(STORE_VISITS, "readonly", (s) => s.get(localId));
+  return v ? reports.appliquer(localId, v) : null;
 }
 
 export async function putLocalVisit(visit: LocalVisit): Promise<void> {
-  const db = await openDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_VISITS, "readwrite");
-      tx.objectStore(STORE_VISITS).put(visit);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
-    });
-  } finally {
-    db.close();
-  }
+  await avecPlace(() => withStore(STORE_VISITS, "readwrite", (s) => s.put(visit)));
   notify();
 }
 
@@ -217,35 +207,38 @@ export async function updateLocalVisit(
   mutate: (v: LocalVisit) => void | boolean,
   { parUtilisateur = true }: { parUtilisateur?: boolean } = {},
 ): Promise<LocalVisit | null> {
-  const db = await openDb();
-  let resultat: LocalVisit | null = null;
+  const ecrire = () => dansTransaction<LocalVisit>([STORE_VISITS], "readwrite", (tx, rendre) => {
+    const store = tx.objectStore(STORE_VISITS);
+    const req = store.get(localId);
+    req.onsuccess = () => {
+      const visit = req.result as LocalVisit | undefined;
+      if (!visit) return;
+      if (mutate(reports.appliquer(localId, visit)) === false) return;
+      if (parUtilisateur) {
+        visit.updatedAt = Date.now();
+        visit.rev = (visit.rev ?? 0) + 1;
+        if (visit.syncState !== "syncing") visit.syncState = "local";
+      }
+      store.put(visit);
+      rendre(visit);
+    };
+  });
+  let resultat: LocalVisit | null;
   try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_VISITS, "readwrite");
-      const store = tx.objectStore(STORE_VISITS);
-      const req = store.get(localId);
-      req.onsuccess = () => {
-        const visit = (req.result as LocalVisit | undefined) ?? null;
-        if (!visit) return;
-        if (mutate(visit) === false) return;
-        if (parUtilisateur) {
-          visit.updatedAt = Date.now();
-          visit.rev = (visit.rev ?? 0) + 1;
-          if (visit.syncState !== "syncing") visit.syncState = "local";
-        }
-        store.put(visit);
-        resultat = visit;
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
-    });
-  } finally {
-    db.close();
+    resultat = (await avecPlace(ecrire)) ?? null;
+    if (resultat) reports.solder(localId);
+  } catch (err) {
+    // Appareil plein : la synchro continue de mémoire, ses envois libéreront la
+    // place. Une modification de l'utilisateur, elle, doit échouer franchement.
+    if (parUtilisateur || !estQuotaDepasse(err) || !(await getLocalVisit(localId))) throw err;
+    reports.retenir(localId, mutate);
+    resultat = await getLocalVisit(localId);
   }
   if (resultat) notify();
   return resultat;
 }
+
+const reports = new Report<LocalVisit>();
 
 /** Marque un bloc comme modifié par l'utilisateur. */
 function toucherBloc(b: LocalBlock) {
@@ -257,17 +250,8 @@ function toucherBloc(b: LocalBlock) {
 }
 
 export async function deleteLocalVisit(localId: string): Promise<void> {
-  const db = await openDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_VISITS, "readwrite");
-      tx.objectStore(STORE_VISITS).delete(localId);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } finally {
-    db.close();
-  }
+  await withStore(STORE_VISITS, "readwrite", (s) => { s.delete(localId); });
+  reports.solder(localId);
   notify();
 }
 
@@ -293,6 +277,7 @@ export async function createLocalVisit(input: {
     createdAt: now,
     updatedAt: now,
     syncState: "local",
+    ...signature(),
   };
   await putLocalVisit(visit);
   return visit;
@@ -309,22 +294,27 @@ export async function appendLocalBlock(
   localId: string,
   block: Omit<LocalBlock, "localId" | "createdAt">,
 ): Promise<LocalVisit | null> {
+  const dictee = block.type === "memo" && block.blob ? block.blob : null;
+  const captureId = block.captureId ?? (dictee && idMemo(dictee)) ?? crypto.randomUUID();
   try {
     // Toute visite qui reçoit un bloc redevient « à synchroniser » — y compris
     // une visite DÉJÀ synchronisée : on continue de capturer dedans après son
     // départ, ce qui est le cas d'usage réel en visite. Son `serverId` est
     // conservé, donc la synchro n'en recréera pas une seconde : elle se contente
     // d'envoyer les nouveaux blocs et de les AJOUTER à la disposition existante.
-    return await updateLocalVisit(localId, (visit) => {
+    const maj = await updateLocalVisit(localId, (visit) => {
       const createdAt = Date.now();
+      if (dictee && visit.blocks.some((b) => b.captureId === captureId)) return; // déjà rangé
       visit.blocks.push({
         ...block,
-        ...(block.type === "note" || block.type === "memo" ? { captureId: block.captureId ?? crypto.randomUUID() } : {}),
+        ...(block.type === "note" || block.type === "memo" ? { captureId } : {}),
         prisLe: block.prisLe ?? createdAt,
         localId: newLocalId("blk"),
         createdAt,
       });
     });
+    if (maj && dictee) void libererMemo(dictee);
+    return maj;
   } catch (err) {
     if (estQuotaDepasse(err)) throw new Error(MESSAGE_STOCKAGE_PLEIN);
     throw err;
@@ -424,6 +414,7 @@ export async function removeLocalBlock(localId: string, blockLocalId: string): P
 /** Retire une capture de la file : confirmée par le serveur, ou supprimée par
  *  l'utilisateur. */
 export async function libererCapture(captureId: string): Promise<void> {
+  oublierFichier(captureId);
   await dansTransaction([STORE_CAPTURES, STORE_FICHIERS], "readwrite", (tx) => {
     tx.objectStore(STORE_CAPTURES).delete(captureId);
     tx.objectStore(STORE_FICHIERS).delete(captureId);

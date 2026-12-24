@@ -62,11 +62,20 @@ export interface OutboxItem {
   /** Résultat de l'analyse ; absent = pas encore faite. */
   analyse?: AnalyseCapture;
   apercuPret?: boolean;
-  /** Image déjà réduite au format d'envoi. */
+  /** Image déjà réduite au format d'envoi — APRÈS l'analyse, qui lit mieux
+   *  l'original. */
   prete?: boolean;
   /** Essais de chaque étape, comptés AVANT de la commencer : une étape qui
-   *  fait tuer l'application (mémoire) n'est pas retentée sans fin. */
-  essais?: { apercu?: number; reduction?: number; analyse?: number };
+   *  fait tuer l'application (mémoire) n'est pas retentée sans fin.
+   *  `analyseReduite` : seconde chance, sur l'image réduite. */
+  essais?: { apercu?: number; reduction?: number; analyse?: number; analyseReduite?: number; correction?: number };
+  /** Correction demandée par l'utilisateur, pas encore appliquée : la capture ne
+   *  part pas sans elle. Écrite ici pour survivre à une app tuée. */
+  correction?: Correction & { id: string };
+  /** Issue de la dernière correction. `echec` : rien n'a changé. */
+  corrigee?: { id: string; echec?: "sans-texte" | "panne" };
+  /** Compte auquel appartient la capture (lib/offline/compte.ts). */
+  proprietaire?: string;
   /** Un envoi a été tenté : le serveur l'a peut-être reçu sans qu'on le sache.
    *  Garde le texte d'alors, pour repérer une correction faite depuis. */
   tente?: { html?: string };
@@ -88,11 +97,11 @@ export interface OutboxItem {
 /** Entrée de mise en file : tout sauf les champs gérés en interne. */
 export type OutboxInput = Omit<
   OutboxItem,
-  "id" | "createdAt" | "attempts" | "retries" | "nextAttemptAt" | "lastError"
+  "id" | "createdAt" | "attempts" | "proprietaire" | "retries" | "nextAttemptAt" | "lastError"
 >;
 
 import type { BentoTile } from "@/lib/visits/bentoTypes";
-import { idContenuCapture, type AnalyseCapture, type ModeCapture } from "@/lib/capture/types";
+import { idContenuCapture, type AnalyseCapture, type Correction, type ModeCapture } from "@/lib/capture/types";
 
 // L'ouverture de la base est factorisée dans ./db : le mode hors ligne y ajoute
 // un second magasin (`visits`), et deux modules qui ouvriraient IndexedDB avec
@@ -106,14 +115,21 @@ import {
   fetchAvecDelai,
   HttpError,
   lireReponse,
+  MESSAGE_SESSION,
   MESSAGE_STOCKAGE_PLEIN,
   OCCUPE,
+  POIDS_MAX,
+  POIDS_PHOTO_MAX,
   sousVerrou,
+  verifierPoids,
 } from "./http";
 import { dater, supprimerApercu } from "./apercus";
+import { compteVerifie, estA, estAMoi, signature } from "./compte";
 import { envoyerCapture } from "./envoiCapture";
-import { lireFichier } from "./fichiers";
+import { lireFichier, lisible, oublierFichier } from "./fichiers";
+import { idMemo, libererMemo } from "./memos";
 import { enregistrerModif, flushModifs } from "./modifs";
+import { avecPlace, Report } from "./place";
 import { ecouter, signaler } from "./signal";
 import { serverReachable } from "./useServerReachable";
 
@@ -125,28 +141,46 @@ export const OUTBOX_SYNCED_EVENT = "moodboard-outbox-synced";
  * mêmes fiches ; réécrire une copie lue plus tôt effacerait le travail de
  * l'autre — et ferait revenir une capture abandonnée entre-temps. `null` si la
  * fiche n'existe plus.
+ *
+ * Appareil plein : le changement est retenu en mémoire et le travail continue —
+ * l'envoi, lui, libérera de la place. Sauf `durable` : texte de l'utilisateur,
+ * qu'on ne prétend pas avoir gardé.
  */
 export async function majFiche(
   id: string,
   mutate: (i: OutboxItem) => void,
-  { liberer = false }: { liberer?: boolean } = {},
+  { liberer = false, durable = false }: { liberer?: boolean; durable?: boolean } = {},
 ): Promise<OutboxItem | null> {
-  const r = await dansTransaction<OutboxItem>([STORE, STORE_FICHIERS], "readwrite", (tx, rendre) => {
+  const ecrire = () => dansTransaction<OutboxItem>([STORE, STORE_FICHIERS], "readwrite", (tx, rendre) => {
     const s = tx.objectStore(STORE);
     const req = s.get(id);
     req.onsuccess = () => {
       const item = req.result as OutboxItem | undefined;
       if (!item) return;
-      mutate(item);
+      mutate(reports.appliquer(id, item));
       s.put(item);
       if (liberer) tx.objectStore(STORE_FICHIERS).delete(id);
       rendre(item);
     };
   });
-  return r ?? null;
+  try {
+    const r = await avecPlace(ecrire);
+    reports.solder(id);
+    if (liberer) oublierFichier(id);
+    return r ?? null;
+  } catch (err) {
+    if (durable && estQuotaDepasse(err)) throw new Error(MESSAGE_STOCKAGE_PLEIN);
+    if (!estQuotaDepasse(err)) throw err;
+    if (await lireFiche(id)) reports.retenir(id, mutate);
+    return lireFiche(id);
+  }
 }
 
+const reports = new Report<OutboxItem>();
+
 async function deleteItem(id: string): Promise<void> {
+  oublierFichier(id);
+  reports.solder(id);
   await dansTransaction([STORE, STORE_FICHIERS], "readwrite", (tx) => {
     tx.objectStore(STORE).delete(id);
     tx.objectStore(STORE_FICHIERS).delete(id);
@@ -158,16 +192,18 @@ export const parPrise = (a: OutboxItem, b: OutboxItem) =>
   (a.prisLe ?? a.createdAt) - (b.prisLe ?? b.createdAt) || a.createdAt - b.createdAt;
 
 async function getAllItems(): Promise<OutboxItem[]> {
-  return (await toutLire<OutboxItem>(STORE)).sort(parPrise);
+  return (await toutLire<OutboxItem>(STORE)).map((i) => reports.appliquer(i.id, i)).sort(parPrise);
 }
 
-/** Toutes les fiches de captures et mémos, envoyées comprises. */
+/** Toutes les fiches de captures et mémos, envoyées comprises — de tous les
+ *  comptes : à filtrer (`estAMoi`) avant d'afficher. */
 export async function listerFiches(): Promise<OutboxItem[]> {
   return getAllItems();
 }
 
 export async function lireFiche(id: string): Promise<OutboxItem | null> {
-  return (await withStore<OutboxItem | undefined>(STORE, "readonly", (s) => s.get(id))) ?? null;
+  const i = await withStore<OutboxItem | undefined>(STORE, "readonly", (s) => s.get(id));
+  return i ? reports.appliquer(id, i) : null;
 }
 
 // ── Abonnement (les vues React se re-rendent quand la file change) ──
@@ -186,7 +222,10 @@ export const instantUnique = () => (dernierInstant = Math.max(Date.now(), dernie
  * cas où la capture n'existe plus nulle part (audit 2026-12-08).
  */
 export async function enqueueCapture(input: OutboxInput): Promise<OutboxItem> {
-  const id = input.captureId ?? crypto.randomUUID();
+  // Un mémo garde l'identifiant de sa dictée : la copie qu'en a l'appareil et
+  // lui ne font qu'un (lib/offline/memos.ts).
+  const dictee = input.kind === "memo" && input.blob ? input.blob : null;
+  const id = input.captureId ?? (dictee && idMemo(dictee)) ?? crypto.randomUUID();
   const createdAt = instantUnique();
   const item: OutboxItem = {
     ...input,
@@ -195,13 +234,15 @@ export async function enqueueCapture(input: OutboxInput): Promise<OutboxItem> {
     id,
     createdAt,
     attempts: 0,
+    ...signature(),
   };
   try {
-    await withStore(STORE, "readwrite", (s) => s.put(item));
+    await avecPlace(() => withStore(STORE, "readwrite", (s) => s.put(item)));
   } catch (err) {
     if (estQuotaDepasse(err)) throw new Error(MESSAGE_STOCKAGE_PLEIN);
     throw err;
   }
+  if (dictee) void libererMemo(dictee);
   notify();
   // Tenter tout de suite (échec ponctuel plutôt que hors ligne franc) — la
   // sonde de `flushOutbox` décide ; sinon le prochain déclencheur (online /
@@ -214,11 +255,11 @@ export async function enqueueCapture(input: OutboxInput): Promise<OutboxItem> {
  *  créée hors ligne partent avec elle). */
 const enAttente = (i: OutboxItem) => !i.envoyeLe && !i.localVisitId;
 
-/** Prêt à partir : une photo de visite doit d'abord être analysée. */
-const envoyable = (i: OutboxItem) => enAttente(i) && (i.kind !== "capture" || !!i.note || !!i.analyse);
+/** Prêt à partir : une photo de visite doit d'abord être analysée, puis réduite. */
+const envoyable = (i: OutboxItem) => enAttente(i) && (i.kind !== "capture" || !!i.note || (!!i.analyse && !!i.prete && !i.correction));
 
 export async function listPending(visitId?: string): Promise<OutboxItem[]> {
-  const items = (await getAllItems()).filter(enAttente);
+  const items = (await getAllItems()).filter((i) => enAttente(i) && estAMoi(i));
   return visitId ? items.filter((i) => i.visitId === visitId) : items;
 }
 
@@ -244,6 +285,7 @@ async function syncItem(item: OutboxItem): Promise<Envoyee> {
   if (item.kind === "capture") {
     const fichier = item.note ? undefined : (await lireFichier(item.id)) ?? undefined;
     if (!item.note && !fichier) throw fichierPerdu();
+    if (fichier) verifierPoids(fichier, POIDS_PHOTO_MAX);
     const { analyse } = item;
     const texte = analyse?.nature === "texte" ? analyse.texte : undefined;
     const r = await envoyerCapture(item.visitId, {
@@ -267,7 +309,8 @@ async function syncItem(item: OutboxItem): Promise<Envoyee> {
   if (item.kind === "photo") {
     let ids = item.inspirationIds;
     if (!ids?.length) {
-      if (!item.blob) throw fichierPerdu();
+      if (!item.blob || !(await lisible(item.blob))) throw fichierPerdu();
+      verifierPoids(item.blob, POIDS_PHOTO_MAX);
       const fd = new FormData();
       fd.append("file", item.blob, item.filename ?? "photo.jpg");
       if (item.title) fd.append("title", item.title);
@@ -284,7 +327,8 @@ async function syncItem(item: OutboxItem): Promise<Envoyee> {
     await rattacher(item.visitId, ids);
     return {};
   }
-  if (!item.blob) throw fichierPerdu();
+  if (!item.blob || !(await lisible(item.blob))) throw fichierPerdu();
+  verifierPoids(item.blob, POIDS_MAX);
   const fd = new FormData();
   fd.append("file", item.blob, item.filename ?? "memo.webm");
   fd.append("durationSec", String(item.durationSec ?? 1));
@@ -359,6 +403,8 @@ const MAX_PASSAGER_MS = 15 * 60_000;
 
 const backoff = (base: number, max: number, n: number) => Math.min(max, base * 2 ** Math.max(0, n - 1));
 
+const VISITE_DISPARUE = "Cette visite a été supprimée depuis un autre appareil. La capture reste sur celui-ci.";
+
 /** Item bloqué par un refus du serveur — affiché comme tel, abandonnable. */
 export const estBloque = (i: OutboxItem) => i.attempts > 0;
 
@@ -382,7 +428,7 @@ export async function flushOutbox({ force = false }: { force?: boolean } = {}): 
   let synced = 0;
   let failed = 0;
   if (!force && Date.now() < pauseSession) return { synced, failed };
-  if (!(await getAllItems().catch(() => [])).some(envoyable)) return { synced, failed };
+  if (!(await getAllItems().catch(() => [])).some((i) => envoyable(i) && estAMoi(i))) return { synced, failed };
   // Sonde EFFECTIVE plutôt que `navigator.onLine`, qui vaut `true` sur un
   // wifi de musée sans accès réel : chaque passage aurait alors échoué.
   if (!(await serverReachable())) return { synced, failed };
@@ -401,7 +447,7 @@ export async function flushOutbox({ force = false }: { force?: boolean } = {}): 
     failed += r.failed;
     // Une capture arrivée juste avant la libération du verrou attendrait sinon
     // le prochain réveil.
-    if (r.arret || !(await getAllItems()).some((i) => suivante(i, force, vus))) break;
+    if (r.arret || !(await getAllItems()).some((i) => estAMoi(i) && suivante(i, force, vus))) break;
   }
   return { synced, failed };
 }
@@ -416,15 +462,23 @@ async function flushSousVerrou(force: boolean, vus: Set<string>): Promise<{ sync
     // UNE capture à la fois, dans l'ordre de la prise, en relisant la file à
     // chaque tour : ce qui vient d'être pris ou analysé part dans la foulée.
     for (;;) {
-      const item = (await getAllItems()).find((i) => suivante(i, force, vus));
+      // Relu à chaque capture : la session peut changer de main en cours de route.
+      const session = await compteVerifie();
+      if (session.etat === "inconnue") return { synced, failed, arret: true };
+      let item = (await getAllItems()).find((i) =>
+        suivante(i, force, vus) && (session.etat === "ok" ? estA(i, session.id) : estAMoi(i)));
       if (!item) return { synced, failed, arret: false };
       vus.add(item.id);
       enCours = item.id;
-      if (item.kind === "capture" && !item.tente) {
-        if (!(await majFiche(item.id, (i) => { i.tente = { html: item.html }; }))) continue;
+      if (item.kind === "capture") {
+        // Relue : abandonnée ou corrigée depuis la lecture de la file ?
+        const fraiche = await majFiche(item.id, (i) => { if (envoyable(i)) i.tente ??= { html: i.html }; });
+        if (!fraiche || !envoyable(fraiche)) { vus.delete(item.id); continue; }
+        item = fraiche;
       }
       notify();
       try {
+        if (session.etat === "aucune") throw new HttpError(MESSAGE_SESSION, 401);
         const r = await syncItem(item);
         await confirmer(item, r);
         synced++;
@@ -444,11 +498,16 @@ async function flushSousVerrou(force: boolean, vus: Set<string>): Promise<{ sync
           return { synced, failed, arret: true };
         }
         if (estRefusDefinitif(err)) {
-          // Refus du serveur : seul cas compté comme un ESSAI.
+          // Refus du serveur : seul cas compté comme un ESSAI. 404 : la visite
+          // a été supprimée ailleurs, insister ne la fera pas revenir. La
+          // capture reste ici, à enregistrer ou à abandonner.
+          // 413 : elle pèsera toujours autant.
+          const { status } = err as HttpError;
+          const disparue = status === 404;
           await majFiche(item.id, (i) => {
             i.attempts += 1;
-            i.nextAttemptAt = Date.now() + backoff(BASE_REFUS_MS, MAX_REFUS_MS, i.attempts);
-            i.lastError = message;
+            i.nextAttemptAt = disparue || status === 413 ? Infinity : Date.now() + backoff(BASE_REFUS_MS, MAX_REFUS_MS, i.attempts);
+            i.lastError = disparue ? VISITE_DISPARUE : message;
           });
           continue;
         }

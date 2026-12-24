@@ -30,14 +30,14 @@ export function ChecklistTile({
           {content.title || "Checklist"}
         </p>
         {total > 0 && (
-          <span className="text-[11px] text-[var(--text-tertiary)] tabular-nums flex-shrink-0">
+          <span className="text-[11px] text-[var(--text-secondary)] tabular-nums flex-shrink-0">
             {done}/{total}
           </span>
         )}
       </div>
 
       {total === 0 ? (
-        <p className="text-xs text-[var(--text-tertiary)] italic">Liste vide — appuie pour ajouter des éléments</p>
+        <p className="text-xs text-[var(--text-secondary)] italic">Liste vide — appuie pour ajouter des éléments</p>
       ) : (
         // Toute la LIGNE est la cible de tap (≥ 44px de haut), et non plus la
         // seule case de 16px — quasi impossible à viser au doigt en visite.
@@ -49,13 +49,13 @@ export function ChecklistTile({
             const icon = item.done ? (
               <CheckCircle2 size={16} strokeWidth={2} className="text-[var(--accent)]" />
             ) : (
-              <Circle size={16} strokeWidth={2} className="text-[var(--text-tertiary)]" />
+              <Circle size={16} strokeWidth={2} className="text-[var(--text-secondary)]" />
             );
             const label = (
               <span
                 className={cn(
                   "text-sm leading-snug break-words",
-                  item.done ? "text-[var(--text-tertiary)] line-through" : "text-[var(--text-secondary)]"
+                  item.done ? "text-[var(--text-secondary)] line-through" : "text-[var(--text-primary)]"
                 )}
               >
                 {item.text || "…"}

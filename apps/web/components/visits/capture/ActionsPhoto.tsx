@@ -5,26 +5,42 @@ import { createPortal } from "react-dom";
 import { Crop, Image as ImageIcon, ImageOff, Loader2, ScanText, X } from "lucide-react";
 import { useBackToClose } from "@/hooks/useBackToClose";
 import { cleOriginalCapture, estContenuCapture } from "@/lib/capture/types";
-import { lireTexteDetaille } from "@/lib/capture/ocr";
 import { loadImageForCanvas } from "@/lib/image/loadForCanvas";
-import { fetchAvecDelai } from "@/lib/offline/http";
 import { getImageUrl } from "@/lib/storage/urls";
 import { tileKey } from "@/lib/visits/bentoSpans";
 import type { BentoTile } from "@/lib/visits/bentoTypes";
-import { VISIT_TILE_REPLACED_EVENT } from "@/lib/visits/events";
-import { enBlob, RecadrageModal } from "./RecadrageModal";
+import { notifyVisitTileReplaced } from "@/lib/visits/events";
+import { convertirTuile, CorrectionRefusee, enBlob, etatOriginal, lireOuRefuser, messageDe } from "./corrections";
+import { RecadrageModal } from "./RecadrageModal";
 import { useDialogue } from "./useDialogue";
 
 // Revenir sur ce que l'appareil photo a décidé tout seul : recadrer autrement,
 // lire le texte d'une photo restée photo, ou retrouver la photo d'un texte lu.
 
-const annoncer = (visitId: string, avant: BentoTile, tile: BentoTile) =>
-  window.dispatchEvent(new CustomEvent(VISIT_TILE_REPLACED_EVENT, { detail: { visitId, ancienneCle: tileKey(avant), tile } }));
-
-const messageDe = (err: unknown) =>
-  err instanceof Error && !(err instanceof TypeError) && err.name !== "AbortError" && !err.message.startsWith("Failed to load")
-    ? err.message
-    : "Pas de connexion — rien n'a changé, réessaie quand le réseau revient.";
+/**
+ * Ce qui est possible sur cette tuile. Le carnet ne dit ni qui a pris une
+ * photo, ni si une note en vient : on le demande, pour ne proposer que ce qui
+ * marchera. `refus` : motif, à la place des boutons.
+ */
+function usePossibles(tile: BentoTile, captee: boolean): { photo: boolean; refus: string | null } {
+  const { type, id } = tile.content as { type: string; id: string };
+  const [photo, setPhoto] = useState(false);
+  const [refus, setRefus] = useState<string | null>(null);
+  useEffect(() => {
+    let vivant = true;
+    if (type === "image") {
+      // Sans réponse (réseau), on ne retire rien : l'action, elle, expliquera.
+      etatOriginal(id).catch((err) => { if (vivant && err instanceof CorrectionRefusee) setRefus(err.message); });
+    } else if (type === "note" && captee) {
+      // Une note tapée n'a pas de photo ; un texte lu en a toujours une.
+      const sonde = new Image();
+      sonde.onload = () => { if (vivant) setPhoto(true); };
+      sonde.src = getImageUrl(cleOriginalCapture(id.replace(/^cap_/, "")));
+    }
+    return () => { vivant = false; };
+  }, [type, id, captee]);
+  return { photo, refus };
+}
 
 export function ActionsPhoto({ visitId, tile, onRemplacee }: { visitId: string; tile: BentoTile; onRemplacee: () => void }) {
   const [recadrage, setRecadrage] = useState(false);
@@ -40,16 +56,10 @@ export function ActionsPhoto({ visitId, tile, onRemplacee }: { visitId: string; 
   const { content } = tile;
   const captee = estContenuCapture(content.id);
   const idCapture = content.id.replace(/^cap_/, "");
+  const { photo, refus } = usePossibles(tile, captee);
 
   const convertir = async (corps: { vers: "image" } | { vers: "note"; html: string }) => {
-    const res = await fetchAvecDelai(`/api/visits/${visitId}/captures/${idCapture}/convertir`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(corps),
-    });
-    const d = (await res.json().catch(() => ({}))) as { tile?: BentoTile; error?: string };
-    if (!res.ok || !d.tile) throw new Error(d.error || `La tuile n'a pas pu être remplacée (erreur ${res.status}).`);
-    annoncer(visitId, tile, d.tile);
+    await convertirTuile(visitId, idCapture, corps);
     if (vivant.current) onRemplacee();
   };
 
@@ -63,22 +73,15 @@ export function ActionsPhoto({ visitId, tile, onRemplacee }: { visitId: string; 
 
   const lire = () => mener("lecture", async () => {
     // Toujours depuis l'original : le recadrage a pu couper une ligne.
-    const image = await loadImageForCanvas(cleOriginalCapture(idCapture)).catch(async (err) => {
-      const cle = content.type === "image" ? content.storageKey : null;
-      if (!cle) throw err;
-      return loadImageForCanvas(cle);
-    });
-    // Version qui LÈVE : distinguer « rien à lire » de « lecture en panne ».
-    const { texte } = await lireTexteDetaille(await enBlob(image, 2400)).catch(() => {
-      throw new Error("La lecture de texte n'a pas pu démarrer sur cet appareil. Réessaie avec du réseau.");
-    });
-    if (!texte?.html) throw new Error("Aucun texte lisible sur cette photo — elle reste en photo.");
+    const { originalKey } = await etatOriginal(content.id);
+    const texte = await lireOuRefuser(await enBlob(await loadImageForCanvas(originalKey), 2400));
     await convertir({ vers: "note", html: texte.html });
   });
 
   const bouton = "min-h-11 px-3.5 rounded-xl text-[13px] flex items-center gap-2 bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)] hover:border-[var(--border-strong)] disabled:opacity-50 transition-colors";
 
-  if (content.type !== "image" && !captee) return null;
+  if (content.type === "note" ? !photo : content.type !== "image") return null;
+  if (refus) return <p className="text-xs text-[var(--text-secondary)] leading-snug">{refus}</p>;
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap gap-2">
@@ -109,7 +112,7 @@ export function ActionsPhoto({ visitId, tile, onRemplacee }: { visitId: string; 
           onClose={() => setRecadrage(false)}
           onSaved={(r) => {
             setRecadrage(false);
-            annoncer(visitId, tile, { ...tile, content: { ...content, ...r } });
+            notifyVisitTileReplaced({ visitId, ancienneCle: tileKey(tile), tile: { ...tile, content: { ...content, ...r } } });
           }}
         />
       )}
