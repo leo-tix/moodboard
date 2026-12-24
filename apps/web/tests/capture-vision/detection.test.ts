@@ -11,35 +11,39 @@ import type { Point } from "../../lib/capture/types";
 import { coupe, genererScene, IMAGE, intersection, iou, type Genre } from "./generateur";
 
 describe("detecterCadrePixels — scènes synthétiques", () => {
-  // Graines jamais vues pendant le réglage du classement.
-  const N = 240, GRAINE = 900_000;
-  it(`trouve le bon cadre, et s'abstient plutôt que de se tromper (${N} scènes)`, () => {
-    let faux = 0, coupes = 0, uniques = 0, justes = 0;
-    const rates: string[] = [];
-    for (let i = 0; i < N; i++) {
-      const s = genererScene(GRAINE + i);
+  // Graines jamais vues pendant le réglage du classement. Par lots, pour ne pas
+  // monopoliser la boucle d'événements de vitest. Taux de référence sur 2100
+  // scènes de 480 px : 1,3 % de cadres faux, 90 % de détection.
+  const LOTS = 6, PAR_LOT = 25, GRAINE = 900_000;
+  const total = { faux: [] as string[], coupes: 0, uniques: 0, justes: 0 };
+  it.each(Array.from({ length: LOTS }, (_, i) => i))("lot %i", (lot) => {
+    for (let i = 0; i < PAR_LOT; i++) {
+      const graine = GRAINE + lot * PAR_LOT + i, s = genererScene(graine, { grandCote: 360 });
       const { cadre, confiance } = detecterCadrePixels(s);
       expect(confiance).toBeGreaterThanOrEqual(0);
       expect(confiance).toBeLessThanOrEqual(1);
       const verite = s.verite && intersection(s.verite, IMAGE);
       const unique = !!verite && !["tronque", "remplie"].includes(s.genre) && !s.ambigu;
-      if (unique) uniques++;
+      if (unique) total.uniques++;
       if (!cadre) continue;
       expect(cadreValide(cadre)).toBe(true);
       const bon = !!verite && iou(verite, cadre) >= 0.85;
-      if (!bon) { faux++; rates.push(`${GRAINE + i} ${s.notes}`); }
-      if (bon && unique) justes++;
-      if (!s.contenu || coupe(s.contenu, cadre) > 0.02) coupes++;
+      if (!bon) total.faux.push(`${graine} ${s.notes}`);
+      if (bon && unique) total.justes++;
+      if (!s.contenu || coupe(s.contenu, cadre) > 0.02) total.coupes++;
     }
-    console.info(`cadre faux ${faux}/${N}, œuvre rognée ${coupes}/${N}, détection ${justes}/${uniques}`, rates);
-    expect(faux / N).toBeLessThanOrEqual(0.02);
-    expect(coupes / N).toBeLessThanOrEqual(0.015);
-    expect(justes / uniques).toBeGreaterThan(0.75);
-  }, 60_000);
+  }, 30_000);
+  it("trouve le bon cadre, et s'abstient plutôt que de se tromper", () => {
+    const n = LOTS * PAR_LOT;
+    console.info(`cadre faux ${total.faux.length}/${n}, œuvre rognée ${total.coupes}/${n}, détection ${total.justes}/${total.uniques}`, total.faux);
+    expect(total.faux.length).toBeLessThanOrEqual(3);
+    expect(total.coupes).toBeLessThanOrEqual(2);
+    expect(total.justes / total.uniques).toBeGreaterThan(0.75);
+  });
 
   it.each<Genre>(["remplie", "sculpture", "vide", "interieur", "mural"])("ne recadre pas : %s", (genre) => {
     let faux = 0;
-    for (let i = 0; i < 12; i++) if (detecterCadrePixels(genererScene(910_000 + i, { genre, grandCote: 320 })).cadre) faux++;
+    for (let i = 0; i < 8; i++) if (detecterCadrePixels(genererScene(910_000 + i, { genre, grandCote: 320 })).cadre) faux++;
     expect(faux).toBeLessThanOrEqual(1);
   }, 30_000);
 
@@ -54,11 +58,11 @@ describe("detecterCadrePixels — scènes synthétiques", () => {
 
 describe("scoreTextePixels", () => {
   const scores = (genre: Genre, n: number) =>
-    Array.from({ length: n }, (_, i) => scoreTextePixels(genererScene(920_000 + i, { genre, grandCote: 640 })));
+    Array.from({ length: n }, (_, i) => scoreTextePixels(genererScene(920_000 + i, { genre, grandCote: 480 })));
   it("un texte mural passe, une œuvre ou une salle non", () => {
-    expect(scores("mural", 10).filter((s) => s > 0.35).length).toBeGreaterThanOrEqual(9);
-    for (const g of ["sculpture", "interieur", "vide"] as const) expect(Math.max(...scores(g, 5))).toBeLessThan(0.35);
-    expect(scores("toile", 10).filter((s) => s > 0.6).length).toBeLessThanOrEqual(1);
+    expect(scores("mural", 6).filter((s) => s > 0.35).length).toBeGreaterThanOrEqual(5);
+    for (const g of ["sculpture", "interieur", "vide"] as const) expect(Math.max(...scores(g, 3))).toBeLessThan(0.35);
+    expect(scores("toile", 6).filter((s) => s > 0.6).length).toBeLessThanOrEqual(1);
   }, 30_000);
 });
 

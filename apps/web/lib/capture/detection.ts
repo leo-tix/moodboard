@@ -1,3 +1,19 @@
+// Repérage de l'œuvre dans une photo de musée, sur l'appareil et hors ligne
+// (docs/capture-visite.md). PUR : ni DOM, ni dépendance.
+//
+// 1. Réduction à 320 px, gradients, droites de Hough quasi horizontales et
+//    quasi verticales, mesurées une fois pour toutes par sommes cumulées.
+// 2. Toutes les paires × paires forment des quadrilatères, notés en O(1) par
+//    l'appui de leurs côtés ; les meilleurs sont examinés en surface (le
+//    pourtour est-il bien le même mur ?).
+// 3. Un petit réseau (detection.poids.ts) les classe face à l'option « rien à
+//    recadrer » : la confiance est la probabilité du cadre retenu.
+//
+// CONVENTION : on vise le bord EXTÉRIEUR de l'encadrement (moulure comprise),
+// ou de la toile, du tirage, du cartel s'il n'y en a pas. Un liseré de mur ou
+// d'ombre en trop est bénin ; rogner l'œuvre ne l'est pas. Dans le doute —
+// plusieurs œuvres comparables, œuvre coupée par le bord ou qui remplit déjà la
+// photo, volume, texte à même le mur — cadre null.
 import type { Cadre, Point } from "./types";
 import { cadreValide } from "./geometrie";
 import { POIDS } from "./detection.poids";
@@ -11,7 +27,7 @@ const NB_DROITES = 26;
 const NB_PICS = 60;
 const NB_CALMES = 10;
 const NB_FINALISTES = 40;
-const NB_EBAUCHES = 2500;
+const NB_EBAUCHES = 1800;
 /** Mesures prises le long des côtés (les suivantes portent sur les surfaces). */
 const NB_LOCALES = 17;
 
@@ -332,7 +348,7 @@ function evaluer(hh: Droite, hb: Droite, vg: Droite, vd: Droite, X: Float32Array
     vMax = Math.max(vMax, Math.sqrt(Math.max(0, va))); C.push(m);
   }
   // Le mur est le même tout autour (écart entre côtés opposés, à l'éclairage près).
-  const ec = (a: number[], b: number[]) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  const ec = (a: number[], b: number[]) => Math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2);
   const mur = Math.max(ec(C[0], C[2]), ec(C[1], C[3])), adj = Math.min(ec(C[0], C[1]) + ec(C[2], C[3]), ec(C[0], C[3]) + ec(C[1], C[2])) / 2;
   const bord = Math.min(q[0].x, q[3].x, w - q[1].x, w - q[2].x, q[0].y, q[1].y, h - q[2].y, h - q[3].y);
   const f = [sMin, sMoy, coin, coinM, cMin, cMoy, prol, prolMax, Math.log(1 + sautMin), Math.log(1 + sautMoy),
@@ -344,41 +360,42 @@ function evaluer(hh: Droite, hb: Droite, vg: Droite, vd: Droite, X: Float32Array
 const NB_BANDES = 40;
 /** Échantillonnage des surfaces : un pixel sur PAS². */
 const PAS = 3;
-const dist4 = new Float64Array(4);
 
 /** Mesures de surface : tout ce qui entoure le cadre est-il bien du mur ? */
 function surface(c: Champs, g: Candidat) {
   const { w, h, rvb, mag, seuil } = c, q = g.q;
   // Couleur du mur juste devant chaque côté, interpolée selon la distance :
   // l'éclairage varie, la teinte non.
-  const cote = [0, 1, 2, 3].map((k) => {
+  const tx: number[] = [], ty: number[] = [];
+  for (let k = 0; k < 4; k++) {
     const a = q[k], b = q[(k + 1) % 4], L = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-    return { a, tx: (b.x - a.x) / L, ty: (b.y - a.y) / L, L, m: g.mur[k] };
-  });
+    tx.push((b.x - a.x) / L); ty.push((b.y - a.y) / L);
+  }
+  const [M0, M1, M2, M3] = g.mur;
   const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4, cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4;
   const taille = Math.sqrt(g.aire * w * h), proche = 0.22 * taille, tolc = 16 + 1.2 * g.f[10] * 40;
   const cu = new Float32Array(NB_BANDES), cv = new Float32Array(NB_BANDES), nu = new Float32Array(NB_BANDES), nvv = new Float32Array(NB_BANDES);
   let nLoin = 0, eLoin = 0, nPres = 0, ePres = 0, aPres = 0, aLoin = 0, nIn = 0, diffIn = 0, aIn = 0;
   for (let y = 1; y < h - 1; y += PAS) for (let x = 1; x < w - 1; x += PAS) {
     // Distance signée à chaque côté (positive dehors).
-    let d = -1e9, sp = 0, r = 0, v = 0, b = 0, k = 0;
-    for (const s of cote) {
-      const e = (x - s.a.x) * s.ty - (y - s.a.y) * s.tx;
-      if (e > d) d = e;
-      dist4[k++] = e;
-      const p = 1 / (4 + Math.abs(e)); sp += p;
-      r += s.m[0] * p; v += s.m[1] * p; b += s.m[2] * p;
-    }
+    const e0 = (x - q[0].x) * ty[0] - (y - q[0].y) * tx[0], e1 = (x - q[1].x) * ty[1] - (y - q[1].y) * tx[1];
+    const e2 = (x - q[2].x) * ty[2] - (y - q[2].y) * tx[2], e3 = (x - q[3].x) * ty[3] - (y - q[3].y) * tx[3];
+    const d = Math.max(e0, e1, e2, e3);
     if (d > -3 && d < 3) continue;
-    const i = y * w + x;
-    r = rvb[i * 3] - r / sp; v = rvb[i * 3 + 1] - v / sp; b = rvb[i * 3 + 2] - b / sp;
-    // Écart de clarté toléré trois fois plus que l'écart de teinte.
-    const l = (r + v + b) / 3, dist = Math.hypot(r - l, v - l, b - l) * 1.6 + Math.abs(l) * (d > 0 ? 0.7 : 1);
+    const p0 = 1 / (4 + Math.abs(e0)), p1 = 1 / (4 + Math.abs(e1)), p2 = 1 / (4 + Math.abs(e2)), p3 = 1 / (4 + Math.abs(e3));
+    const sp = 1 / (p0 + p1 + p2 + p3), i = y * w + x;
+    let r = rvb[i * 3] - (M0[0] * p0 + M1[0] * p1 + M2[0] * p2 + M3[0] * p3) * sp;
+    let v = rvb[i * 3 + 1] - (M0[1] * p0 + M1[1] * p1 + M2[1] * p2 + M3[1] * p3) * sp;
+    let b = rvb[i * 3 + 2] - (M0[2] * p0 + M1[2] * p1 + M2[2] * p2 + M3[2] * p3) * sp;
+    // Écart de clarté toléré davantage que l'écart de teinte.
+    const l = (r + v + b) / 3;
+    r -= l; v -= l; b -= l;
+    const dist = Math.sqrt(r * r + v * v + b * b) * 1.6 + Math.abs(l) * (d > 0 ? 0.7 : 1);
     const ar = mag[i] > seuil * 1.5 ? 1 : 0;
     if (d < 0) { nIn++; aIn += ar; if (dist > tolc) diffIn++;
       // Bandes parallèles aux côtés : un couloir de mur qui traverse le cadre
       // de part en part sépare deux œuvres.
-      const iu = (NB_BANDES * dist4[3] / (dist4[3] + dist4[1])) | 0, iv = (NB_BANDES * dist4[0] / (dist4[0] + dist4[2])) | 0;
+      const iu = (NB_BANDES * e3 / (e3 + e1)) | 0, iv = (NB_BANDES * e0 / (e0 + e2)) | 0;
       const m = dist < tolc && !ar ? 1 : 0;
       nu[iu]++; cu[iu] += m; nvv[iv]++; cv[iv] += m;
       continue;
